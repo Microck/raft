@@ -101,6 +101,8 @@ def next_release(work):
         "LICENSE",
     ]:
         shutil.copy(ROOT / name, source)
+    (source / "bin").mkdir(exist_ok=True)
+    shutil.copy(ROOT / "bin/raft.js", source / "bin/raft.js")
     code = (ROOT / "raft.py").read_text()
     (source / "raft.py").write_text(code.replace(f'"{CURRENT}"', f'"{NEXT}"', 1))
     metadata = json.loads((ROOT / "package.json").read_text())

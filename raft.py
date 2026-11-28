@@ -1828,10 +1828,14 @@ def install_channel(source, prefix):
             "`git fetch --tags && git checkout vX.Y.Z` and `uv sync --locked`"
         )
     # A global install puts the package at PREFIX/lib/node_modules/@microck/raft and
-    # links PREFIX/bin/raft to raft.py. Project-local node_modules have no such link.
+    # links PREFIX/bin/raft to bin/raft.js (or raft.py). Project-local node_modules have no such link.
     if package.parts[-4:] == ("lib", "node_modules", "@microck", "raft"):
         npm_prefix = package.parents[3]
-        if (npm_prefix / "bin/raft").resolve() == source:
+        if (npm_prefix / "bin/raft").resolve() in {source, (package / "bin/raft.js").resolve()}:
+            return "npm", npm_prefix
+    if os.name == "nt" and package.parts[-3:] == ("node_modules", "@microck", "raft"):
+        npm_prefix = package.parents[2]
+        if (npm_prefix / "raft.cmd").is_file():
             return "npm", npm_prefix
     # uv names each tool environment after its package and leaves a receipt in it.
     # Editable installs keep raft.py outside the environment and are excluded.
