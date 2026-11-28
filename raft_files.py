@@ -127,8 +127,8 @@ def pack_directory(source, stream, *, include=None):
                     member.linkname = os.readlink(entry_path)
                     safe_member(member, source)
                     archive.addfile(member)
-                elif getattr(metadata, "st_reparse_tag", 0):
-                    raise ValueError("Directory transfers reject reparse points: " + name)
+                elif getattr(metadata, "st_reparse_tag", 0) == 0xA0000003:
+                    raise ValueError("Directory transfers reject mount points: " + name)
                 elif stat.S_ISREG(metadata.st_mode) or stat.S_ISDIR(metadata.st_mode):
                     if not entry_path.resolve(strict=True).is_relative_to(source):
                         raise ValueError("Directory transfer escaped source tree: " + name)
