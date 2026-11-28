@@ -118,6 +118,8 @@ def pack_directory(source, stream, *, include=None):
             def add_portable(entry_path, name):
                 if allowed is not None and str(PurePosixPath(name)) not in allowed:
                     return
+                if hasattr(os.path, "isjunction") and os.path.isjunction(entry_path):
+                    raise ValueError("Directory transfers reject junctions: " + name)
                 metadata = os.lstat(entry_path)
                 if stat.S_ISLNK(metadata.st_mode):
                     member = tarfile.TarInfo(name)
@@ -125,15 +127,34 @@ def pack_directory(source, stream, *, include=None):
                     member.linkname = os.readlink(entry_path)
                     safe_member(member, source)
                     archive.addfile(member)
+                elif getattr(metadata, "st_reparse_tag", 0):
+                    raise ValueError("Directory transfers reject reparse points: " + name)
                 elif stat.S_ISREG(metadata.st_mode) or stat.S_ISDIR(metadata.st_mode):
-                    member = archive.gettarinfo(name=str(entry_path), arcname=name)
-                    safe_member(member, source)
-                    if member.isfile():
-                        with open(entry_path, "rb") as content:
-                            archive.addfile(member, content)
+                    if not entry_path.resolve(strict=True).is_relative_to(source):
+                        raise ValueError("Directory transfer escaped source tree: " + name)
+                    if stat.S_ISREG(metadata.st_mode):
+                        flags = (
+                            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+                        )
+                        fd = os.open(entry_path, flags)
+                        try:
+                            opened_stat = os.fstat(fd)
+                            if not stat.S_ISREG(opened_stat.st_mode):
+                                raise ValueError(
+                                    "Directory transfers reject special files: " + name
+                                )
+                            with os.fdopen(fd, "rb") as content:
+                                fd = -1
+                                member = archive.gettarinfo(arcname=name, fileobj=content)
+                                safe_member(member, source)
+                                archive.addfile(member, content)
+                        finally:
+                            if fd >= 0:
+                                os.close(fd)
                     else:
+                        member = archive.gettarinfo(name=str(entry_path), arcname=name)
+                        safe_member(member, source)
                         archive.addfile(member)
-                    if member.isdir():
                         for child in sorted(os.listdir(entry_path)):
                             add_portable(entry_path / child, name + "/" + child)
                 else:
