@@ -4,7 +4,10 @@ The controller sends this stdlib-only module to the host. Supervisors are
 transient host services, so closing the controller cannot lose result capture.
 """
 
-import fcntl
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # Host-side locking runs on Linux; allow controller import on Windows.
 from contextlib import contextmanager
 import json
 import os

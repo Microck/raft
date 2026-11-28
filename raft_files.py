@@ -17,13 +17,34 @@ from types import SimpleNamespace
 
 
 def publish(source, destination):
-    libc = ctypes.CDLL(None, use_errno=True)
-    rename = libc.renameat2
-    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
-    rename.restype = ctypes.c_int
-    if rename(-100, os.fsencode(source), -100, os.fsencode(destination), 1):
-        code = ctypes.get_errno()
-        raise OSError(code, os.strerror(code), str(destination))
+    if sys.platform == "linux":
+        libc = ctypes.CDLL(None, use_errno=True)
+        rename = libc.renameat2
+        rename.argtypes = [
+            ctypes.c_int,
+            ctypes.c_char_p,
+            ctypes.c_int,
+            ctypes.c_char_p,
+            ctypes.c_uint,
+        ]
+        rename.restype = ctypes.c_int
+        if rename(-100, os.fsencode(source), -100, os.fsencode(destination), 1):
+            code = ctypes.get_errno()
+            raise OSError(code, os.strerror(code), str(destination))
+        return
+    if sys.platform == "darwin":
+        libc = ctypes.CDLL(None, use_errno=True)
+        renamex = libc.renamex_np
+        renamex.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+        renamex.restype = ctypes.c_int
+        # RENAME_EXCL (0x4) fails with EEXIST rather than replacing destination.
+        if renamex(os.fsencode(source), os.fsencode(destination), 4):
+            code = ctypes.get_errno()
+            raise OSError(code, os.strerror(code), str(destination))
+        return
+    if os.path.lexists(destination):
+        raise FileExistsError("Recursive destination already exists: " + str(destination))
+    os.rename(source, destination)
 
 
 def safe_member(member, destination):
@@ -50,45 +71,96 @@ def pack_directory(source, stream, *, include=None):
             allowed.update(str(parent) for parent in path.parents)
 
     with tarfile.open(fileobj=stream, mode="w|") as archive:
+        if hasattr(os, "O_PATH") and Path("/proc/self/fd").is_dir():
 
-        def add(parent, entry, name):
-            if allowed is not None and str(PurePosixPath(name)) not in allowed:
-                return
-            # O_PATH pins the entry without opening a device or following a link.
-            # All metadata, reads and descent then use that held object.
-            descriptor = os.open(entry, os.O_PATH | os.O_NOFOLLOW, dir_fd=parent)
-            try:
-                metadata = os.fstat(descriptor)
+            def add(parent, entry, name):
+                if allowed is not None and str(PurePosixPath(name)) not in allowed:
+                    return
+                # O_PATH pins the entry without opening a device or following a link.
+                # All metadata, reads and descent then use that held object.
+                descriptor = os.open(entry, os.O_PATH | os.O_NOFOLLOW, dir_fd=parent)
+                try:
+                    metadata = os.fstat(descriptor)
+                    if stat.S_ISLNK(metadata.st_mode):
+                        member = tarfile.TarInfo(name)
+                        member.type = tarfile.SYMTYPE
+                        member.linkname = os.readlink("", dir_fd=descriptor)
+                        safe_member(member, source)
+                        archive.addfile(member)
+                    elif stat.S_ISREG(metadata.st_mode) or stat.S_ISDIR(metadata.st_mode):
+                        opened = SimpleNamespace(name=name, fileno=lambda: descriptor)
+                        member = archive.gettarinfo(arcname=name, fileobj=opened)
+                        safe_member(member, source)
+                        if member.isfile():
+                            # Reopening the pinned descriptor cannot follow a replacement
+                            # pathname. Linux /proc is part of the guest/controller contract.
+                            with open(f"/proc/self/fd/{descriptor}", "rb") as content:
+                                archive.addfile(member, content)
+                        else:
+                            archive.addfile(member)
+                        if member.isdir():
+                            directory = os.open(
+                                ".", os.O_RDONLY | os.O_DIRECTORY, dir_fd=descriptor
+                            )
+                            try:
+                                for child in sorted(os.listdir(directory)):
+                                    add(directory, child, name + "/" + child)
+                            finally:
+                                os.close(directory)
+                    else:
+                        raise ValueError("Directory transfers reject special files: " + name)
+                finally:
+                    os.close(descriptor)
+
+            add(None, source, ".")
+        else:
+
+            def add_portable(entry_path, name):
+                if allowed is not None and str(PurePosixPath(name)) not in allowed:
+                    return
+                if hasattr(os.path, "isjunction") and os.path.isjunction(entry_path):
+                    raise ValueError("Directory transfers reject junctions: " + name)
+                metadata = os.lstat(entry_path)
                 if stat.S_ISLNK(metadata.st_mode):
                     member = tarfile.TarInfo(name)
                     member.type = tarfile.SYMTYPE
-                    member.linkname = os.readlink("", dir_fd=descriptor)
+                    member.linkname = os.readlink(entry_path)
                     safe_member(member, source)
                     archive.addfile(member)
+                elif getattr(metadata, "st_reparse_tag", 0) == 0xA0000003:
+                    raise ValueError("Directory transfers reject mount points: " + name)
                 elif stat.S_ISREG(metadata.st_mode) or stat.S_ISDIR(metadata.st_mode):
-                    opened = SimpleNamespace(name=name, fileno=lambda: descriptor)
-                    member = archive.gettarinfo(arcname=name, fileobj=opened)
-                    safe_member(member, source)
-                    if member.isfile():
-                        # Reopening the pinned descriptor cannot follow a replacement
-                        # pathname. Linux /proc is part of the guest/controller contract.
-                        with open(f"/proc/self/fd/{descriptor}", "rb") as content:
-                            archive.addfile(member, content)
-                    else:
-                        archive.addfile(member)
-                    if member.isdir():
-                        directory = os.open(".", os.O_RDONLY | os.O_DIRECTORY, dir_fd=descriptor)
+                    if not entry_path.resolve(strict=True).is_relative_to(source):
+                        raise ValueError("Directory transfer escaped source tree: " + name)
+                    if stat.S_ISREG(metadata.st_mode):
+                        flags = (
+                            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+                        )
+                        fd = os.open(entry_path, flags)
                         try:
-                            for child in sorted(os.listdir(directory)):
-                                add(directory, child, name + "/" + child)
+                            opened_stat = os.fstat(fd)
+                            if not stat.S_ISREG(opened_stat.st_mode):
+                                raise ValueError(
+                                    "Directory transfers reject special files: " + name
+                                )
+                            with os.fdopen(fd, "rb") as content:
+                                fd = -1
+                                member = archive.gettarinfo(arcname=name, fileobj=content)
+                                safe_member(member, source)
+                                archive.addfile(member, content)
                         finally:
-                            os.close(directory)
+                            if fd >= 0:
+                                os.close(fd)
+                    else:
+                        member = archive.gettarinfo(name=str(entry_path), arcname=name)
+                        safe_member(member, source)
+                        archive.addfile(member)
+                        for child in sorted(os.listdir(entry_path)):
+                            add_portable(entry_path / child, name + "/" + child)
                 else:
                     raise ValueError("Directory transfers reject special files: " + name)
-            finally:
-                os.close(descriptor)
 
-        add(None, source, ".")
+            add_portable(source, ".")
 
 
 class TransferReader:

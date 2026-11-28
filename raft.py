@@ -2,7 +2,11 @@
 """Self-hosted persistent Linux workspaces powered by Incus."""
 
 import argparse
-import fcntl
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # Windows uses msvcrt.locking below.
 import getpass
 import hashlib
 import importlib.util
@@ -104,7 +108,12 @@ def edit_json(path, load, change):
     # Hold a controller lock across read, edit and replace so concurrent edits
     # cannot drop each other. Readers need no lock because replacement is atomic.
     with (path.parent / f".{path.name}.lock").open("w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        if fcntl is not None:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        elif os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
         # Onboarding can start on a controller that has no configuration yet.
         document = load() if path.exists() else {}
         change(document)
@@ -1391,9 +1400,24 @@ def backup(args, location, name):
         raise ValueError("Backup destination already exists; choose a new path")
     with tempfile.NamedTemporaryFile(dir=destination.parent, prefix=".raft-") as archive:
         # Some network filesystems ignore creation modes; enforce privacy before writing.
-        os.fchmod(archive.fileno(), 0o600)
-        if os.fstat(archive.fileno()).st_mode & 0o077:
-            raise ValueError("Backup storage must support private file permissions")
+        if hasattr(os, "fchmod"):
+            os.fchmod(archive.fileno(), 0o600)
+            if os.fstat(archive.fileno()).st_mode & 0o077:
+                raise ValueError("Backup storage must support private file permissions")
+        elif os.name == "nt":
+            acl = subprocess.run(
+                [
+                    "icacls",
+                    archive.name,
+                    "/inheritance:r",
+                    "/grant:r",
+                    f"{getpass.getuser()}:F",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            if acl.returncode != 0:
+                raise ValueError("Backup storage must support private file permissions")
         # Check stopped state under the same lock as export, so resume cannot race it.
         transaction(
             location,
@@ -1818,10 +1842,14 @@ def install_channel(source, prefix):
             "`git fetch --tags && git checkout vX.Y.Z` and `uv sync --locked`"
         )
     # A global install puts the package at PREFIX/lib/node_modules/@microck/raft and
-    # links PREFIX/bin/raft to raft.py. Project-local node_modules have no such link.
+    # links PREFIX/bin/raft to bin/raft.js (or raft.py). Project-local node_modules have no such link.
     if package.parts[-4:] == ("lib", "node_modules", "@microck", "raft"):
         npm_prefix = package.parents[3]
-        if (npm_prefix / "bin/raft").resolve() == source:
+        if (npm_prefix / "bin/raft").resolve() in {source, (package / "bin/raft.js").resolve()}:
+            return "npm", npm_prefix
+    if os.name == "nt" and package.parts[-3:] == ("node_modules", "@microck", "raft"):
+        npm_prefix = package.parents[2]
+        if (npm_prefix / "raft.cmd").is_file():
             return "npm", npm_prefix
     # uv names each tool environment after its package and leaves a receipt in it.
     # Editable installs keep raft.py outside the environment and are excluded.
@@ -1904,8 +1932,9 @@ def self_update(args, api=RELEASES_API):
             subprocess.run(
                 [tool, "tool", "install", "--force", str(wheel)], stdout=sys.stderr, check=True
             )
+    executable = root / ("raft.cmd" if channel == "npm" and os.name == "nt" else "bin/raft")
     installed = subprocess.run(
-        [str(root / "bin/raft"), "--version"], capture_output=True, text=True, check=True
+        [str(executable), "--version"], capture_output=True, text=True, check=True
     )
     if installed.stdout.strip() != target:
         raise RuntimeError(f"{channel} installed {installed.stdout.strip()}, not {target}")

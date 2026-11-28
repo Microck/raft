@@ -219,6 +219,11 @@ def run(args, api):
     phase = "job"
     began = time.monotonic()
     plugin_active = False
+    if not hasattr(signal, "SIGALRM") or not hasattr(signal, "pthread_sigmask"):
+        raise RuntimeError(
+            "raft run requires a POSIX controller (Linux or macOS) for deadline signaling; "
+            "use raft new, exec, and destroy on Windows"
+        )
     signals = (signal.SIGINT, signal.SIGTERM, signal.SIGALRM)
     previous = {number: signal.getsignal(number) for number in signals}
     previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, set())
