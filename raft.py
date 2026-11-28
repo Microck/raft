@@ -1404,6 +1404,20 @@ def backup(args, location, name):
             os.fchmod(archive.fileno(), 0o600)
             if os.fstat(archive.fileno()).st_mode & 0o077:
                 raise ValueError("Backup storage must support private file permissions")
+        elif os.name == "nt":
+            acl = subprocess.run(
+                [
+                    "icacls",
+                    archive.name,
+                    "/inheritance:r",
+                    "/grant:r",
+                    f"{getpass.getuser()}:F",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            if acl.returncode != 0:
+                raise ValueError("Backup storage must support private file permissions")
         # Check stopped state under the same lock as export, so resume cannot race it.
         transaction(
             location,
@@ -1918,8 +1932,9 @@ def self_update(args, api=RELEASES_API):
             subprocess.run(
                 [tool, "tool", "install", "--force", str(wheel)], stdout=sys.stderr, check=True
             )
+    executable = root / ("raft.cmd" if channel == "npm" and os.name == "nt" else "bin/raft")
     installed = subprocess.run(
-        [str(root / "bin/raft"), "--version"], capture_output=True, text=True, check=True
+        [str(executable), "--version"], capture_output=True, text=True, check=True
     )
     if installed.stdout.strip() != target:
         raise RuntimeError(f"{channel} installed {installed.stdout.strip()}, not {target}")
