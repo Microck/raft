@@ -12,12 +12,15 @@
     "url": "https://github.com/Microck/raft/issues"
   },
   "bin": {
-    "raft": "raft.py"
+    "raft": "bin/raft.js"
   },
   "os": [
-    "linux"
+    "linux",
+    "darwin",
+    "win32"
   ],
   "files": [
+    "bin/raft.js",
     "raft.py",
     "raft_files.py",
     "raft_run.py",

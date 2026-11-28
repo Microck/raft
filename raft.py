@@ -2,7 +2,11 @@
 """Self-hosted persistent Linux workspaces powered by Incus."""
 
 import argparse
-import fcntl
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # Windows uses msvcrt.locking below.
 import getpass
 import hashlib
 import importlib.util
@@ -104,7 +108,12 @@ def edit_json(path, load, change):
     # Hold a controller lock across read, edit and replace so concurrent edits
     # cannot drop each other. Readers need no lock because replacement is atomic.
     with (path.parent / f".{path.name}.lock").open("w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        if fcntl is not None:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        elif os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
         # Onboarding can start on a controller that has no configuration yet.
         document = load() if path.exists() else {}
         change(document)
@@ -1391,9 +1400,10 @@ def backup(args, location, name):
         raise ValueError("Backup destination already exists; choose a new path")
     with tempfile.NamedTemporaryFile(dir=destination.parent, prefix=".raft-") as archive:
         # Some network filesystems ignore creation modes; enforce privacy before writing.
-        os.fchmod(archive.fileno(), 0o600)
-        if os.fstat(archive.fileno()).st_mode & 0o077:
-            raise ValueError("Backup storage must support private file permissions")
+        if hasattr(os, "fchmod"):
+            os.fchmod(archive.fileno(), 0o600)
+            if os.fstat(archive.fileno()).st_mode & 0o077:
+                raise ValueError("Backup storage must support private file permissions")
         # Check stopped state under the same lock as export, so resume cannot race it.
         transaction(
             location,
