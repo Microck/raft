@@ -47,6 +47,8 @@ if action == "describe":
         "string-commands": {"protocol": 1, "commands": "new"},
         "nonstring-command": {"protocol": 1, "commands": [42]},
         "management-command": {"protocol": 1, "commands": ["host"]},
+        "invalid-grace": {"protocol": 1, "commands": commands, "cleanupGraceSeconds": True},
+        "excessive-grace": {"protocol": 1, "commands": commands, "cleanupGraceSeconds": 121},
     }
     print("not JSON" if mode == "malformed" else json.dumps(replies[mode]))
     sys.exit(0)
@@ -376,6 +378,8 @@ def verify_rejections(directory):
         "string-commands",
         "nonstring-command",
         "management-command",
+        "invalid-grace",
+        "excessive-grace",
         "malformed",
     ]
     for mode in modes:
@@ -405,15 +409,23 @@ def verify_rejections(directory):
 
 
 def verify_repeated_cancellation(
-    directory, action="run", first_signal=signal.SIGINT, launch=False, helper=False
+    directory,
+    action="run",
+    first_signal=signal.SIGINT,
+    launch=False,
+    helper=False,
+    cleanup_grace=None,
 ):
     """Only this disposable plugin group receives lifecycle signals."""
     marker = directory / "termination-ready"
     script = directory / "stubborn-plugin.py"
+    manifest = {"protocol": 1, "commands": ["run", "exec"]}
+    if cleanup_grace is not None:
+        manifest["cleanupGraceSeconds"] = cleanup_grace
     script.write_text(
         "import json,sys,signal,time,pathlib,os,subprocess\n"
         "if sys.argv[-1]=='describe':\n"
-        " print(json.dumps({'protocol':1,'commands':['run','exec']}));sys.exit()\n"
+        f" print({json.dumps(manifest)!r});sys.exit()\n"
         + (
             "if os.fork()==0:\n"
             " signal.signal(signal.SIGTERM,signal.SIG_IGN)\n"
@@ -498,6 +510,7 @@ def verify_repeated_cancellation(
             assert helper_marker.exists(), "plugin helper did not start"
             helper_status = Path(f"/proc/{int(helper_marker.read_text())}/stat")
         process.send_signal(first_signal)
+        cancelled_at = time.monotonic()
         deadline = time.monotonic() + 5
         while not marker.exists() and time.monotonic() < deadline:
             time.sleep(0.01)
@@ -507,6 +520,9 @@ def verify_repeated_cancellation(
             process.send_signal(signal.SIGTERM)
         stdout, stderr = process.communicate(timeout=10)
         assert process.returncode == 128 + first_signal, (process.returncode, stdout, stderr)
+        if cleanup_grace is not None:
+            elapsed = time.monotonic() - cancelled_at
+            assert cleanup_grace - 0.1 <= elapsed < cleanup_grace + 4, elapsed
         if helper:
             deadline = time.monotonic() + 1
             while True:
@@ -540,6 +556,9 @@ def main():
         verify_lifecycle(controller)
         verify_rejections(directory)
         verify_repeated_cancellation(directory)
+        configured_grace = directory / "configured-grace"
+        configured_grace.mkdir()
+        verify_repeated_cancellation(configured_grace, "exec", cleanup_grace=1)
         for number in (signal.SIGINT, signal.SIGTERM):
             direct = directory / ("direct-" + str(number))
             direct.mkdir()
