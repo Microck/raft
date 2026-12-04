@@ -1,0 +1,15 @@
+{
+  "endpoint": "https://pve.example.net:8006",
+  "node": "pve",
+  "pool": "raft-workspaces",
+  "template_vmid": 9000,
+  "storage": "local-lvm",
+  "owner_id": "REPLACE_WITH_A_RANDOM_UUID",
+  "token_id": "raft@pve!controller",
+  "ca_file": "./pve-root-ca.pem",
+  "guest_cidr": "192.0.2.0/24",
+  "ssh_user": "raft",
+  "ssh_identity": "./id_ed25519",
+  "task_timeout": 300,
+  "boot_timeout": 180
+}

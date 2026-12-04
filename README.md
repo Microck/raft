@@ -74,7 +74,8 @@ raft new --location cloud --disposable
 ```
 
 plugins own their dependencies and provider guarantees. the core CLI still needs
-only Python. see [user plugins](docs/guides/plugins.mdx) and the runnable
+only Python. for KVM guests on Proxmox VE, use the optional
+[Proxmox location plugin](examples/proxmox/README.md). see [user plugins](docs/guides/plugins.mdx) and the runnable
 [sandbox-sdk adapter](examples/sandbox-sdk/README.md).
 
 ## image and workspace control

@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "raft-proxmox"
+version = "0.1.0"
+description = "Optional Proxmox VE QEMU provider for the Raft sandbox CLI"
+readme = "README.md"
+requires-python = ">=3.11"
+
+[project.scripts]
+raft-proxmox = "raft_proxmox:cli"
+
+[tool.setuptools]
+py-modules = ["raft_proxmox"]
