@@ -168,13 +168,17 @@ def verify_live(location):
         for box in sorted(owned):
             try:
                 destroy(box)
-            except RuntimeError as error:
+            except (OSError, RuntimeError) as error:
                 # A failed confirmation may have followed a successful deletion.
-                inventory = live.raft("list", "--location", location, check=False)
+                try:
+                    inventory = live.raft("list", "--location", location, check=False)
+                except OSError as inventory_error:
+                    cleanup_errors.append(f"{box}: {error}. Inventory check: {inventory_error}")
+                    continue
                 if inventory.returncode or any(
                     json.loads(line)["box"] == box for line in inventory.stdout.splitlines()
                 ):
-                    cleanup_errors.append(str(error))
+                    cleanup_errors.append(f"{box}: {error}")
         if cleanup_errors:
             message = "VM test cleanup failed:\n" + "\n".join(cleanup_errors)
             if original is None:
