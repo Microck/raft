@@ -101,10 +101,30 @@ jobs:
           config=json.loads(path.read_text()); config['lab']['image']=fingerprint
           path.write_text(json.dumps(config))
           PY
+      - name: Build and verify an opt-in VM workspace
+        if: matrix.architecture == 'amd64'
+        run: |
+          test -c /dev/kvm
+          python3 raft.py host vm-image lab
+          python3 deploy/verify-vm.py --location lab
+          # Drop the dedicated VM image and its LVM cache before container capacity checks.
+          fingerprint=$(python3 - <<'PY'
+          import json
+          from pathlib import Path
+          path = Path.home() / ".config/raft/incus.json"
+          config = json.loads(path.read_text())
+          print(config["lab"].pop("vmImage"))
+          path.write_text(json.dumps(config))
+          PY
+          )
+          sudo incus --project raft image delete "$fingerprint"
       - name: Diagnose a failed native build
         if: failure()
         run: |
           sudo incus --project raft info raft-builder --show-log || true
+          while IFS= read -r builder; do
+            sudo incus --project raft info "$builder" --show-log || true
+          done < <(sudo incus --project raft list 'raft-vm-builder-' --fast --format csv -c n)
           sudo journalctl -u incus --no-pager -n 80
           df -h /
       - name: Verify retained job results

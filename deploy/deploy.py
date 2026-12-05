@@ -104,7 +104,7 @@ def script(host, body, *arguments, stdin=None):
     return response.stdout.strip()
 
 
-def checked_image(host, fingerprint, architecture):
+def checked_image(host, fingerprint, architecture, *, image_type="container"):
     """Confirm the imported image exists and matches the host architecture."""
     if not re.fullmatch(r"[a-f0-9]{64}", fingerprint):
         raise RuntimeError("Image import returned an invalid fingerprint")
@@ -114,6 +114,8 @@ def checked_image(host, fingerprint, architecture):
     image = next((item for item in images if item["fingerprint"] == fingerprint), None)
     if image is None or image["architecture"] != INCUS_ARCHITECTURES[architecture]:
         raise RuntimeError(f"Imported image is missing or not a native {architecture} image")
+    if image["type"] != image_type:
+        raise RuntimeError(f"Imported image must be an Incus {image_type} image")
     return fingerprint
 
 
@@ -125,13 +127,13 @@ def import_release(host, tag, architecture):
     return checked_image(host, fingerprint, architecture)
 
 
-def import_archive(host, archive, architecture):
+def import_archive(host, archive, architecture, *, image_type="container"):
     """Upload a local image archive over SSH stdin, verify its digest and import it."""
     with Path(archive).open("rb") as source:
         expected = hashlib.file_digest(source, "sha256").hexdigest()
         source.seek(0)
         fingerprint = script(host, ARCHIVE_IMAGE, expected, stdin=source)
-    return checked_image(host, fingerprint, architecture)
+    return checked_image(host, fingerprint, architecture, image_type=image_type)
 
 
 def free_disk(host):

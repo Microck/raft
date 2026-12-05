@@ -509,7 +509,17 @@ def verify_controller_defaults():
         fake.chmod(0o755)
         refusals = [
             subprocess.run(
-                [sys.executable, "-I", "-c", RESERVE_BOX_DISK, "lab", "20", "image:abc", origin],
+                [
+                    sys.executable,
+                    "-I",
+                    "-c",
+                    RESERVE_BOX_DISK,
+                    "lab",
+                    "20",
+                    "image:abc",
+                    origin,
+                    "container",
+                ],
                 env={**os.environ, "PATH": f"{bin_directory}:{os.environ['PATH']}"},
                 capture_output=True,
                 text=True,

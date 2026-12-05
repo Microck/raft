@@ -1,4 +1,4 @@
-"""One-shot CI orchestration; guests are disposable containers, not registered runners."""
+"""One-shot CI orchestration; guests are disposable workspaces, not registered runners."""
 
 import argparse
 import os

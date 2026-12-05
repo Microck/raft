@@ -13,9 +13,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from deploy import ROOT, copy, host_architecture, hosts, remote  # noqa: E402
 
 
-def build(host, alias):
+def build(host, alias, *, image_type="container"):
     """Build and publish a native image under a new alias, returning its fingerprint."""
     architecture = host_architecture(host)
+    vm = image_type == "virtual-machine"
+    vm_flag = " --vm" if vm else ""
+    builder = "raft-vm-builder-" + uuid.uuid4().hex[:8] if vm else "raft-builder"
     started = time.monotonic()
     prefix = "sudo -n incus --project raft"
     aliases = json.loads(remote(host, prefix + " image list --format json"))
@@ -27,49 +30,72 @@ def build(host, alias):
     bases = [
         image
         for image in images
-        if image["type"] == "container"
+        if image["type"] == image_type
         and image["properties"].get("variant") == "default"
         and image["properties"].get("architecture") == architecture
     ]
     if len(bases) != 1:
-        raise RuntimeError("Expected exactly one native Debian 13 default container image")
+        raise RuntimeError(f"Expected exactly one native Debian 13 default {image_type} image")
     fingerprint = bases[0]["fingerprint"]
     # Incus --project selects the source project; the destination must be explicit.
     remote(host, prefix + " image copy images:" + fingerprint + " local: --target-project raft")
-    print("Published base fingerprint: " + fingerprint, flush=True)
+    print(f"Published {image_type} base fingerprint: {fingerprint}; builder: {builder}", flush=True)
     remote(
         host,
-        prefix + " launch " + fingerprint + " raft-builder -c limits.cpu=2 -c limits.memory=4GiB",
+        prefix + f" launch {fingerprint} {builder}{vm_flag} -c limits.cpu=2 -c limits.memory=4GiB",
     )
+    if vm:
+        # Incus reports Running before the guest agent can accept exec or file requests.
+        deadline = time.monotonic() + 120
+        while True:
+            try:
+                remote(host, prefix + f" exec {builder} -- true")
+                break
+            except RuntimeError as error:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(
+                        f"Incus agent did not become ready in {builder}: {error}"
+                    ) from error
+                time.sleep(2)
     # Stage outside /tmp: its boot-time tmpfs mount can hide an early file push.
-    for source, guest, mode in [
-        ("images/incus/build.sh", "/root/raft-build.sh", "755"),
-        ("images/incus/install-voxl.sh", "/root/raft-install-voxl.sh", "755"),
-        ("images/incus/desktop.sh", "/usr/local/bin/raft-desktop", "755"),
-        ("images/incus/desktop-novnc.sh", "/usr/local/bin/raft-desktop-novnc", "755"),
-        ("images/incus/raft-desktop.service", "/etc/systemd/system/raft-desktop.service", "644"),
-        (
-            "images/incus/raft-desktop-voxl.service",
-            "/etc/systemd/system/raft-desktop-voxl.service",
-            "644",
-        ),
-        (
-            "images/incus/raft-desktop-novnc.service",
-            "/etc/systemd/system/raft-desktop-novnc.service",
-            "644",
-        ),
-    ]:
-        staged = "/tmp/" + Path(guest).name
-        copy(host, ROOT / source, staged)
-        remote(host, prefix + f" file push {staged} raft-builder{guest} --mode {mode}")
-    remote(host, prefix + " exec raft-builder -- bash /root/raft-build.sh")
-    remote(host, prefix + " exec raft-builder -- rm /root/raft-build.sh /root/raft-install-voxl.sh")
-    remote(host, prefix + " stop raft-builder --timeout 30")
+    staged = remote(host, "mktemp -d /tmp/raft-build.XXXXXXXX").strip()
+    if not re.fullmatch(r"/tmp/raft-build\.[a-zA-Z0-9]{8}", staged):
+        raise RuntimeError("Host returned an invalid image build staging path")
+    try:
+        for source, guest, mode in [
+            ("images/incus/build.sh", "/root/raft-build.sh", "755"),
+            ("images/incus/install-voxl.sh", "/root/raft-install-voxl.sh", "755"),
+            ("images/incus/desktop.sh", "/usr/local/bin/raft-desktop", "755"),
+            ("images/incus/desktop-novnc.sh", "/usr/local/bin/raft-desktop-novnc", "755"),
+            (
+                "images/incus/raft-desktop.service",
+                "/etc/systemd/system/raft-desktop.service",
+                "644",
+            ),
+            (
+                "images/incus/raft-desktop-voxl.service",
+                "/etc/systemd/system/raft-desktop-voxl.service",
+                "644",
+            ),
+            (
+                "images/incus/raft-desktop-novnc.service",
+                "/etc/systemd/system/raft-desktop-novnc.service",
+                "644",
+            ),
+        ]:
+            path = f"{staged}/{Path(guest).name}"
+            copy(host, ROOT / source, path)
+            remote(host, prefix + f" file push {path} {builder}{guest} --mode {mode}")
+    finally:
+        remote(host, f"rm -f -- {staged}/* && rmdir -- {staged}")
+    remote(host, prefix + f" exec {builder} -- bash /root/raft-build.sh")
+    remote(host, prefix + f" exec {builder} -- rm /root/raft-build.sh /root/raft-install-voxl.sh")
+    remote(host, prefix + f" stop {builder} --timeout 30")
     print(
         remote(
             host,
             prefix
-            + " publish raft-builder --alias "
+            + f" publish {builder} --alias "
             + shlex.quote(alias)
             + " --compression gzip description="
             + shlex.quote(f"Raft Debian 13 {architecture} development workspace"),
@@ -77,7 +103,7 @@ def build(host, alias):
     )
     # Build failures intentionally retain their named builder for diagnostics.
     # A successful immutable publication no longer needs its writable builder.
-    remote(host, prefix + " delete raft-builder")
+    remote(host, prefix + f" delete {builder}")
     published = json.loads(remote(host, prefix + " image list " + alias + " --format json"))
     fingerprint = next(
         image["fingerprint"]
@@ -88,7 +114,7 @@ def build(host, alias):
     # reports a usable box; init prepares the native cache without booting a guest.
     cache_probe = "raft-image-cache-" + uuid.uuid4().hex[:8]
     print("Preparing optimized image cache with " + cache_probe, flush=True)
-    remote(host, prefix + " init " + fingerprint + " " + cache_probe)
+    remote(host, prefix + f" init {fingerprint} {cache_probe}{vm_flag}")
     remote(host, prefix + " delete " + cache_probe)
     print(
         f"Native {architecture} image built in {time.monotonic() - started:.1f} seconds", flush=True

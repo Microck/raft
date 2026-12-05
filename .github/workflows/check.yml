@@ -34,6 +34,7 @@ jobs:
       - run: uv run python deploy/verify-features.py
       - run: uv run python deploy/verify-self-update.py
       - run: uv run python deploy/verify-plugins.py
+      - run: uv run python deploy/verify-vm.py
       - name: Exercise optional sandbox-sdk plugin
         if: matrix.python == '3.14'
         working-directory: examples/sandbox-sdk
