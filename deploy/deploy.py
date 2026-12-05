@@ -12,6 +12,7 @@ import shlex
 from pathlib import Path
 import subprocess
 import sys
+import uuid
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -134,6 +135,24 @@ def import_archive(host, archive, architecture, *, image_type="container"):
         source.seek(0)
         fingerprint = script(host, ARCHIVE_IMAGE, expected, stdin=source)
     return checked_image(host, fingerprint, architecture, image_type=image_type)
+
+
+def prepare_image_cache(host, fingerprint, *, image_type):
+    """Populate the shared pool cache without booting a workspace."""
+    cache_probe = "raft-image-cache-" + uuid.uuid4().hex[:8]
+    print("Preparing optimized image cache with " + cache_probe, flush=True)
+    flags = ["--vm"] if image_type == "virtual-machine" else []
+    script(
+        host,
+        """set -eu
+sudo -n incus --project raft init "$@"
+trap 'sudo -n incus --project raft delete "$2" --force; exit 1' HUP INT TERM
+sudo -n incus --project raft delete "$2"
+""",
+        fingerprint,
+        cache_probe,
+        *flags,
+    )
 
 
 def free_disk(host):

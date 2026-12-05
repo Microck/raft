@@ -10,7 +10,7 @@ import time
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from deploy import ROOT, copy, host_architecture, hosts, remote  # noqa: E402
+from deploy import ROOT, copy, host_architecture, hosts, prepare_image_cache, remote  # noqa: E402
 
 
 def build(host, alias, *, image_type="container"):
@@ -110,12 +110,7 @@ def build(host, alias, *, image_type="container"):
         for image in published
         if any(item["name"] == alias for item in image["aliases"])
     )
-    # Unpacking a full image can take a minute. Pay it during setup, before new
-    # reports a usable box; init prepares the native cache without booting a guest.
-    cache_probe = "raft-image-cache-" + uuid.uuid4().hex[:8]
-    print("Preparing optimized image cache with " + cache_probe, flush=True)
-    remote(host, prefix + f" init {fingerprint} {cache_probe}{vm_flag}")
-    remote(host, prefix + " delete " + cache_probe)
+    prepare_image_cache(host, fingerprint, image_type=image_type)
     print(
         f"Native {architecture} image built in {time.monotonic() - started:.1f} seconds", flush=True
     )

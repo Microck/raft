@@ -4,6 +4,8 @@ import argparse
 import importlib.util
 import json
 import os
+import re
+import sys
 from pathlib import Path
 import tempfile
 
@@ -33,11 +35,45 @@ def verify_arguments():
             )
 
 
+def verify_reservations():
+    # Run the production host-side calculation without a storage host.
+    from raft import BOX_DISK_ACCOUNTING, GIB
+
+    accounting = {}
+    exec(BOX_DISK_ACCOUNTING, accounting)
+    reserve = accounting["image_disk_reservations"]
+    mib = 1024**2
+    state, extent = 500 * mib, 4 * mib
+    image = 20 * GIB
+    default = 10 * GIB
+    assert (
+        reserve(image, default, root_bytes=image, state=state, extent=extent) == [image + state] * 2
+    )
+    assert reserve(image, default, root_bytes=image, state=state, extent=extent, cached=True) == [
+        image + state
+    ]
+    assert reserve(image + GIB, default, root_bytes=image + 1, state=state, extent=extent) == [
+        image + GIB + state,
+        image + extent + state,
+    ]
+    assert accounting["reserved_disk_bytes"](image + 1, state, 8 * mib) == image + 512 * mib
+
+
 def verify_live(location):
     owned = set()
 
     def create(*arguments):
-        box = live.raft(*arguments).stdout.strip()
+        response = live.raft(*arguments, check=False)
+        if response.returncode:
+            handle = re.search(
+                r"^(?:VM creation|Recovery) handle: ([^\s:]+:rf-[a-f0-9]{16})$",
+                response.stderr,
+                re.MULTILINE,
+            )
+            if handle:
+                owned.add(handle[1])
+            raise RuntimeError(f"Raft {arguments!r} failed: {response.stderr.strip()}")
+        box = response.stdout.strip()
         owned.add(box)
         return box
 
@@ -127,8 +163,23 @@ def verify_live(location):
         assert result.stdout.strip() == "kvm", result
         assert live.raft("list", "--location", location).stdout == before
     finally:
-        for box in owned:
-            live.raft("destroy", box)
+        original = sys.exc_info()[1]
+        cleanup_errors = []
+        for box in sorted(owned):
+            try:
+                destroy(box)
+            except RuntimeError as error:
+                # A failed confirmation may have followed a successful deletion.
+                inventory = live.raft("list", "--location", location, check=False)
+                if inventory.returncode or any(
+                    json.loads(line)["box"] == box for line in inventory.stdout.splitlines()
+                ):
+                    cleanup_errors.append(str(error))
+        if cleanup_errors:
+            message = "VM test cleanup failed:\n" + "\n".join(cleanup_errors)
+            if original is None:
+                raise RuntimeError(message)
+            original.add_note(message)
     print(
         "Native VM creation, exec, usage, sync, detached jobs, forwarding, snapshots, recovery and run passed."
     )
@@ -139,7 +190,8 @@ if __name__ == "__main__":
     parser.add_argument("--location")
     args = parser.parse_args()
     verify_arguments()
+    verify_reservations()
     if args.location:
         verify_live(args.location)
     else:
-        print("VM CLI arguments and missing-image behavior passed.")
+        print("VM CLI arguments, missing-image behavior and disk reservation math passed.")
