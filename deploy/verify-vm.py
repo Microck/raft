@@ -1,6 +1,7 @@
 """Verify opt-in CLI behavior and the native VM lifecycle on an isolated Incus host."""
 
 import argparse
+from contextlib import ExitStack
 import importlib.util
 import json
 import os
@@ -8,10 +9,12 @@ import re
 import sys
 from pathlib import Path
 import tempfile
+from uuid import uuid4
 
 spec = importlib.util.spec_from_file_location("live", Path(__file__).with_name("verify-live.py"))
 live = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(live)
+from raft import GIB  # noqa: E402
 
 
 def verify_arguments():
@@ -37,7 +40,7 @@ def verify_arguments():
 
 def verify_reservations():
     # Run the production host-side calculation without a storage host.
-    from raft import BOX_DISK_ACCOUNTING, GIB
+    from raft import BOX_DISK_ACCOUNTING
 
     accounting = {}
     exec(BOX_DISK_ACCOUNTING, accounting)
@@ -57,6 +60,75 @@ def verify_reservations():
         image + extent + state,
     ]
     assert accounting["reserved_disk_bytes"](image + 1, state, 8 * mib) == image + 512 * mib
+
+
+def verify_large_image(location, owned):
+    """Compare Raft admission with real Incus thin volumes for a 20 GiB image."""
+    name = "raft-vm-size-" + uuid4().hex[:8]
+    image_gib = 20
+
+    def pool():
+        report = live.raft("capacity", "--location", location, "--json")
+        return json.loads(report.stdout)["host"]["boxDiskPool"]
+
+    def init_vm(source, instance, storage):
+        live.incus(
+            location,
+            "init",
+            source,
+            instance,
+            "--vm",
+            "--storage",
+            storage,
+            "-d",
+            f"root,size={image_gib}GiB",
+        )
+
+    config_path = Path(live.CONTROLLER_HOME.name) / ".config/raft/incus.json"
+    original_config = config_path.read_text()
+    with ExitStack() as cleanup:
+        # A stopped blank VM can publish a sparse native image without a second OS build.
+        init_vm("--empty", name, "raft-data")
+        cleanup.callback(live.incus, location, "delete", name, "--force")
+        live.incus(location, "publish", name, "--alias", name)
+        images = json.loads(live.incus(location, "image", "list", name, "--format", "json"))
+        fingerprint = next(
+            image["fingerprint"]
+            for image in images
+            if any(a["name"] == name for a in image["aliases"])
+        )
+        cleanup.callback(live.incus, location, "image", "delete", fingerprint)
+
+        prewarm = name + "-cache"
+        init_vm(fingerprint, prewarm, "raft-data")
+        live.incus(location, "delete", prewarm, "--force")
+        config = json.loads(original_config)
+        config[location]["vmImage"] = fingerprint
+        cleanup.callback(config_path.write_text, original_config)
+        config_path.write_text(json.dumps(config))
+
+        before = pool()
+        # Fits under the old estimate (10 GiB cache) and exceeds the pool with the real cache.
+        free = before["totalBytes"] - before["reservedBytes"]
+        requested = free // GIB - image_gib + 1
+        assert requested >= image_gib, "The test needs room for two 20 GiB volumes"
+        rejected = live.raft(
+            "new", "--location", location, "--vm", "--disk", f"{requested}GiB", check=False
+        )
+        if rejected.returncode == 0:
+            owned.add(rejected.stdout.strip())
+        assert rejected.returncode == 1 and "own box disks would need" in rejected.stderr, rejected
+        assert pool()["reservedBytes"] == before["reservedBytes"]
+
+        initialized = name + "-lvm"
+        init_vm(fingerprint, initialized, "raft-disks")
+        with ExitStack() as box_cleanup:
+            box_cleanup.callback(live.incus, location, "delete", initialized, "--force")
+            allocated = pool()["reservedBytes"] - before["reservedBytes"]
+        cache = pool()["reservedBytes"] - before["reservedBytes"]
+        assert cache >= image_gib * GIB + 500 * 1024**2, cache
+        assert allocated == 2 * cache, (allocated, cache)
+    print("Large native VM image: refused overcommit and measured both cache and VM volumes.")
 
 
 def verify_live(location):
@@ -85,6 +157,7 @@ def verify_live(location):
         return json.loads(live.raft("info", box).stdout)
 
     try:
+        verify_large_image(location, owned)
         # A pinned VM image must leave the default creation path on containers.
         container = create("new", "--location", location, "--disposable")
         assert metadata(container)["type"] == "container"
