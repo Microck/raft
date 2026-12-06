@@ -33,7 +33,7 @@ import raft_jobs
 import raft_output
 import raft_plugins
 
-__version__ = "0.10.0"
+__version__ = "0.11.0"
 
 CONFIG = Path.home() / ".config/raft/incus.json"
 # Controller defaults for new live apart from the location inventory, so location
@@ -2435,8 +2435,6 @@ def creation_location(args):
     if location is None:
         location = default_location(configured_defaults())
     entry = settings(location)
-    if getattr(args, "vm", False) and "plugin" in entry:
-        raise ValueError("--vm requires an Incus location")
     return location, entry
 
 

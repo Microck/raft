@@ -88,6 +88,8 @@ def describe(location, entry):
         or len(set(commands)) != len(commands)
     ):
         raise ValueError(f"Plugin {location} commands must be a nonempty list of Raft actions")
+    if type(manifest.get("vm", False)) is not bool:
+        raise ValueError(f"Plugin {location} vm capability must be a boolean")
     return manifest
 
 
@@ -95,6 +97,8 @@ def run(location, entry, args):
     manifest = describe(location, entry)
     if args.action not in manifest["commands"]:
         raise ValueError(f"Plugin {location} does not support {args.action}")
+    if getattr(args, "vm", False) and not manifest.get("vm", False):
+        raise ValueError(f"Plugin {location} does not support --vm")
 
     class Cancelled(BaseException):
         def __init__(self, number):

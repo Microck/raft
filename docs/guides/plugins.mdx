@@ -78,6 +78,9 @@ must be side-effect-free and print exactly one JSON object on stdout:
 {"protocol": 1, "commands": ["new", "list", "info", "exec", "destroy"]}
 ```
 
+A plugin that accepts `--vm` for its creation commands declares `"vm": true`
+in the handshake. Omission leaves `--vm` unavailable for that location.
+
 Only declared commands run. Supported command names are `new`, `run`, `recover`,
 `list`, `capacity`, `doctor`, `gc`, `prune`, `policy`, `note`, `info`, `stop`,
 `resume`, `extend`, `destroy`, `ssh`, `exec`, `sync`, `upload`, `download`,
@@ -142,6 +145,11 @@ The repository's `examples/sandbox-sdk/` adapter uses
 [`@opencoredev/sandbox-sdk`](https://github.com/opencoredev/sandbox-sdk). It keeps
 Node.js and provider SDK dependencies outside the Raft installation. Its README
 covers provider setup, supported commands and the isolated smoke check.
+
+## Hyper-V adapter
+
+The [Raft Hyper-V plugin](https://github.com/Microck/raft-hyperv) uses Windows
+OpenSSH and Hyper-V to run Ubuntu VM workspaces with `--vm`.
 
 ## Why an executable protocol
 

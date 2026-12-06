@@ -41,6 +41,8 @@ if action == "describe":
     assert sys.stdin.read() == ""
     replies = {
         "good": {"protocol": 1, "commands": commands},
+        "vm": {"protocol": 1, "commands": commands, "vm": True},
+        "bad-vm": {"protocol": 1, "commands": commands, "vm": "true"},
         "version": {"protocol": 2, "commands": commands},
         "array": [],
         "missing": {"protocol": 1},
@@ -63,6 +65,7 @@ def write_record(directory, record):
     (directory / "info.json").write_text(json.dumps(record))
 
 if action == "new":
+    assert bool(args.get("vm")) == (mode == "vm")
     # This provider has a fixed template. Native sizing defaults would break it.
     if args["cpu"] is not None or args["memory"] is not None:
         raise SystemExit("fixed-template provider rejects explicit sizing")
@@ -368,6 +371,24 @@ def verify_lifecycle(controller):
     )
 
 
+def verify_vm_capability(directory):
+    work = directory / "vm"
+    work.mkdir()
+    controller = Controller(work)
+    controller.add()
+    args = ("new", "--location", "cloud", "--vm")
+    result = controller.raft(*args, code=1)
+    assert "does not support --vm" in result.stderr, result.stderr
+    assert controller.actions() == b"", "VM creation reached a plugin without VM support"
+
+    controller.raft("plugin", "remove", "cloud")
+    controller.add(mode="vm")
+    created = controller.raft(*args).stdout.strip()
+    assert controller.info(created)["box"] == created
+    controller.raft("destroy", created)
+    print("VM capability: rejects unsupported locations and routes --vm to opt-in plugins")
+
+
 def verify_rejections(directory):
     modes = [
         "version",
@@ -376,6 +397,7 @@ def verify_rejections(directory):
         "string-commands",
         "nonstring-command",
         "management-command",
+        "bad-vm",
         "malformed",
     ]
     for mode in modes:
@@ -538,6 +560,7 @@ def main():
         controller = Controller(directory)
         verify_registration(controller)
         verify_lifecycle(controller)
+        verify_vm_capability(directory)
         verify_rejections(directory)
         verify_repeated_cancellation(directory)
         for number in (signal.SIGINT, signal.SIGTERM):
