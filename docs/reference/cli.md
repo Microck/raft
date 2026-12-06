@@ -27,15 +27,15 @@ must document its own guarantees and reject options it cannot honor.
 
 ### `new`
 
-`raft new [-h] [--location LOCATION] [--ttl TTL] [--cpu CPU] [--memory MEMORY] [--disk SIZE] [--disposable | --persistent] [--from LOCATION:BOX/SNAPSHOT] [--purpose PURPOSE] [--owner OWNER] [--next NEXT]`
+`raft new [-h] [--location LOCATION] [--ttl TTL] [--cpu CPU] [--memory MEMORY] [--disk SIZE] [--disposable | --persistent] [--vm | --from LOCATION:BOX/SNAPSHOT] [--purpose PURPOSE] [--owner OWNER] [--next NEXT]`
 
-Create and start a box; stdout is its exact `LOCATION:rf-` handle with 16 lowercase hex digits. Guest services may still be starting. Explicit flags override controller defaults; image-based built-ins are first location, 600 seconds, 1 CPU, 2GiB, shared disk and persistent. `--from` copies a named same-host snapshot, keeps its sizes unless overridden, and never inherits its note. Its source may run. `--disk shared` is rejected with `--from`. See [defaults](./configuration.mdx#defaults-for-new).
+Create and start a box; stdout is its exact `LOCATION:rf-` handle with 16 lowercase hex digits. Guest services may still be starting. Use `--vm` to boot the location’s pinned VM image. Explicit flags override controller defaults; image-based built-ins are first location, 600 seconds, 1 CPU, 2GiB, shared disk and persistent. `--from` copies a named same-host snapshot, keeps its instance type and sizes unless the sizes are overridden, and never inherits its note. Its source may run. `--disk shared` is rejected with `--from`. See [defaults](./configuration.mdx#defaults-for-new).
 
 ### `run`
 
-`raft run [-h] [--location LOCATION] [--cpu CPU] [--memory MEMORY] [--disk SIZE] [--from LOCATION:BOX/SNAPSHOT] [--purpose PURPOSE] [--owner OWNER] [--next NEXT] [--timeout TIMEOUT] [--push DIRECTORY | --push-all DIRECTORY] [--cwd CWD] [--pull GUEST_DIRECTORY NEW_LOCAL_DIRECTORY] -- COMMAND [ARG ...]`
+`raft run [-h] [--location LOCATION] [--cpu CPU] [--memory MEMORY] [--disk SIZE] [--vm | --from LOCATION:BOX/SNAPSHOT] [--purpose PURPOSE] [--owner OWNER] [--next NEXT] [--timeout TIMEOUT] [--push DIRECTORY | --push-all DIRECTORY] [--cwd CWD] [--pull GUEST_DIRECTORY NEW_LOCAL_DIRECTORY] -- COMMAND [ARG ...]`
 
-Create a disposable box, wait for command readiness, optionally upload, execute, collect directories and clean up. `--timeout` is 1 to 2,591,880 seconds, default 600, for all setup/upload/execution. Collection and cleanup each get 30 seconds. `--push` selects Git-tracked/unignored files without `.git` and rejects submodules; `--push-all` copies the full inspected tree. `--cwd` defaults to `/workspace/project` with upload or `/workspace` without it. Upload destinations must be new with an existing parent. Repeat `--pull` to collect directories into absent local destinations with existing parents, even after payload failure. See [CI limits and exit codes](../guides/ci-jobs.mdx).
+Create a disposable box, optionally a VM with `--vm`, and wait for command readiness, optionally upload, execute, collect directories and clean up. `--timeout` is 1 to 2,591,880 seconds, default 600, for all setup/upload/execution. Collection and cleanup each get 30 seconds. `--push` selects Git-tracked/unignored files without `.git` and rejects submodules; `--push-all` copies the full inspected tree. `--cwd` defaults to `/workspace/project` with upload or `/workspace` without it. Upload destinations must be new with an existing parent. Repeat `--pull` to collect directories into absent local destinations with existing parents, even after payload failure. See [CI limits and exit codes](../guides/ci-jobs.mdx).
 
 ### `plugin`
 
@@ -83,6 +83,12 @@ For a location, give free-text guidance or `--clear`. For a box, give `--purpose
 `raft host add [-h] --ssh SSH [--image-release TAG | --image-archive PATH | --build] [--dry-run] [--yes] [--disk-pool SIZE] location`
 
 Onboard a dedicated Ubuntu host. `--ssh` requires key-based access and passwordless sudo. The default image release matches your CLI; image options are mutually exclusive. `--dry-run` checks and prints the plan without changes; `--yes` applies without prompting and is required without a terminal. `--disk-pool` opts into own disks in whole GiB. Deployment files must come from npm or a source checkout, not the CLI-only wheel. Failed final checks unregister the location but leave host changes. See [setup](../operations.mdx).
+
+### `host vm-image`
+
+`raft host vm-image LOCATION [--image-archive PATH]`
+
+Build and pin a native VM image for an existing Incus location. Pass `--image-archive` to import a trusted unified Raft VM image instead. The Incus host needs KVM. The command requires deployment files from npm or a source checkout.
 
 ### `list`
 
@@ -256,7 +262,7 @@ Export a stopped persistent box and snapshots to a new private gzip archive. Inc
 
 `raft usage [-h] box`
 
-Print running guest CPU/memory counters and filesystem space as JSON. `filesystemScope` distinguishes shared-pool space from the box's own disk; shared counters are not per-box usage.
+Print running guest CPU/memory counters and filesystem space as JSON. `filesystemScope` distinguishes shared-pool space from the box's own disk; a shared-pool VM reports space within its guest filesystem. A shared-pool container reports pool-wide space.
 
 ### `completions`
 

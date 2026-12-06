@@ -56,14 +56,35 @@ DEFAULT_MEMORY = "2GiB"
 # it and what happens to it next. Each value is free text; purpose is required.
 BOX_NOTE_FIELDS = ["purpose", "owner", "next"]
 
-USAGE = """import json, shutil
+VM = "virtual-machine"
+KVM_CHECK = """test -c /dev/kvm && test -w /dev/kvm || { echo 'VM workspaces require usable KVM on the Incus host' >&2; exit 1; }
+"""
+
+USAGE = """import json, os, shutil, sys
 from pathlib import Path
 group = Path('/sys/fs/cgroup')
 disk = shutil.disk_usage('/workspace')
+if sys.argv[1] == 'virtual-machine':
+    memory = dict(line.split()[:2] for line in Path('/proc/meminfo').read_text().splitlines())
+    limit = int(memory['MemTotal:']) * 1024
+    used = limit - int(memory['MemAvailable:']) * 1024
+    user, nice, system, _, _, irq, softirq, *_ = map(
+        int, Path('/proc/stat').read_text().splitlines()[0].split()[1:]
+    )
+    hz = os.sysconf('SC_CLK_TCK')
+    cpu = {
+        'user_usec': str((user + nice) * 1000000 // hz),
+        'system_usec': str((system + irq + softirq) * 1000000 // hz),
+        'usage_usec': str((user + nice + system + irq + softirq) * 1000000 // hz),
+    }
+else:
+    used = int((group / 'memory.current').read_text())
+    limit = (group / 'memory.max').read_text().strip()
+    cpu = dict(line.split() for line in (group / 'cpu.stat').read_text().splitlines())
 print(json.dumps({
-    'memoryBytes': int((group / 'memory.current').read_text()),
-    'memoryLimit': (group / 'memory.max').read_text().strip(),
-    'cpuTime': dict(line.split() for line in (group / 'cpu.stat').read_text().splitlines()),
+    'memoryBytes': used,
+    'memoryLimit': str(limit),
+    'cpuTime': cpu,
     'effectiveCpus': (group / 'cpuset.cpus.effective').read_text().strip(),
     'filesystemUsedBytes': disk.used,
     'filesystemAvailableBytes': disk.free,
@@ -661,6 +682,35 @@ def host_add(args):
     print(f"{args.location} is ready: raft new --location {args.location}")
 
 
+def host_vm_image(args):
+    """Build or import a native Raft VM image and pin it for this location."""
+    entry = settings(args.location)
+    host = entry.get("ssh")
+    if host is None:
+        raise ValueError("VM images require an Incus location")
+    module = deploy_module("deploy.py" if args.image_archive else "build-image.py")
+    transaction(args.location, KVM_CHECK)
+    if args.image_archive:
+        fingerprint = module.import_archive(
+            host, args.image_archive, module.host_architecture(host), image_type=VM
+        )
+        module.prepare_image_cache(host, fingerprint, image_type=VM)
+    else:
+        alias = "raft-vm-" + uuid.uuid4().hex[:8]
+        fingerprint = module.build(host, alias, image_type=VM)
+
+    def pin(inventory):
+        current = inventory.get(args.location)
+        if current is None or any(current.get(key) != entry.get(key) for key in ("ssh", "vmImage")):
+            raise ValueError(
+                "Location changed during image preparation. Inspect it before pinning the new image."
+            )
+        current["vmImage"] = fingerprint
+
+    edit_configuration(pin)
+    print(f"{args.location} VM image: {fingerprint}")
+
+
 def parse_handle(value):
     location, separator, name = value.partition(":")
     if not separator or not name or any(ord(char) < 32 or ord(char) == 127 for char in value):
@@ -764,7 +814,7 @@ def box_disk_pool():
         return None
     config = query('/1.0/storage-pools/' + POOL)['config']
     thinpool = config['lvm.thinpool_name']
-    columns = 'lv_name,lv_size,pool_lv,data_percent,metadata_percent'
+    columns = 'lv_name,lv_size,pool_lv,data_percent,metadata_percent,vg_extent_size'
     report = subprocess.run(['lvs', '--reportformat', 'json', '--units', 'b', '--nosuffix', '-o', columns, config['lvm.vg_name']], check=True, capture_output=True)
     volumes = json.loads(report.stdout)['report'][0]['lv']
     pool = next(volume for volume in volumes if volume['lv_name'] == thinpool)
@@ -774,12 +824,34 @@ def box_disk_pool():
     return {
         'totalBytes': total,
         'reservedBytes': sum(int(volume['lv_size']) for volume in volumes if volume['pool_lv'] == thinpool),
+        'extentBytes': int(pool['vg_extent_size']),
         'usedBytes': int(total * float(pool['data_percent']) / 100) if active else None,
         'metadataUsedPercent': float(pool['metadata_percent']) if active else None,
-        # Incus caches the image as a thin volume of the pool's volume.size, or
-        # its 10 GiB default, and starts each own-disk box as a snapshot of it.
+        # Container caches use the pool size. VM caches can grow to fit the image.
         'imageVolumeBytes': size_bytes(config.get('volume.size', '10GiB')),
     }
+
+def vm_state_bytes(root):
+    # Incus adds a filesystem volume for VM firmware and configuration. LVM
+    # snapshots, image cache entries and recovered VM disks each carry one.
+    size = root.get('size.state') or '500MiB'
+    if size.endswith('MiB') and size[:-3].isdigit():
+        return int(size[:-3]) * 1024**2
+    return size_bytes(size)
+
+
+def reserved_disk_bytes(root, state, extent):
+    # LVM rounds the root disk and the VM configuration volume independently.
+    return sum((size + extent - 1) // extent * extent for size in (root, state))
+
+
+def image_disk_reservations(requested, pool_default, *, root_bytes=0, state=0, extent=1, cached=False):
+    cache_bytes = max(pool_default, root_bytes)
+    added = [reserved_disk_bytes(max(requested, cache_bytes), state, extent)]
+    if not cached:
+        added.append(reserved_disk_bytes(cache_bytes, state, extent))
+    return added
+
 
 def reserve(location, pool, added, origin=''):
     # Exit with the reason unless thin volumes of the added sizes fit in full.
@@ -812,7 +884,7 @@ disk = shutil.disk_usage('/var/lib/incus')
 space = query('/1.0/storage-pools/raft-data/resources')['space']
 own = box_disk_pool()
 if own is not None:
-    del own['imageVolumeBytes']
+    del own['imageVolumeBytes'], own['extentBytes']
 print(json.dumps({
     'cpus': len(os.sched_getaffinity(0)),
     'memoryTotalBytes': int(memory['MemTotal:']) * 1024,
@@ -834,24 +906,46 @@ print(json.dumps({
 RESERVE_BOX_DISK = (
     BOX_DISK_ACCOUNTING
     + """
-location, requested, source, origin = sys.argv[1], int(sys.argv[2]) * GIB, sys.argv[3], sys.argv[4]
+location, requested, source, origin, kind = sys.argv[1:]
+requested = int(requested) * GIB
+vm = kind == 'virtual-machine'
 pool = box_disk_pool()
 added = []
 if source.startswith('image:'):
-    if requested:
-        image = pool['imageVolumeBytes'] if pool else 0
-        added.append(max(requested, image))
-        # Incus caches the image in the pool the first time an own-disk box needs it.
-        volume = f'/1.0/storage-pools/{POOL}/volumes/image/{source[6:]}'
-        if pool and subprocess.run(['incus', 'query', volume], capture_output=True).returncode:
-            added.append(image)
+    if requested and pool is None:
+        added.append(requested)
+    elif requested:
+        fingerprint = source.removeprefix('image:')
+        volume = f'/1.0/storage-pools/{POOL}/volumes/image/{fingerprint}'
+        cached = not subprocess.run(['incus', 'query', volume], capture_output=True).returncode
+        root_bytes, state, extent = 0, 0, 1
+        if vm:
+            # Incus records the unpacked virtual disk size in its shared image volume.
+            # A compressed archive's size cannot tell us how much LVM space it needs.
+            shared_volume = f'/1.0/storage-pools/raft-data/volumes/image/{fingerprint}'
+            try:
+                root_bytes = int(query(shared_volume)['config']['volatile.rootfs.size'])
+            except (subprocess.CalledProcessError, KeyError, ValueError):
+                root_bytes = 0
+            if root_bytes <= 0:
+                sys.exit(f'{location}: VM image has no measured disk size. Prepare it again with '
+                         f'raft host vm-image {location} before creating an own-disk VM.')
+            if requested < root_bytes:
+                sys.exit(f'{location}: VM disk is smaller than the image virtual disk '
+                         f'({root_bytes / GIB:.2f} GiB); nothing was created.')
+            state, extent = vm_state_bytes({}), pool['extentBytes']
+        added.extend(image_disk_reservations(
+            requested, pool['imageVolumeBytes'],
+            root_bytes=root_bytes, state=state, extent=extent, cached=cached
+        ))
 else:
     path = '/1.0/instances/' + source.replace('/', '/snapshots/') + '?project=raft'
     root = query(path)['expanded_devices']['root']
-    if root.get('pool') == POOL:
-        added.append(max(requested, size_bytes(root['size'])))
-    elif requested:
-        added.append(requested)
+    current = size_bytes(root['size']) if root.get('pool') == POOL else 0
+    if current or requested:
+        state = vm_state_bytes(root) if vm else 0
+        extent = pool['extentBytes'] if vm and pool else 1
+        added.append(reserved_disk_bytes(max(requested, current), state, extent))
 reserve(location, pool, added, origin)
 """
 )
@@ -875,17 +969,26 @@ with tarfile.open(archive, 'r|gz') as backup:
 if index.get('pool') != POOL:
     print(SHARED_POOL)
     sys.exit()
-size = size_bytes(index['config']['container']['expanded_devices']['root']['size'])
-reserve(location, box_disk_pool(), [size] * (1 + len(index.get('snapshots') or [])))
+# Incus names this backup config key 'container' for both instance types.
+root = index['config']['container']['expanded_devices']['root']
+pool = box_disk_pool()
+vm = index.get('type') == 'virtual-machine'
+state = vm_state_bytes(root) if vm else 0
+extent = pool['extentBytes'] if vm and pool else 1
+size = reserved_disk_bytes(size_bytes(root['size']), state, extent)
+reserve(location, pool, [size] * (1 + len(index.get('snapshots') or [])))
 print(POOL)
 """
 )
 
 
-def reserve_box_disk(location, disk, source, origin=""):
+def reserve_box_disk(location, disk, source, origin="", *, vm=False):
     """Shell line that refuses an own-disk volume raft-disks could not hold in full."""
     size = str(gib(disk) if disk else 0)
-    return shlex.join(["python3", "-c", RESERVE_BOX_DISK, location, size, source, origin]) + "\n"
+    kind = VM if vm else "container"
+    return (
+        shlex.join(["python3", "-c", RESERVE_BOX_DISK, location, size, source, origin, kind]) + "\n"
+    )
 
 
 # Agents read capacity output to plan work. Earlier wording that looked like a cap
@@ -1067,6 +1170,7 @@ def doctor(location):
     script += (
         f"project = {PROJECT!r}\nshared_pool = {SHARED_POOL!r}\nbox_disk_pool = {BOX_DISK_POOL!r}\n"
     )
+    script += f"vm_configured = {bool(settings(location).get('vmImage'))!r}\n"
     script += """
 def checked(*command):
     response = subprocess.run(command, capture_output=True, text=True)
@@ -1084,8 +1188,10 @@ if box_disk_pool in pools:
 else:
     print('own box disks: not enabled (redeploy with --disk-pool SIZE)')
 boxes = json.loads(checked('incus', '--project', project, 'list', '--fast', '--format', 'json'))
-print(str(sum(box['config'].get('user.raft') == 'true' for box in boxes))
-      + ' saved boxes; system containers (shared host kernel)')
+boxes = [box for box in boxes if box['config'].get('user.raft') == 'true']
+vms = sum(box['type'] == 'virtual-machine' for box in boxes)
+mode = f'{vms} virtual machines' if vm_configured or vms else 'system containers (shared host kernel)'
+print(f'{len(boxes)} saved boxes; {mode}')
 """
     print(location + ": ", end="", flush=True)
     print(host_read(location, script), end="")
@@ -1230,12 +1336,39 @@ def own_disk(size):
     ]
 
 
+def create_box(location, name, setup, *arguments, expires_on_init=False, rollback=False):
+    """Run allocation and startup under the lifecycle lock, returning the new handle."""
+    handle = f"{location}:{name}"
+    start = 'incus --project raft start "$name"'
+    if not expires_on_init:
+        start += (
+            ' && incus --project raft config set "$name" '
+            'user.raft.expires="$(( $(date +%s) + lifetime ))"'
+        )
+        if rollback:
+            # Roll back only the VM initialized above, while still holding the host lock.
+            start += ' || { status=$?; incus --project raft delete "$name" --force || true; exit "$status"; }'
+    try:
+        transaction(location, setup + "; " + start, *arguments)
+    except KeyboardInterrupt:
+        if rollback:
+            print(f"VM creation handle: {handle}", file=sys.stderr)
+        raise
+    except (OSError, RuntimeError) as error:
+        if rollback:
+            # SSH can fail before the controller receives the rollback result.
+            raise RuntimeError(f"{error}\nVM creation handle: {handle}") from error
+        raise
+    return handle
+
+
 def new(args, *, run_id=None, on_allocate=None):
     box_fields = box_note(args)
     # Sizes are filled here only for boxes from the image; a box from a snapshot
     # keeps the snapshot's CPU, RAM and disk unless a flag overrides them.
     from_config = apply_new_defaults(args)
     source = None
+    vm = getattr(args, "vm", False)
     if args.template:
         handle, separator, snapshot = args.template.partition("/")
         if not separator:
@@ -1245,11 +1378,16 @@ def new(args, *, run_id=None, on_allocate=None):
         if args.location is not None and args.location != location:
             raise ValueError("Snapshot templates must stay on their source host")
         args.location = location
-        instance(location, original)
+        vm = instance(location, original)["type"] == VM
         source = original + "/" + snapshot
     if source is None:
-        source = settings(args.location).get("image", "")
-        if not isinstance(source, str) or not re.fullmatch(r"[a-f0-9]{64}", source):
+        source = settings(args.location).get("vmImage" if vm else "image", "")
+        valid_image = isinstance(source, str) and re.fullmatch(r"[a-f0-9]{64}", source)
+        if vm and not valid_image:
+            raise ValueError(
+                f"{args.location} has no pinned VM image. Run raft host vm-image {args.location} first."
+            )
+        if not valid_image:
             raise ValueError(
                 "Build an image and configure its full immutable fingerprint before creating boxes"
             )
@@ -1261,11 +1399,12 @@ def new(args, *, run_id=None, on_allocate=None):
     name = "rf-" + uuid.uuid4().hex[:16]
     if on_allocate is not None:
         on_allocate(args.location, name)
-    # Initialize before starting, so a failed start still has its intended policy.
-    transaction(
+    return create_box(
         args.location,
+        name,
         (raft_run.creation_guard(run_id) if run_id else "")
         + (CHECK_WORKER if args.disposable else "")
+        + (KVM_CHECK if vm else "")
         + fits_host(args)
         # Plain boxes from the image stay off raft-disks and skip the check.
         + (
@@ -1275,6 +1414,7 @@ def new(args, *, run_id=None, on_allocate=None):
                 source if args.template else "image:" + source,
                 # A refusal of a configured disk says where the size came from.
                 disk_origin(args.disk) if "disk" in from_config else "",
+                vm=vm,
             )
             if args.disk or args.template
             else ""
@@ -1285,14 +1425,7 @@ def new(args, *, run_id=None, on_allocate=None):
         # Always set the note, so a box created from a snapshot never inherits the
         # source note. The host checks the same value it writes.
         + '\n"$@" -c user.raft.note="$note"'
-        + (' -c user.raft.expires="$(( $(date +%s) + lifetime ))"' if run_id else "")
-        + '; incus --project raft start "$name"; '
-        + (
-            ""
-            if run_id
-            else 'incus --project raft config set "$name" '
-            'user.raft.expires="$(( $(date +%s) + lifetime ))"'
-        ),
+        + (' -c user.raft.expires="$(( $(date +%s) + lifetime ))"' if run_id else ""),
         str(args.ttl),
         name,
         json.dumps(box_fields) if box_fields else "",
@@ -1300,6 +1433,7 @@ def new(args, *, run_id=None, on_allocate=None):
         "--project",
         PROJECT,
         "copy" if args.template else "init",
+        *(["--vm"] if vm and not args.template else []),
         source,
         name,
         "-c",
@@ -1317,8 +1451,9 @@ def new(args, *, run_id=None, on_allocate=None):
         # snapshot's disk: the shared pool or an own disk of the same size. Copies
         # within either pool are snapshots that share the source's blocks.
         *(own_disk(args.disk) if args.disk else []),
+        expires_on_init=bool(run_id),
+        rollback=vm and not run_id,
     )
-    return f"{args.location}:{name}"
 
 
 def execute(location, name, command, *, capture=False, cwd="/workspace", stdin=subprocess.DEVNULL):
@@ -1499,27 +1634,37 @@ def recover(args):
         )
 
 
-def address(location, name, wait=30):
-    # Use the managed NIC, never Docker bridges or volatile process counters. A box just
-    # created may still be waiting for its DHCP lease, so poll up to `wait` seconds.
+def address(location, name, wait=30, *, box=None):
+    # Incus gives the managed NIC a stable MAC. The VM's kernel assigns its name.
+    if box is None:
+        box = instance(location, name)
+    vm = box["type"] == VM
+    mac = box["config"].get("volatile.eth0.hwaddr") if vm else None
+    if vm and mac is None:
+        raise ValueError("VM has no managed eth0 hardware address; check that it is running")
+    command = ["ip", "-json", "addr", "show"]
+    if not vm:
+        command += ["dev", "eth0"]
     deadline = time.monotonic() + wait
     while True:
-        response = execute(
-            location, name, ["ip", "-json", "addr", "show", "dev", "eth0"], capture=True
-        )
-        if response.returncode:
+        response = execute(location, name, command, capture=True)
+        if response.returncode == 0:
+            for interface in json.loads(response.stdout):
+                if vm and interface.get("address") != mac:
+                    continue
+                for candidate in interface["addr_info"]:
+                    if candidate["family"] == "inet" and candidate["scope"] == "global":
+                        return candidate["local"]
+        elif not vm or time.monotonic() >= deadline:
             raise RuntimeError(response.stderr.decode().strip())
-        interface = json.loads(response.stdout)[0]
-        for candidate in interface["addr_info"]:
-            if candidate["family"] == "inet" and candidate["scope"] == "global":
-                return candidate["local"]
         if time.monotonic() >= deadline:
-            raise ValueError(f"Running box has no eth0 IPv4 address after {wait} s")
+            device = "managed" if vm else "eth0"
+            raise ValueError(f"Running box has no {device} IPv4 address after {wait} s")
         time.sleep(0.5)
 
 
-def forward(location, name, port, local_port):
-    ip = address(location, name)
+def forward(location, name, port, local_port, box):
+    ip = address(location, name, box=box)
     print(f"http://127.0.0.1:{local_port} (Ctrl+C closes the private tunnel)", flush=True)
     return os.execvp(
         "ssh",
@@ -2004,7 +2149,14 @@ def creation_options(command, *, lifecycle=True):
             const=False,
             help="Keep the disk on stop or expiry, despite a disposable default",
         )
-    command.add_argument(
+    source = command.add_mutually_exclusive_group()
+    source.add_argument(
+        "--vm",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Boot a virtual machine from the location's pinned VM image",
+    )
+    source.add_argument(
         "--from",
         dest="template",
         metavar="LOCATION:BOX/SNAPSHOT",
@@ -2089,6 +2241,11 @@ def parser():
     onboard.add_argument("location")
     onboard.add_argument(
         "--ssh", required=True, help="Key-based SSH target: user@host or an ~/.ssh/config alias"
+    )
+    vm_image = host_commands.add_parser("vm-image", help="Build or import and pin a VM image")
+    vm_image.add_argument("location")
+    vm_image.add_argument(
+        "--image-archive", type=Path, help="Import a trusted Raft VM image instead of building"
     )
     source = onboard.add_mutually_exclusive_group()
     source.add_argument(
@@ -2277,7 +2434,10 @@ def creation_location(args):
         location = source
     if location is None:
         location = default_location(configured_defaults())
-    return location, settings(location)
+    entry = settings(location)
+    if getattr(args, "vm", False) and "plugin" in entry:
+        raise ValueError("--vm requires an Incus location")
+    return location, entry
 
 
 def plugin_defaults(args):
@@ -2319,7 +2479,10 @@ def dispatch(args):
         print(new(args))
         return 0
     if args.action == "host":
-        host_add(args)
+        if args.host_action == "vm-image":
+            host_vm_image(args)
+        else:
+            host_add(args)
         return 0
     if args.action == "config":
         if args.config_action is None:
@@ -2513,14 +2676,19 @@ def dispatch(args):
         backup(args, location, name)
     elif args.action == "usage":
         # Resource counters require a running guest; info remains metadata-only.
-        response = execute(location, name, ["python3", "-c", USAGE], capture=True)
+        response = execute(location, name, ["python3", "-c", USAGE, box["type"]], capture=True)
         if response.returncode:
             raise RuntimeError(response.stderr.decode().strip())
         usage = json.loads(response.stdout)
         disk = box_disk(box)
-        usage["filesystemScope"] = (
-            "shared Raft pool, not per-box usage" if disk == "shared" else f"own {disk} box disk"
-        )
+        if box["type"] == VM and disk == "shared":
+            usage["filesystemScope"] = "VM guest filesystem on the shared Raft pool"
+        else:
+            usage["filesystemScope"] = (
+                "shared Raft pool, not per-box usage"
+                if disk == "shared"
+                else f"own {disk} box disk"
+            )
         raft_output.data(usage)
     elif args.action == "destroy":
         incus(location, "delete", name, "--force", locked=True)
@@ -2545,7 +2713,10 @@ def dispatch(args):
                 overrides.append(f"limits.{field}={value}")
         transaction(
             location,
-            REQUIRE_STOPPED + fits_host(args) + 'name="$1"; lifetime="$2"; shift 2; '
+            REQUIRE_STOPPED
+            + (KVM_CHECK if box["type"] == VM else "")
+            + fits_host(args)
+            + 'name="$1"; lifetime="$2"; shift 2; '
             'if [ "$#" -gt 0 ]; then incus --project raft config set "$name" "$@"; fi; '
             'incus --project raft start "$name"; '
             'incus --project raft config set "$name" user.raft.stopped-at=; '
@@ -2605,7 +2776,7 @@ def dispatch(args):
             transaction(
                 location,
                 REQUIRE_STOPPED
-                + reserve_box_disk(location, None, name)
+                + reserve_box_disk(location, None, name, vm=box["type"] == VM)
                 + 'incus --project raft snapshot create "$1" "$2"',
                 name,
                 args.name,
@@ -2639,20 +2810,20 @@ def dispatch(args):
             "" if fields else " Forks keep the source note unless you give a new one.",
         )
         child = "rf-" + uuid.uuid4().hex[:16]
-        transaction(
+        handle = create_box(
             location,
+            child,
             (CHECK_WORKER if args.disposable else "")
             + REQUIRE_STOPPED
+            + (KVM_CHECK if box["type"] == VM else "")
             + fits_host(args)
-            + reserve_box_disk(location, None, name)
+            + reserve_box_disk(location, None, name, vm=box["type"] == VM)
             + 'name="$2"; lifetime="$3"; source="$1"; note="$4"; shift 4\n'
             # Read the source note under the lock, so the check sees what the copy keeps.
             'if [ -z "$note" ]; then note=$(incus --project raft config get "$source" user.raft.note); fi\n'
             + READ_NOTE_POLICY
             + CHECK_NOTE
-            + '\nincus --project raft copy "$source" "$name" --instance-only "$@" -c user.raft.note="$note"; '
-            'incus --project raft start "$name"; '
-            'incus --project raft config set "$name" user.raft.expires="$(( $(date +%s) + lifetime ))"',
+            + '\nincus --project raft copy "$source" "$name" --instance-only "$@" -c user.raft.note="$note"',
             name,
             child,
             str(args.ttl),
@@ -2666,8 +2837,9 @@ def dispatch(args):
             "-c",
             "volatile.eth0.hwaddr=",
             *sizing(args),
+            rollback=box["type"] == VM,
         )
-        print(location + ":" + child)
+        print(handle)
     elif args.action in ["forward", "desktop"]:
         port = (
             args.remote if args.action == "forward" else (6080 if args.backend == "voxl" else 6081)
@@ -2685,7 +2857,7 @@ def dispatch(args):
                 )
             path = "/" if args.backend == "voxl" else "/vnc.html"
             print(f"{args.backend} viewer: http://127.0.0.1:{args.local}{path}", flush=True)
-        return forward(location, name, port, args.local)
+        return forward(location, name, port, args.local, box)
     return 0
 
 

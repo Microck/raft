@@ -94,6 +94,17 @@ def verify_firewall(env):
     assert all(
         "raft-network.service" in line.split("=", 1)[1].split() for line in requires.splitlines()
     )
+    trigger_limit = subprocess.check_output(
+        [
+            *ssh,
+            "busctl get-property org.freedesktop.systemd1 "
+            "/org/freedesktop/systemd1/unit/incus_2esocket "
+            "org.freedesktop.systemd1.Socket TriggerLimitIntervalUSec",
+        ],
+        env=env,
+        text=True,
+    )
+    trigger_interval = int(trigger_limit.split()[1]) / 1_000_000
     started = subprocess.check_output(
         [*ssh, "systemctl show incus.service -p ExecMainStartTimestampMonotonic --value"],
         env=env,
@@ -152,14 +163,38 @@ def verify_firewall(env):
         )
         assert active.stdout.strip() != "active"
     finally:
-        run(
-            *ssh,
-            "sudo cp /tmp/raft-network-proof /usr/local/lib/raft/network && sudo rm /tmp/raft-network-proof && "
-            "sudo systemctl reset-failed incus.service raft-network.service && "
-            "sudo systemctl reload-or-restart raft-network.service && "
-            "sudo systemctl start incus.socket incus.service incus-startup.service raft-expire.timer",
-            env=env,
-        )
+        try:
+            run(
+                *ssh,
+                # Drain socket activation left by the deliberate failure before restoring.
+                "sudo systemctl stop incus.socket incus-startup.service incus.service && "
+                "sudo cp /tmp/raft-network-proof /usr/local/lib/raft/network && "
+                "sudo rm /tmp/raft-network-proof && "
+                "sudo systemctl reset-failed incus.socket incus.service incus-startup.service raft-network.service && "
+                "sudo systemctl start raft-network.service",
+                env=env,
+            )
+            # reset-failed clears the unit's failed state, but the socket still
+            # counts activations from the deliberately broken startup above.
+            time.sleep(trigger_interval)
+            run(
+                *ssh,
+                "sudo systemctl start incus.socket && "
+                "sudo systemctl start incus.service && "
+                "sudo systemctl start incus-startup.service raft-expire.timer",
+                env=env,
+            )
+        except subprocess.CalledProcessError:
+            subprocess.run(
+                [
+                    *ssh,
+                    "sudo journalctl -b --no-pager -n 80 -u raft-network.service "
+                    "-u incus.socket -u incus.service -u incus-startup.service",
+                ],
+                env=env,
+                check=False,
+            )
+            raise
     print(
         "Repeat deploy removed stale rules without restarting Incus; firewall failure blocked normal and socket startup",
         flush=True,

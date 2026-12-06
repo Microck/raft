@@ -46,6 +46,18 @@ To cap disk use per box, add `--disk-pool 100GiB` to both onboarding commands. T
 
 For unattended onboarding, review the dry run and then pass `--yes`. Other image sources are optional: `--image-release TAG` selects a release, `--image-archive PATH` imports a trusted local archive, and `--build` builds on the host. Choose only one. See [host add](./reference/cli.md#host-add).
 
+## Enable VM workspaces
+
+On a KVM-capable Incus host, prepare a native VM image once, then opt in for each new box:
+
+```sh
+raft host vm-image lab
+raft new --location lab --vm --purpose "Test a kernel-dependent build"
+raft run --location lab --vm -- uname -r
+```
+
+This builds the Raft development image in an Incus VM and saves the fingerprint for `lab`. To import an existing trusted Raft VM image instead, pass `--image-archive PATH`. Custom images need the Incus guest agent, Raft workspace tooling, and DHCP on the managed NIC. If the Ubuntu host itself is a VM, its hypervisor must expose nested virtualization.
+
 ## Confirm the host is ready
 
 ```sh

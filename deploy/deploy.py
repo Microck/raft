@@ -12,6 +12,7 @@ import shlex
 from pathlib import Path
 import subprocess
 import sys
+import uuid
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -62,12 +63,16 @@ def hosts():
     return {name: entry["ssh"] for name, entry in configuration().items() if "ssh" in entry}
 
 
-def remote(host, command):
-    response = subprocess.run(
-        ["ssh", "-T", "-o", "BatchMode=yes", host, command],
-        capture_output=True,
-        text=True,
-    )
+def remote(host, command, *, timeout=None):
+    try:
+        response = subprocess.run(
+            ["ssh", "-T", "-o", "BatchMode=yes", host, command],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError("SSH command timed out") from error
     if response.returncode:
         raise RuntimeError(response.stderr.strip() or "Remote command failed: " + command)
     return response.stdout
@@ -104,7 +109,7 @@ def script(host, body, *arguments, stdin=None):
     return response.stdout.strip()
 
 
-def checked_image(host, fingerprint, architecture):
+def checked_image(host, fingerprint, architecture, *, image_type="container"):
     """Confirm the imported image exists and matches the host architecture."""
     if not re.fullmatch(r"[a-f0-9]{64}", fingerprint):
         raise RuntimeError("Image import returned an invalid fingerprint")
@@ -114,6 +119,8 @@ def checked_image(host, fingerprint, architecture):
     image = next((item for item in images if item["fingerprint"] == fingerprint), None)
     if image is None or image["architecture"] != INCUS_ARCHITECTURES[architecture]:
         raise RuntimeError(f"Imported image is missing or not a native {architecture} image")
+    if image["type"] != image_type:
+        raise RuntimeError(f"Imported image must be an Incus {image_type} image")
     return fingerprint
 
 
@@ -125,13 +132,31 @@ def import_release(host, tag, architecture):
     return checked_image(host, fingerprint, architecture)
 
 
-def import_archive(host, archive, architecture):
+def import_archive(host, archive, architecture, *, image_type="container"):
     """Upload a local image archive over SSH stdin, verify its digest and import it."""
     with Path(archive).open("rb") as source:
         expected = hashlib.file_digest(source, "sha256").hexdigest()
         source.seek(0)
         fingerprint = script(host, ARCHIVE_IMAGE, expected, stdin=source)
-    return checked_image(host, fingerprint, architecture)
+    return checked_image(host, fingerprint, architecture, image_type=image_type)
+
+
+def prepare_image_cache(host, fingerprint, *, image_type):
+    """Populate the shared pool cache without booting a workspace."""
+    cache_probe = "raft-image-cache-" + uuid.uuid4().hex[:8]
+    print("Preparing optimized image cache with " + cache_probe, flush=True)
+    flags = ["--vm"] if image_type == "virtual-machine" else []
+    script(
+        host,
+        """set -eu
+sudo -n incus --project raft init "$@"
+trap 'sudo -n incus --project raft delete "$2" --force; exit 1' HUP INT TERM
+sudo -n incus --project raft delete "$2"
+""",
+        fingerprint,
+        cache_probe,
+        *flags,
+    )
 
 
 def free_disk(host):
