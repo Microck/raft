@@ -7,6 +7,8 @@ import subprocess
 import time
 
 PROTOCOL = 1
+DEFAULT_CLEANUP_GRACE = 6
+MAX_CLEANUP_GRACE = 120
 COMMANDS = frozenset(
     "new run recover list capacity doctor gc prune policy note info stop resume extend destroy ssh exec "
     "upload download snapshot snapshots snapshot-delete restore fork forward desktop logs "
@@ -88,6 +90,11 @@ def describe(location, entry):
         or len(set(commands)) != len(commands)
     ):
         raise ValueError(f"Plugin {location} commands must be a nonempty list of Raft actions")
+    grace = manifest.get("cleanupGraceSeconds", DEFAULT_CLEANUP_GRACE)
+    if type(grace) is not int or not 0 <= grace <= MAX_CLEANUP_GRACE:
+        raise ValueError(
+            f"Plugin {location} cleanupGraceSeconds must be an integer from 0 to {MAX_CLEANUP_GRACE}"
+        )
     return manifest
 
 
@@ -142,7 +149,7 @@ def run(location, entry, args):
             # Keep the leader unreaped so its PID cannot be reused as another
             # process group's ID before the final group signal. Leader exit
             # means plugin cleanup is done; remaining helpers must not escape.
-            deadline = time.monotonic() + 6
+            deadline = time.monotonic() + manifest.get("cleanupGraceSeconds", DEFAULT_CLEANUP_GRACE)
             while time.monotonic() < deadline:
                 if os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT):
                     break
