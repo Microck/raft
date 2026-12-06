@@ -63,12 +63,16 @@ def hosts():
     return {name: entry["ssh"] for name, entry in configuration().items() if "ssh" in entry}
 
 
-def remote(host, command):
-    response = subprocess.run(
-        ["ssh", "-T", "-o", "BatchMode=yes", host, command],
-        capture_output=True,
-        text=True,
-    )
+def remote(host, command, *, timeout=None):
+    try:
+        response = subprocess.run(
+            ["ssh", "-T", "-o", "BatchMode=yes", host, command],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError("SSH command timed out") from error
     if response.returncode:
         raise RuntimeError(response.stderr.strip() or "Remote command failed: " + command)
     return response.stdout

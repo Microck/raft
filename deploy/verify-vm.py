@@ -14,7 +14,7 @@ from uuid import uuid4
 spec = importlib.util.spec_from_file_location("live", Path(__file__).with_name("verify-live.py"))
 live = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(live)
-from raft import GIB  # noqa: E402
+from raft import GIB, reserve_box_disk, transaction  # noqa: E402
 
 
 def verify_arguments():
@@ -111,7 +111,7 @@ def verify_large_image(location, owned):
         # Fits under the old estimate (10 GiB cache) and exceeds the pool with the real cache.
         free = before["totalBytes"] - before["reservedBytes"]
         requested = free // GIB - image_gib + 1
-        assert requested >= image_gib, "The test needs room for two 20 GiB volumes"
+        assert requested >= image_gib, "The test needs room for two 20 GiB volumes and their state"
         rejected = live.raft(
             "new", "--location", location, "--vm", "--disk", f"{requested}GiB", check=False
         )
@@ -121,7 +121,16 @@ def verify_large_image(location, owned):
         assert pool()["reservedBytes"] == before["reservedBytes"]
 
         initialized = name + "-lvm"
-        init_vm(fingerprint, initialized, "raft-disks")
+        # Admit the native fixture under the same lock as its allocation.
+        disk = f"{image_gib}GiB"
+        transaction(
+            location,
+            reserve_box_disk(location, disk, "image:" + fingerprint, vm=True)
+            + 'exec incus --project raft init "$1" "$2" --vm --storage raft-disks -d "$3"',
+            fingerprint,
+            initialized,
+            f"root,size={disk}",
+        )
         with ExitStack() as box_cleanup:
             box_cleanup.callback(live.incus, location, "delete", initialized, "--force")
             allocated = pool()["reservedBytes"] - before["reservedBytes"]
@@ -216,6 +225,11 @@ def verify_live(location):
             assert metadata(clone)["type"] == "virtual-machine"
             assert live.execute(clone, "cat", "/workspace/source/proof.txt") == "raft-vm-proof"
             destroy(clone)
+            child = create("fork", box, "--ttl", "600", "--disposable")
+            live.wait_running(child)
+            assert metadata(child)["type"] == "virtual-machine"
+            assert live.execute(child, "cat", "/workspace/source/proof.txt") == "raft-vm-proof"
+            destroy(child)
 
             archive = Path(folder) / "vm.tar.gz"
             live.raft("backup", box, str(archive))
@@ -229,12 +243,19 @@ def verify_live(location):
             assert live.execute(recovered, "cat", "/workspace/source/proof.txt") == "raft-vm-proof"
             destroy(recovered)
 
-        before = live.raft("list", "--location", location).stdout
         result = live.raft(
-            "run", "--location", location, "--vm", "--", "systemd-detect-virt", "--vm"
+            "run", "--location", location, "--vm", "--", "systemd-detect-virt", "--vm", check=False
         )
-        assert result.stdout.strip() == "kvm", result
-        assert live.raft("list", "--location", location).stdout == before
+        allocation = re.search(
+            r"^raft run: allocated ([^\s:]+:rf-[a-f0-9]{16})$", result.stderr, re.MULTILINE
+        )
+        assert allocation is not None, result
+        handle = allocation[1]
+        owned.add(handle)
+        assert result.returncode == 0 and result.stdout.strip() == "kvm", result
+        info = live.raft("info", handle, check=False)
+        assert info.returncode == 1 and "Raft box not found" in info.stderr, info
+        owned.remove(handle)
     finally:
         original = sys.exc_info()[1]
         cleanup_errors = []
@@ -258,7 +279,7 @@ def verify_live(location):
                 raise RuntimeError(message)
             original.add_note(message)
     print(
-        "Native VM creation, exec, usage, sync, detached jobs, forwarding, snapshots, recovery and run passed."
+        "Native VM creation, exec, usage, sync, detached jobs, forwarding, snapshots, forks, recovery and run passed."
     )
 
 

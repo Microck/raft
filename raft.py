@@ -1336,6 +1336,32 @@ def own_disk(size):
     ]
 
 
+def create_box(location, name, setup, *arguments, expires_on_init=False, rollback=False):
+    """Run allocation and startup under the lifecycle lock, returning the new handle."""
+    handle = f"{location}:{name}"
+    start = 'incus --project raft start "$name"'
+    if not expires_on_init:
+        start += (
+            ' && incus --project raft config set "$name" '
+            'user.raft.expires="$(( $(date +%s) + lifetime ))"'
+        )
+        if rollback:
+            # Roll back only the VM initialized above, while still holding the host lock.
+            start += ' || { status=$?; incus --project raft delete "$name" --force || true; exit "$status"; }'
+    try:
+        transaction(location, setup + "; " + start, *arguments)
+    except KeyboardInterrupt:
+        if rollback:
+            print(f"VM creation handle: {handle}", file=sys.stderr)
+        raise
+    except (OSError, RuntimeError) as error:
+        if rollback:
+            # SSH can fail before the controller receives the rollback result.
+            raise RuntimeError(f"{error}\nVM creation handle: {handle}") from error
+        raise
+    return handle
+
+
 def new(args, *, run_id=None, on_allocate=None):
     box_fields = box_note(args)
     # Sizes are filled here only for boxes from the image; a box from a snapshot
@@ -1373,82 +1399,61 @@ def new(args, *, run_id=None, on_allocate=None):
     name = "rf-" + uuid.uuid4().hex[:16]
     if on_allocate is not None:
         on_allocate(args.location, name)
-    handle = f"{args.location}:{name}"
-    start = 'incus --project raft start "$name"'
-    if not run_id:
-        start += (
-            ' && incus --project raft config set "$name" '
-            'user.raft.expires="$(( $(date +%s) + lifetime ))"'
-        )
-        if vm:
-            # Roll back only the VM initialized above, while still holding the host lock.
-            start += ' || { status=$?; incus --project raft delete "$name" --force || true; exit "$status"; }'
-    try:
-        # Initialize before starting, so a failed start still has its intended policy.
-        transaction(
-            args.location,
-            (raft_run.creation_guard(run_id) if run_id else "")
-            + (CHECK_WORKER if args.disposable else "")
-            + (KVM_CHECK if vm else "")
-            + fits_host(args)
-            # Plain boxes from the image stay off raft-disks and skip the check.
-            + (
-                reserve_box_disk(
-                    args.location,
-                    args.disk,
-                    source if args.template else "image:" + source,
-                    # A refusal of a configured disk says where the size came from.
-                    disk_origin(args.disk) if "disk" in from_config else "",
-                    vm=vm,
-                )
-                if args.disk or args.template
-                else ""
+    return create_box(
+        args.location,
+        name,
+        (raft_run.creation_guard(run_id) if run_id else "")
+        + (CHECK_WORKER if args.disposable else "")
+        + (KVM_CHECK if vm else "")
+        + fits_host(args)
+        # Plain boxes from the image stay off raft-disks and skip the check.
+        + (
+            reserve_box_disk(
+                args.location,
+                args.disk,
+                source if args.template else "image:" + source,
+                # A refusal of a configured disk says where the size came from.
+                disk_origin(args.disk) if "disk" in from_config else "",
+                vm=vm,
             )
-            + 'lifetime="$1"; name="$2"; note="$3"; shift 3\n'
-            + READ_NOTE_POLICY
-            + CHECK_NOTE
-            # Always set the note, so a box created from a snapshot never inherits the
-            # source note. The host checks the same value it writes.
-            + '\n"$@" -c user.raft.note="$note"'
-            + (' -c user.raft.expires="$(( $(date +%s) + lifetime ))"' if run_id else "")
-            + "; "
-            + start,
-            str(args.ttl),
-            name,
-            json.dumps(box_fields) if box_fields else "",
-            "incus",
-            "--project",
-            PROJECT,
-            "copy" if args.template else "init",
-            *(["--vm"] if vm and not args.template else []),
-            source,
-            name,
-            "-c",
-            "user.raft=true",
-            *([] if run_id else ["-c", "user.raft.expires="]),
-            *(["-c", f"user.raft.run={run_id}"] if run_id else []),
-            "-c",
-            "user.raft.stopped-at=",
-            "-c",
-            f"user.raft.disposable={'true' if args.disposable else 'false'}",
-            "-c",
-            "volatile.eth0.hwaddr=",
-            *sizing(args),
-            # Without --disk, init uses the profile's shared pool and copy keeps the
-            # snapshot's disk: the shared pool or an own disk of the same size. Copies
-            # within either pool are snapshots that share the source's blocks.
-            *(own_disk(args.disk) if args.disk else []),
+            if args.disk or args.template
+            else ""
         )
-    except KeyboardInterrupt:
-        if vm and not run_id:
-            print(f"VM creation handle: {handle}", file=sys.stderr)
-        raise
-    except (OSError, RuntimeError) as error:
-        if vm and not run_id:
-            # SSH can fail before the controller receives the rollback result.
-            raise RuntimeError(f"{error}\nVM creation handle: {handle}") from error
-        raise
-    return handle
+        + 'lifetime="$1"; name="$2"; note="$3"; shift 3\n'
+        + READ_NOTE_POLICY
+        + CHECK_NOTE
+        # Always set the note, so a box created from a snapshot never inherits the
+        # source note. The host checks the same value it writes.
+        + '\n"$@" -c user.raft.note="$note"'
+        + (' -c user.raft.expires="$(( $(date +%s) + lifetime ))"' if run_id else ""),
+        str(args.ttl),
+        name,
+        json.dumps(box_fields) if box_fields else "",
+        "incus",
+        "--project",
+        PROJECT,
+        "copy" if args.template else "init",
+        *(["--vm"] if vm and not args.template else []),
+        source,
+        name,
+        "-c",
+        "user.raft=true",
+        *([] if run_id else ["-c", "user.raft.expires="]),
+        *(["-c", f"user.raft.run={run_id}"] if run_id else []),
+        "-c",
+        "user.raft.stopped-at=",
+        "-c",
+        f"user.raft.disposable={'true' if args.disposable else 'false'}",
+        "-c",
+        "volatile.eth0.hwaddr=",
+        *sizing(args),
+        # Without --disk, init uses the profile's shared pool and copy keeps the
+        # snapshot's disk: the shared pool or an own disk of the same size. Copies
+        # within either pool are snapshots that share the source's blocks.
+        *(own_disk(args.disk) if args.disk else []),
+        expires_on_init=bool(run_id),
+        rollback=vm and not run_id,
+    )
 
 
 def execute(location, name, command, *, capture=False, cwd="/workspace", stdin=subprocess.DEVNULL):
@@ -2805,8 +2810,9 @@ def dispatch(args):
             "" if fields else " Forks keep the source note unless you give a new one.",
         )
         child = "rf-" + uuid.uuid4().hex[:16]
-        transaction(
+        handle = create_box(
             location,
+            child,
             (CHECK_WORKER if args.disposable else "")
             + REQUIRE_STOPPED
             + (KVM_CHECK if box["type"] == VM else "")
@@ -2817,9 +2823,7 @@ def dispatch(args):
             'if [ -z "$note" ]; then note=$(incus --project raft config get "$source" user.raft.note); fi\n'
             + READ_NOTE_POLICY
             + CHECK_NOTE
-            + '\nincus --project raft copy "$source" "$name" --instance-only "$@" -c user.raft.note="$note"; '
-            'incus --project raft start "$name"; '
-            'incus --project raft config set "$name" user.raft.expires="$(( $(date +%s) + lifetime ))"',
+            + '\nincus --project raft copy "$source" "$name" --instance-only "$@" -c user.raft.note="$note"',
             name,
             child,
             str(args.ttl),
@@ -2833,8 +2837,9 @@ def dispatch(args):
             "-c",
             "volatile.eth0.hwaddr=",
             *sizing(args),
+            rollback=box["type"] == VM,
         )
-        print(location + ":" + child)
+        print(handle)
     elif args.action in ["forward", "desktop"]:
         port = (
             args.remote if args.action == "forward" else (6080 if args.backend == "voxl" else 6081)

@@ -49,14 +49,19 @@ def build(host, alias, *, image_type="container"):
         deadline = time.monotonic() + 120
         while True:
             try:
-                remote(host, prefix + f" exec {builder} -- true")
+                remote(
+                    host,
+                    prefix + f" exec {builder} -- true",
+                    timeout=max(0, deadline - time.monotonic()),
+                )
                 break
             except RuntimeError as error:
-                if time.monotonic() >= deadline:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
                     raise RuntimeError(
                         f"Incus agent did not become ready in {builder}: {error}"
                     ) from error
-                time.sleep(2)
+                time.sleep(min(2, remaining))
     # Stage outside /tmp: its boot-time tmpfs mount can hide an early file push.
     staged = remote(host, "mktemp -d /tmp/raft-build.XXXXXXXX").strip()
     if not re.fullmatch(r"/tmp/raft-build\.[a-zA-Z0-9]{8}", staged):
