@@ -11,8 +11,9 @@ Global `--json` must precede the command. It emits JSONL data, byte-stream, erro
 
 Registered [executable plugins](../guides/plugins.mdx) can provide other sandbox
 backends. Commands route by location and must appear in the plugin's capability
-handshake. The Incus-specific behavior below applies to SSH locations; a plugin
-must document its own guarantees and reject options it cannot honor.
+handshake. Plugins must also declare support for `--vm`. The Incus-specific
+behavior below applies to SSH locations. Plugins document their own guarantees
+and reject unsupported options.
 
 ## Check shared arguments
 
