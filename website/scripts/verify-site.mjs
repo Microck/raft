@@ -74,6 +74,8 @@ try {
     '/docs/releases/0.8.0',
     '/docs/releases/0.9.0',
     '/docs/releases/0.9.1',
+    '/docs/releases/0.10.0',
+    '/docs/releases/0.11.0',
   ];
   const targets = new Set();
   const fragments = new Map();
