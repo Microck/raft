@@ -884,6 +884,16 @@ class Server:
             if key in arguments and not arguments[key].startswith(self.location + ":"):
                 raise ValueError(f"This server only serves boxes at {self.location}")
 
+    def visible(self, records):
+        """Drop records of other locations, so a scoped server does not describe them."""
+        return [
+            record
+            for record in records
+            if self.location is None
+            or not isinstance(record, dict)
+            or record.get("location", self.location) == self.location
+        ]
+
     def call(self, params, meta, modern, key):
         name = params.get("name")
         if name not in self.tools:
@@ -914,6 +924,8 @@ class Server:
             stdin=arguments.get("stdin"),
             progress=self.reporter(meta),
         )
+        if "data" in outcome:
+            outcome["data"] = self.visible(outcome["data"])
         job = outcome.get("stdout", "").strip()
         tasks = TASKS in capabilities.get("extensions", {})
         if name == "raft_exec" and arguments.get("detach") and tasks and not outcome["exitCode"]:
@@ -1000,9 +1012,12 @@ class Server:
         outcome = self.raft(argv, key)
         if outcome["exitCode"]:
             raise RpcError(-32603, f"Could not read {uri}", outcome)
-        # Incus locations report JSON records; plugin locations print their own lines.
-        body = json.dumps(outcome["data"]) if "data" in outcome else outcome.get("stdout", "")
-        return {"contents": [{"uri": uri, "mimeType": "application/json", "text": body}]}
+        records = self.visible(records_of(outcome))
+        # A box is one record; the inventories are lists.
+        body = records[0] if argv[0] == "info" and records else records
+        return {
+            "contents": [{"uri": uri, "mimeType": "application/json", "text": json.dumps(body)}]
+        }
 
     def prompt(self, params):
         definition = PROMPTS.get(params.get("name"))
@@ -1033,7 +1048,7 @@ class Server:
         if not isinstance(argument, dict) or not isinstance(argument.get("value"), str):
             raise invalid("argument must carry a name and a string value")
         if argument.get("name") == "location":
-            records = self.raft(["locations"], key).get("data", [])
+            records = self.visible(self.raft(["locations"], key).get("data", []))
             values = [record["location"] for record in records]
         elif argument.get("name") == "box":
             argv = ["list", *options({"location": self.location}, "location")]
@@ -1051,7 +1066,10 @@ class Server:
 
     # Tasks: a detached job on the host, addressed without server state.
 
-    def task_target(self, params):
+    def task_target(self, params, tool):
+        # A task is another route to a job tool, so it needs that tool enabled.
+        if tool not in self.tools:
+            raise invalid(f"Tasks need {tool}, which is disabled on this server")
         try:
             box, job, created = decode_task(params.get("taskId"))
             check(
@@ -1063,7 +1081,7 @@ class Server:
         return box, job, created
 
     def task(self, params, key):
-        box, job, created = self.task_target(params)
+        box, job, created = self.task_target(params, "raft_job_status")
         status = self.raft(["status", box, job], key)
         records = records_of(status)
         if status["exitCode"] or not records:
@@ -1082,6 +1100,11 @@ class Server:
         }
         if state == "completed":
             logs = self.raft(["logs", box, job], key)
+            if logs["exitCode"]:
+                # Reporting completion without output would read as an empty result.
+                raise RpcError(
+                    -32603, "The job completed but its output is unreadable; retry", logs
+                )
             outcome = {"exitCode": record.get("exitCode")}
             outcome |= {k: logs[k] for k in ("stdout", "truncated") if k in logs}
             if record.get("droppedBytes"):
@@ -1098,7 +1121,7 @@ class Server:
         return task
 
     def task_cancel(self, params, key):
-        box, job, _ = self.task_target(params)
+        box, job, _ = self.task_target(params, "raft_job_cancel")
         outcome = self.raft(["cancel", box, job], key)
         if outcome["exitCode"]:
             raise RpcError(-32603, "Could not cancel the job; inspect it before retrying", outcome)
@@ -1126,10 +1149,8 @@ def feed(pipe, content):
 
 
 def records_of(outcome):
-    """JSON records from either channel: plugins print theirs on stdout."""
-    if "data" in outcome:
-        return outcome["data"]
-    records = []
+    """JSON records from both channels: Incus locations report data, plugins print lines."""
+    records = list(outcome.get("data", []))
     for line in outcome.get("stdout", "").splitlines():
         try:
             record = json.loads(line)
@@ -1235,11 +1256,17 @@ HARNESSES = {
 
 
 def without_comments(source):
-    """Blank out // and /* */ comments and trailing commas outside JSON strings."""
-    pattern = r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*.*?\*/|,(?=\s*[}\]])'
-    return re.sub(
-        pattern, lambda found: found[0] if found[0][0] == '"' else "", source, flags=re.DOTALL
-    )
+    """Remove // and /* */ comments, then trailing commas, outside JSON strings."""
+    string = r'"(?:\\.|[^"\\])*"'
+    for extra in (r"//[^\n]*|/\*.*?\*/", r",(?=\s*[}\]])"):
+        # Comments go first: one can sit between a trailing comma and its bracket.
+        source = re.sub(
+            f"{string}|{extra}",
+            lambda found: found[0] if found[0][0] == '"' else "",
+            source,
+            flags=re.DOTALL,
+        )
+    return source
 
 
 def write_config(path, content):

@@ -538,6 +538,27 @@ def scoped(env, box):
         client.error("tasks/get", {"taskId": raft_mcp.encode_task(box, "job-1", 0)})["code"]
         == -32602
     )
+    # Other locations are not described either, and tasks obey the tool limits.
+    assert [r["location"] for r in client.call("raft_locations")["structuredContent"]["data"]] == [
+        "other"
+    ]
+    assert (
+        "lab"
+        not in client.request("resources/read", {"uri": "raft://locations"})["contents"][0]["text"]
+    )
+    reference = {"type": "ref/prompt", "name": "raft_task"}
+    suggested = client.request(
+        "completion/complete", {"ref": reference, "argument": {"name": "location", "value": ""}}
+    )
+    assert suggested["completion"]["values"] == ["other"]
+    reader = Client(env, "--read-only")
+    address = {"taskId": raft_mcp.encode_task(box, "job-1", 0)}
+    assert reader.request("tasks/get", address)["status"] == "completed"
+    assert "disabled" in reader.error("tasks/cancel", address)["message"]
+    reader.close()
+    reader = Client(env, "--exclude-tools", "raft_job_status")
+    assert reader.error("tasks/get", address)["code"] == -32602
+    reader.close()
     # An omitted location is the server's, not the controller default (lab).
     mine = client.call("raft_new")["structuredContent"]["stdout"].strip()
     assert mine == "other:box-1"
@@ -610,7 +631,7 @@ def installation(env, directory):
     opencode = home / ".config/opencode/opencode.json"
     opencode.parent.mkdir(parents=True)
     opencode.write_text(
-        '{\n  // comment with "quotes"\n  "theme": "a // b", /* c */\n  "mcp": {},\n}\n'
+        '{\n  // comment with "quotes"\n  "theme": "a // b", /* c */\n  "mcp": {}, /* after a comma */\n}\n'
     )
 
     changes = {change["harness"]: change for change in install(*harnesses)}
