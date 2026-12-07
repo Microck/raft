@@ -1,0 +1,108 @@
+---
+title: Give an agent Raft tools
+description: Serve Raft to a coding agent over the Model Context Protocol, and limit what it can do.
+---
+
+# Give an agent Raft tools
+
+`raft mcp` is a Model Context Protocol (MCP) server. An agent harness starts it and gets one typed tool per box command, so the agent can create a box, run commands and clean up without learning the CLI. The server runs on your controller with your SSH identity. Anything a tool does, you could do with the same `raft` command.
+
+## Install the server
+
+```sh
+raft mcp install claude-code codex cursor
+```
+
+`install` adds a `raft` entry to each harness config and prints what it did:
+
+```json
+{"harness": "cursor", "path": "~/.cursor/mcp.json", "action": "added", "command": "python3", "args": ["raft.py", "mcp"]}
+```
+
+Real records carry absolute paths. The entry starts this installation by path, so it works when `raft` is not on the harness's PATH. Other entries in the file stay as they are, and a second run reports `unchanged`. In Codex's `config.toml`, comments and other keys of the entry survive. OpenCode's file is rewritten as plain JSON, which drops its comments. Use `--dry-run` to see the changes first. Restart the harness to load the server.
+
+| Harness | Config file |
+| --- | --- |
+| `claude-code` | `~/.claude.json`, or `$CLAUDE_CONFIG_DIR/.claude.json` |
+| `claude-desktop` | `claude_desktop_config.json` in Claude's application data directory |
+| `codex` | `~/.codex/config.toml`, or `$CODEX_HOME/config.toml` |
+| `cursor` | `~/.cursor/mcp.json` |
+| `vscode` | `mcp.json` in the VS Code user directory |
+| `windsurf` | `~/.codeium/mcp_config.json` |
+| `gemini` | `~/.gemini/settings.json` |
+| `antigravity` | `~/.gemini/antigravity-cli/mcp_config.json` |
+| `opencode` | `~/.config/opencode/opencode.json` |
+| `cline` | `~/.cline/mcp.json` |
+| `droid` | `~/.factory/mcp.json` |
+
+For another harness, register the command `raft mcp` as a stdio server by hand.
+
+## Limit what the agent can do
+
+Server options given to `install` become part of the entry. Give each purpose its own name:
+
+```sh
+raft mcp install cursor --name raft-lab --location lab --read-only
+```
+
+| Option | Effect |
+| --- | --- |
+| `--location lab` | Serve only `lab`. Handles from other locations are refused, and an omitted location means `lab`. |
+| `--read-only` | Offer only tools that change nothing: reports, `info`, `usage`, snapshot lists and job status and logs. |
+| `--confirm-destructive` | Ask you through the client before `stop`, `destroy`, `restore` and `snapshot-delete` run. |
+| `--tools a,b` | Offer only these tools. |
+| `--exclude-tools a,b` | Offer every tool except these. |
+
+`--confirm-destructive` uses MCP elicitation. A client without it cannot run those four tools on that server; they are refused, not run unasked.
+
+These options limit the server, not the agent. An agent with a shell on the controller can still run `raft` itself. Host notes and required box notes apply to tools as they do to commands.
+
+## Know the tools
+
+Every tool is named after its command and takes the same arguments.
+
+| Tools | Use |
+| --- | --- |
+| `raft_locations`, `raft_config`, `raft_capacity`, `raft_doctor`, `raft_list` | Read hosts, defaults, policies, headroom and boxes |
+| `raft_info`, `raft_usage`, `raft_snapshots` | Inspect one box |
+| `raft_new`, `raft_stop`, `raft_resume`, `raft_extend`, `raft_destroy`, `raft_note` | Manage a box's life and note |
+| `raft_exec`, `raft_run` | Run a command in a box, or a one-shot job in a temporary box |
+| `raft_job_status`, `raft_job_logs`, `raft_job_cancel` | Follow a detached command |
+| `raft_upload`, `raft_download`, `raft_sync` | Move files between the controller and a box |
+| `raft_snapshot`, `raft_snapshot_delete`, `raft_restore`, `raft_fork` | Save, roll back and copy disk state |
+
+A tool runs `raft --json` with its command and returns what the command reported:
+
+```json
+{"exitCode": 7, "stdout": "...", "stderr": "...", "data": [], "errors": [], "truncated": true}
+```
+
+Empty fields are left out. Only `exitCode` 0 confirms success. Each output stream keeps its last 64 KiB, and `truncated` marks a cut. `raft_exec` takes the command as an argument array and an optional `stdin` text; it does not run a shell unless the command is one.
+
+Some commands are not tools. `ssh`, `forward` and `desktop` need a terminal or a foreground tunnel. `host`, `policy`, `plugin`, `config set`, `gc`, `prune`, `backup`, `recover` and `self-update` change more than one box and stay with you at the terminal.
+
+## What the server supports
+
+The server speaks MCP 2026-07-28, where every request names its protocol version and no session exists. It also answers the `initialize` handshake of revisions 2024-11-05 to 2025-11-25, so current harnesses work unchanged.
+
+| Feature | Behavior |
+| --- | --- |
+| Structured results | Every tool declares an output schema and returns `structuredContent` with the same JSON as text. |
+| Tool annotations | Each tool states whether it only reads, can destroy data, and is safe to repeat, so a client can ask before the risky ones. |
+| Progress | A call that sends a `progressToken` receives the command's latest output line as progress, at most once a second. |
+| Cancellation | `notifications/cancelled` interrupts the command as Ctrl+C would. `raft_run` still deletes its box. |
+| Tasks | For a client that declares the `io.modelcontextprotocol/tasks` extension, `raft_exec` with `detach` returns a task. `tasks/get` reads the job's state and, once complete, its output and exit code. `tasks/cancel` stops it. |
+| Confirmation | With `--confirm-destructive`, a destructive call returns an elicitation form and runs when the retry carries your answer. |
+| Resources | `raft://locations`, `raft://boxes` and the template `raft://box/{box}`. |
+| Prompts | `raft_task` runs a piece of work in a new box and cleans up. `raft_cleanup` reviews boxes and proposes what to remove. |
+| Completion | Location names and box handles for prompt and resource arguments. |
+
+The server keeps no state. A task ID holds the box handle and job ID, and the host keeps a job's result for seven days, so a task can be polled after the server or the harness restarts. See [background jobs](./background-jobs.mdx) for job states and limits.
+
+Only stdio is served. An HTTP endpoint would give root on every box to whoever can reach its port.
+
+## Fix a failed start
+
+Run the entry's command yourself. A server that starts waits silently for input; press Ctrl+D to end it. An unknown `--location` or tool name fails at once with a message. The server writes only protocol messages to stdout and passes diagnostics to stderr, which most harnesses show in their MCP log.
+
+If tools fail with a configuration error, check that the harness runs as the user whose `~/.config/raft/incus.json` and SSH keys you use at the terminal.

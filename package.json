@@ -26,6 +26,7 @@
     "raft_run.py",
     "raft_jobs.py", "raft_output.py",
     "raft_plugins.py",
+    "raft_mcp.py",
     "deploy/*.py",
     "deploy/*.sh",
     "deploy/*.conf",

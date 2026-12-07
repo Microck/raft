@@ -30,6 +30,7 @@ import uuid
 import raft_files
 import raft_run
 import raft_jobs
+import raft_mcp
 import raft_output
 import raft_plugins
 
@@ -2192,6 +2193,7 @@ def parser():
     creation_options(run, lifecycle=False)
     raft_run.add_options(run)
     commands.add_parser("locations", help="List configured locations and their notes")
+    raft_mcp.add_options(commands)
     defaults = commands.add_parser(
         "config", help="Show defaults for new and each location's note policy, or change defaults"
     )
@@ -2452,6 +2454,12 @@ def plugin_defaults(args):
 def dispatch(args):
     if getattr(args, "json_output", False) and args.action in {"ssh", "forward", "desktop"}:
         raise ValueError("JSON mode does not support interactive shells or foreground tunnels")
+    if args.action == "mcp":
+        if getattr(args, "json_output", False) and args.mcp_action is None:
+            raise ValueError("The MCP server owns stdout; run raft mcp without --json")
+        if args.location is not None:
+            settings(args.location)
+        return raft_mcp.main(args, version=__version__, script=Path(__file__).resolve())
     if args.action == "completions":
         print(raft_output.completions(args.shell), end="")
         return 0
@@ -2888,7 +2896,7 @@ def main():
             return status
         notice = (
             None
-            if output or args.action in {"completions", "_complete"}
+            if output or args.action in {"completions", "_complete", "mcp"}
             else update_check(args.action, RELEASES_API)
         )
         status = dispatch(args)

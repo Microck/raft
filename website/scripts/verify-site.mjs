@@ -45,6 +45,7 @@ try {
     '/docs/guides/background-jobs',
     '/docs/guides/long-running-services',
     '/docs/guides/scripting-ci',
+    '/docs/guides/mcp',
     '/docs/guides/ci-jobs',
     '/docs/guides/config-policy',
     '/docs/guides/plugins',

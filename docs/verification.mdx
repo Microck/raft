@@ -39,6 +39,11 @@ optional `examples/sandbox-sdk/` smoke exercises the published SDK and a disposa
 filesystem provider, not cloud accounts. These checks do not certify a third-party
 provider's isolation, billing or expiry guarantees.
 
+`python3 deploy/verify-mcp.py` drives real `raft mcp` processes over stdio against
+a temporary plugin provider. It covers both protocol eras, every tool's argument
+handling, progress, cancellation, tasks, confirmation, location scope and harness
+installation. It contacts no hosts and runs no real agent harness.
+
 ## Read the evidence and its limits
 
 [Native ARM64 and AMD64 validation](https://github.com/Microck/raft/actions/runs/37603576786) exercises lifecycle, workspace controls, tool checks, backup/recovery and startup measurements. [Fresh-host validation](https://github.com/Microck/raft/actions/runs/37469540182) covers deployment and reboot on a disposable AMD64 Ubuntu 24 KVM host. See [measured startup results](./boot-performance.mdx) for samples and methodology.

@@ -265,6 +265,15 @@ Export a stopped persistent box and snapshots to a new private gzip archive. Inc
 
 Print running guest CPU/memory counters and filesystem space as JSON. `filesystemScope` distinguishes shared-pool space from the box's own disk; a shared-pool VM reports space within its guest filesystem. A shared-pool container reports pool-wide space.
 
+### `mcp`
+
+`raft mcp [-h] [--location LOCATION] [--read-only] [--confirm-destructive] [--tools NAME,... | --exclude-tools NAME,...]`
+`raft mcp install [-h] [--name NAME] [--dry-run] [server options] harness [harness ...]`
+
+Serve Raft's box commands as Model Context Protocol tools on stdin and stdout, for an agent harness to start. `--location` limits the server to one location and its boxes. `--read-only` offers only tools that change nothing. `--confirm-destructive` asks the person through the client before `stop`, `destroy`, `restore` and `snapshot-delete`. `--tools` and `--exclude-tools` take comma-separated tool names. Global `--json` is rejected for the server.
+
+`install` writes the server entry, with the server options given, into each named harness config and prints one JSON record per harness with `action` `added`, `updated` or `unchanged`. Harnesses: `claude-code`, `claude-desktop`, `codex`, `cursor`, `vscode`, `windsurf`, `gemini`, `antigravity`, `opencode`, `cline`, `droid`. See [MCP](../guides/mcp.mdx).
+
 ### `completions`
 
 `raft completions [-h] {bash,zsh,fish}`
