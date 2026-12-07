@@ -728,8 +728,11 @@ class Server:
 
     # Running raft
 
-    def raft(self, argv, key=None, *, stdin=None, progress=None):
-        """Run one `raft --json` command and fold its event stream into an outcome."""
+    def raft(self, argv, key=None, *, stdin=None, progress=None, records=False):
+        """Run one `raft --json` command and fold its event stream into an outcome.
+
+        With records, a cut stdout is an error: part of an inventory would read as all of it.
+        """
         process = subprocess.Popen(
             [*self.command, "--json", *argv],
             stdin=subprocess.DEVNULL if stdin is None else subprocess.PIPE,
@@ -774,6 +777,10 @@ class Server:
                 outcome[kind] = stream.kept.decode(errors="replace")
             if stream.dropped:
                 outcome["truncated"] = True
+        if records and streams["stdout"].dropped:
+            raise RpcError(
+                -32603, f"Raft printed more than {OUTPUT_LIMIT} bytes; the records are incomplete"
+            )
         return outcome
 
     def reporter(self, meta):
@@ -1027,7 +1034,7 @@ class Server:
                 raise ValueError(f"Unknown resource {uri!r}")
         except ValueError as error:
             raise invalid(str(error)) from error
-        outcome = self.raft(argv, key)
+        outcome = self.raft(argv, key, records=True)
         if outcome["exitCode"]:
             raise RpcError(-32603, f"Could not read {uri}", outcome)
         records = self.visible(records_of(outcome))
@@ -1070,7 +1077,7 @@ class Server:
             values = [record["location"] for record in records]
         elif argument.get("name") == "box":
             argv = ["list", *options({"location": self.location}, "location")]
-            values = [record["box"] for record in records_of(self.raft(argv, key))]
+            values = [record["box"] for record in records_of(self.raft(argv, key, records=True))]
         else:
             values = []
         values = sorted(value for value in values if value.startswith(argument["value"]))
@@ -1103,7 +1110,7 @@ class Server:
         box, job, created = self.task_target(params, TASK_TOOLS)
         # Read the clock first, so a later poll cannot report an earlier finish.
         now = time.time()
-        status = self.raft(["status", box, job], key)
+        status = self.raft(["status", box, job], key, records=True)
         records = records_of(status)
         if status["exitCode"] or not records:
             raise RpcError(-32602, "Unknown task or unreadable job status", status)
@@ -1170,14 +1177,7 @@ def feed(pipe, content):
 
 
 def records_of(outcome):
-    """JSON records from both channels: Incus locations report data, plugins print lines.
-
-    Only the tail of long output is kept, and part of an inventory would read as all of it.
-    """
-    if outcome.get("truncated"):
-        raise RpcError(
-            -32603, f"Raft printed more than {OUTPUT_LIMIT} bytes; the records are incomplete"
-        )
+    """JSON records from both channels: Incus locations report data, plugins print lines."""
     records = list(outcome.get("data", []))
     printed = outcome.get("stdout", "")
     try:

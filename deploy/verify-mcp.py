@@ -55,6 +55,8 @@ if action == "new":
     (root / f"box-{number}" / "note.json").write_text(json.dumps(note or None))
     print(f"{location}:box-{number}")
 elif action == "list":
+    if (root / "noisy").exists():
+        sys.stderr.write("x" * 70000)
     for directory in sorted(root.glob("box-*")):
         note = json.loads((directory / "note.json").read_text())
         print(json.dumps({"box": f"{location}:{directory.name}", "state": "Running", "note": note}))
@@ -552,6 +554,11 @@ def context(env, box):
         == -32603
     )
     note.write_text(short)
+    # Long diagnostics do not cut the records.
+    noisy = note.parent.parent / "noisy"
+    noisy.touch()
+    assert box in client.request("resources/read", {"uri": "raft://boxes"})["contents"][0]["text"]
+    noisy.unlink()
     client.close()
     print("context: resources, the box template, completion and prompts")
 
