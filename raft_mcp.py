@@ -13,6 +13,7 @@ can reach the port, which a single-operator CLI should not offer.
 import argparse
 import base64
 from datetime import datetime, timezone
+import hmac
 import json
 import os
 from pathlib import Path
@@ -39,6 +40,8 @@ OUTPUT_LIMIT = 64 * 1024
 # The host keeps a detached job's result for seven days after it finishes.
 JOB_RETENTION_MS = 7 * 86400 * 1000
 JOB_POLL_MS = 5000
+# tasks/get reads a job's state and then its output.
+TASK_TOOLS = {"raft_job_status", "raft_job_logs"}
 
 INSTRUCTIONS = """Raft runs private Linux boxes on hosts the operator controls. \
 Commands run as root inside a box, never on the controller.
@@ -642,6 +645,8 @@ class Server:
         # Request key -> its running raft process, or None before one starts.
         self.active = {}
         self.cancelled = set()
+        # Signs confirmation requests; a restarted server asks again.
+        self.secret = os.urandom(32)
 
     # Transport
 
@@ -926,10 +931,15 @@ class Server:
         )
         if "data" in outcome:
             outcome["data"] = self.visible(outcome["data"])
+            if name == "raft_config" and self.location:
+                # The controller default may name another location.
+                for report in outcome["data"]:
+                    report.get("defaults", {}).pop("location", None)
         job = outcome.get("stdout", "").strip()
-        tasks = TASKS in capabilities.get("extensions", {})
+        # Only a client that declared the extension on this request may get a task,
+        # and only from a server whose tools let tasks/get read it back.
+        tasks = TASKS in capabilities.get("extensions", {}) and TASK_TOOLS <= set(self.tools)
         if name == "raft_exec" and arguments.get("detach") and tasks and not outcome["exitCode"]:
-            # Only a client that declared the extension on this request may get a task.
             now = int(time.time())
             return {
                 "resultType": "task",
@@ -944,7 +954,11 @@ class Server:
         return tool_result(outcome)
 
     def confirm(self, name, arguments, params, capabilities, modern):
-        """Ask the person, through the client, before a destructive tool runs."""
+        """Ask the person, through the client, before a destructive tool runs.
+
+        The request state signs the tool and its arguments, so an answer only
+        counts for the operation the person saw.
+        """
         if not modern:
             return refusal(
                 f"{name} needs a confirmation this client cannot show. The server runs with "
@@ -952,7 +966,10 @@ class Server:
             )
         responses = params.get("inputResponses")
         response = responses.get("confirm") if isinstance(responses, dict) else None
-        if not isinstance(response, dict):
+        operation = json.dumps([name, arguments], sort_keys=True).encode()
+        state = hmac.new(self.secret, operation, "sha256").hexdigest()
+        answered = hmac.compare_digest(str(params.get("requestState")).encode(), state.encode())
+        if not isinstance(response, dict) or not answered:
             if "elicitation" not in capabilities:
                 raise RpcError(
                     -32021,
@@ -964,6 +981,7 @@ class Server:
             )
             return {
                 "resultType": "input_required",
+                "requestState": state,
                 "inputRequests": {
                     "confirm": {
                         "method": "elicitation/create",
@@ -1066,10 +1084,11 @@ class Server:
 
     # Tasks: a detached job on the host, addressed without server state.
 
-    def task_target(self, params, tool):
-        # A task is another route to a job tool, so it needs that tool enabled.
-        if tool not in self.tools:
-            raise invalid(f"Tasks need {tool}, which is disabled on this server")
+    def task_target(self, params, tools):
+        # A task is another route to job tools, so it needs those tools enabled.
+        missing = sorted(tools - set(self.tools))
+        if missing:
+            raise invalid(f"Tasks need {missing[0]}, which is disabled on this server")
         try:
             box, job, created = decode_task(params.get("taskId"))
             check(
@@ -1081,7 +1100,9 @@ class Server:
         return box, job, created
 
     def task(self, params, key):
-        box, job, created = self.task_target(params, "raft_job_status")
+        box, job, created = self.task_target(params, TASK_TOOLS)
+        # Read the clock first, so a later poll cannot report an earlier finish.
+        now = time.time()
         status = self.raft(["status", box, job], key)
         records = records_of(status)
         if status["exitCode"] or not records:
@@ -1094,7 +1115,7 @@ class Server:
             "status": "working",
             "statusMessage": f"Job {job} in {box} is {state}",
             "createdAt": timestamp(created),
-            "lastUpdatedAt": timestamp(finished if isinstance(finished, int) else time.time()),
+            "lastUpdatedAt": timestamp(finished if isinstance(finished, int) else now),
             "ttlMs": JOB_RETENTION_MS,
             "pollIntervalMs": JOB_POLL_MS,
         }
@@ -1121,7 +1142,7 @@ class Server:
         return task
 
     def task_cancel(self, params, key):
-        box, job, _ = self.task_target(params, "raft_job_cancel")
+        box, job, _ = self.task_target(params, {"raft_job_cancel"})
         outcome = self.raft(["cancel", box, job], key)
         if outcome["exitCode"]:
             raise RpcError(-32603, "Could not cancel the job; inspect it before retrying", outcome)
@@ -1149,7 +1170,14 @@ def feed(pipe, content):
 
 
 def records_of(outcome):
-    """JSON records from both channels: Incus locations report data, plugins print lines."""
+    """JSON records from both channels: Incus locations report data, plugins print lines.
+
+    Only the tail of long output is kept, and part of an inventory would read as all of it.
+    """
+    if outcome.get("truncated"):
+        raise RpcError(
+            -32603, f"Raft printed more than {OUTPUT_LIMIT} bytes; the records are incomplete"
+        )
     records = list(outcome.get("data", []))
     printed = outcome.get("stdout", "")
     try:
@@ -1375,7 +1403,11 @@ def install(harness, name, command, args, dry_run):
 
 
 def names(value):
-    return [name.strip() for name in value.split(",") if name.strip()]
+    chosen = [name.strip() for name in value.split(",") if name.strip()]
+    if not chosen:
+        # An empty list would read as no selection, which offers every tool.
+        raise argparse.ArgumentTypeError("name at least one tool")
+    return chosen
 
 
 def add_options(commands):
@@ -1426,6 +1458,9 @@ def add_options(commands):
 
 
 def main(args, *, version, script):
+    # argparse only catches the pair on one side of `install`.
+    if args.tools and args.exclude_tools:
+        raise ValueError("Use --tools or --exclude-tools, not both")
     for name in [*(args.tools or []), *(args.exclude_tools or [])]:
         if name not in TOOLS:
             raise ValueError(f"Unknown MCP tool {name}. Choose from: {', '.join(TOOLS)}")

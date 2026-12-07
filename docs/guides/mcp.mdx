@@ -19,7 +19,7 @@ raft mcp install claude-code codex cursor
 {"harness": "cursor", "path": "~/.cursor/mcp.json", "action": "added", "command": "python3", "args": ["raft.py", "mcp"]}
 ```
 
-Real records carry absolute paths. The entry starts this installation by path, so it works when `raft` is not on the harness's PATH. Other entries in the file stay as they are, and a second run reports `unchanged`. In Codex's `config.toml`, comments and other keys of the entry survive. OpenCode's file is rewritten as plain JSON, which drops its comments. Use `--dry-run` to see the changes first. Restart the harness to load the server.
+Real records carry absolute paths. The entry starts this installation by path, so it works when `raft` is not on the harness's PATH. Other entries in the file stay as they are, and a second run reports `unchanged`. In Codex's `config.toml`, the entry's other keys and comments stay. Comments on the replaced `command` and `args` lines do not. OpenCode's file is rewritten as plain JSON, which drops its comments. Use `--dry-run` to see the changes first. Restart the harness to load the server.
 
 | Harness | Config file |
 | --- | --- |
@@ -91,10 +91,10 @@ The server speaks MCP 2026-07-28, where every request names its protocol version
 | Tool annotations | Each tool states whether it only reads, can destroy data, and is safe to repeat, so a client can ask before the risky ones. |
 | Progress | A call that sends a `progressToken` receives the command's latest output line as progress, at most once a second. |
 | Cancellation | `notifications/cancelled` interrupts the command as Ctrl+C would. `raft_run` still deletes its box. |
-| Tasks | For a client that declares the `io.modelcontextprotocol/tasks` extension, `raft_exec` with `detach` returns a task. `tasks/get` reads the job's state and, once complete, its output and exit code. `tasks/cancel` stops it. |
-| Confirmation | With `--confirm-destructive`, a destructive call returns an elicitation form and runs when the retry carries your answer. |
+| Tasks | For a client that declares the `io.modelcontextprotocol/tasks` extension, `raft_exec` with `detach` returns a task. `tasks/get` reads the job's state and, once complete, its output and exit code. `tasks/cancel` stops it. A server without `raft_job_status` or `raft_job_logs` returns the job ID instead of a task. |
+| Confirmation | With `--confirm-destructive`, a destructive call returns an elicitation form and runs when the retry carries your answer. The answer counts only for the tool and arguments you were shown. |
 | Resources | `raft://locations`, `raft://boxes` and the template `raft://box/{box}`. |
-| Prompts | `raft_task` runs a piece of work in a new box and cleans up. `raft_cleanup` reviews boxes and proposes what to remove. |
+| Prompts | `raft_task` gives the agent instructions to run a piece of work in a new box and clean up. `raft_cleanup` gives instructions to review boxes and propose what to remove. A prompt runs nothing itself. |
 | Completion | Location names and box handles for prompt and resource arguments. |
 
 The server keeps no state. A task ID holds the box handle and job ID, and the host keeps a job's result for seven days, so a task can be polled after the server or the harness restarts. See [background jobs](./background-jobs.mdx) for job states and limits.

@@ -164,8 +164,11 @@ class Client:
         return self.request("tools/call", {"name": name, "arguments": arguments or {}}, **options)
 
     def close(self):
+        """Stop the server and keep every frame it wrote that nobody waited for."""
         self.process.stdin.close()
         assert self.process.wait(timeout=30) == 0
+        while (message := self.messages.get(timeout=30)) is not None:
+            self.notifications.append(message)
         self.process.stdout.close()
 
 
@@ -310,6 +313,8 @@ def filters(env):
         ["--tools", "raft_nope"],
         ["--location", "missing"],
         ["--tools", "raft_list", "--exclude-tools", "raft_run"],
+        ["--tools", ","],
+        ["--tools", "raft_list", "install", "claude-code", "--exclude-tools", "raft_run"],
     ):
         refused = subprocess.run(
             [sys.executable, RAFT, "mcp", *flags],
@@ -412,7 +417,10 @@ def workspace(env):
         "tools/call",
         {
             "name": "raft_exec",
-            "arguments": {"box": box, "command": ["sh", "-c", f"sleep 20; touch {marker}"]},
+            "arguments": {
+                "box": box,
+                "command": ["sh", "-c", 'sleep 20; touch -- "$1"', "sh", str(marker)],
+            },
         },
     )
     time.sleep(1)
@@ -439,16 +447,24 @@ def tasks(env, box):
         "no task without the extension"
     )
 
-    command = ["sh", "-c", "echo building; sleep 2; echo failed >&2; exit 3"]
-    task = client.call(
-        "raft_exec", {"box": box, "command": command, "detach": True}, capabilities=TASKS
-    )
-    assert task["resultType"] == "task" and task["status"] == "working" and "content" not in task
-    assert task["ttlMs"] == raft_mcp.JOB_RETENTION_MS and task["pollIntervalMs"] > 0
-    identifier = task["taskId"]
-    polled = client.request("tasks/get", {"taskId": identifier})
-    assert polled["status"] == "working" and polled["resultType"] == "complete"
-    assert polled["createdAt"] == task["createdAt"]
+    # The job waits for the gate, so the first poll always finds it running.
+    gate = Path(env["HOME"]) / "gate"
+    script = 'echo building; until [ -e "$1" ]; do sleep 0.1; done; echo failed >&2; exit 3'
+    command = ["sh", "-c", script, "sh", str(gate)]
+    try:
+        task = client.call(
+            "raft_exec", {"box": box, "command": command, "detach": True}, capabilities=TASKS
+        )
+        assert (
+            task["resultType"] == "task" and task["status"] == "working" and "content" not in task
+        )
+        assert task["ttlMs"] == raft_mcp.JOB_RETENTION_MS and task["pollIntervalMs"] > 0
+        identifier = task["taskId"]
+        polled = client.request("tasks/get", {"taskId": identifier})
+        assert polled["status"] == "working" and polled["resultType"] == "complete"
+        assert polled["createdAt"] == task["createdAt"]
+    finally:
+        gate.touch()
     client.close()
 
     # The ID is the job's address: a new server process resolves it.
@@ -522,6 +538,20 @@ def context(env, box):
     assert "run {the} tests" in words and "Use location lab." in words
     assert client.error("prompts/get", {"name": "raft_task"})["code"] == -32602
     assert client.error("prompts/get", {"name": "nope"})["code"] == -32602
+
+    # Part of a long inventory is not an inventory.
+    note = Path(env["HOME"]).parent / "state" / "lab" / "box-1" / "note.json"
+    short = note.read_text()
+    note.write_text(json.dumps({"purpose": "x" * raft_mcp.OUTPUT_LIMIT}))
+    assert client.error("resources/read", {"uri": "raft://boxes"})["code"] == -32603
+    reference = {"type": "ref/resource", "uri": "raft://box/{box}"}
+    assert (
+        client.error(
+            "completion/complete", {"ref": reference, "argument": {"name": "box", "value": ""}}
+        )["code"]
+        == -32603
+    )
+    note.write_text(short)
     client.close()
     print("context: resources, the box template, completion and prompts")
 
@@ -556,9 +586,18 @@ def scoped(env, box):
     assert reader.request("tasks/get", address)["status"] == "completed"
     assert "disabled" in reader.error("tasks/cancel", address)["message"]
     reader.close()
-    reader = Client(env, "--exclude-tools", "raft_job_status")
-    assert reader.error("tasks/get", address)["code"] == -32602
-    reader.close()
+    # A task reads a job's state and output, so it needs both tools.
+    for excluded in ("raft_job_status", "raft_job_logs"):
+        reader = Client(env, "--exclude-tools", excluded)
+        assert excluded in reader.error("tasks/get", address)["message"]
+        plain = reader.call(
+            "raft_exec", {"box": box, "command": ["true"], "detach": True}, capabilities=TASKS
+        )
+        assert "taskId" not in plain and plain["structuredContent"]["stdout"].startswith("job-")
+        reader.close()
+    # The controller default location (lab) is not this server's to report.
+    report = client.call("raft_config")["structuredContent"]["data"][0]
+    assert "location" not in report["defaults"] and list(report["policy"]) == ["other"]
     # An omitted location is the server's, not the controller default (lab).
     mine = client.call("raft_new")["structuredContent"]["stdout"].strip()
     assert mine == "other:box-1"
@@ -580,8 +619,11 @@ def confirmation(env, box):
     assert asked["resultType"] == "input_required" and "content" not in asked
     form = asked["inputRequests"]["confirm"]
     assert form["method"] == "elicitation/create" and box in form["params"]["message"]
+    state = {"requestState": asked["requestState"]}
     for response in ({"action": "decline"}, {"action": "accept", "content": {"confirm": False}}):
-        declined = client.request("tools/call", {**call, "inputResponses": {"confirm": response}})
+        declined = client.request(
+            "tools/call", {**call, **state, "inputResponses": {"confirm": response}}
+        )
         assert (
             declined["isError"]
             and "not confirmed" in declined["structuredContent"]["errors"][0]["message"]
@@ -591,7 +633,15 @@ def confirmation(env, box):
     )
     assert client.call("raft_destroy", {"box": box}, legacy=True)["isError"]
     accepted = {"confirm": {"action": "accept", "content": {"confirm": True}}}
-    assert client.request("tools/call", {**call, "inputResponses": accepted})["isError"] is False
+    # An answer counts only for the operation it was asked about.
+    other = {"name": "raft_stop", "arguments": {"box": box}}
+    for retry in ({**call, "inputResponses": accepted}, {**other, **state}):
+        again = client.request(
+            "tools/call", {"inputResponses": accepted, **retry}, capabilities={"elicitation": {}}
+        )
+        assert again["resultType"] == "input_required" and again["requestState"]
+    done = client.request("tools/call", {**call, **state, "inputResponses": accepted})
+    assert done["isError"] is False
     assert client.call("raft_info", {"box": box})["isError"] is True
     client.close()
     print("confirmation: destructive tools wait for an elicited answer")
