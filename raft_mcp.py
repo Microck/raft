@@ -1151,7 +1151,15 @@ def feed(pipe, content):
 def records_of(outcome):
     """JSON records from both channels: Incus locations report data, plugins print lines."""
     records = list(outcome.get("data", []))
-    for line in outcome.get("stdout", "").splitlines():
+    printed = outcome.get("stdout", "")
+    try:
+        # One document, possibly pretty-printed over several lines, as `info` may be.
+        whole = json.loads(printed)
+    except ValueError:
+        whole = None
+    if isinstance(whole, dict):
+        return [*records, whole]
+    for line in printed.splitlines():
         try:
             record = json.loads(line)
         except ValueError:

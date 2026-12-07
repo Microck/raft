@@ -59,7 +59,7 @@ elif action == "list":
         note = json.loads((directory / "note.json").read_text())
         print(json.dumps({"box": f"{location}:{directory.name}", "state": "Running", "note": note}))
 elif action == "info":
-    print(json.dumps({"name": box_directory(args["box"]).name, "status": "Running"}))
+    print(json.dumps({"name": box_directory(args["box"]).name, "status": "Running"}, indent=2))
 elif action == "destroy":
     directory = box_directory(args["box"])
     directory.rename(root / directory.name.replace("box", "gone"))
