@@ -25,7 +25,7 @@ https://github.com/user-attachments/assets/ad6b0e67-1e33-4e36-a51b-401f29901eae
 
 
 
-[setup](docs/operations.mdx) | [feature parity](docs/boat-capabilities.md) | [verification](docs/verification.mdx) | [agent skill](skills/raft-cli/SKILL.md) | [sandbox sdk provider](sandbox-sdk/README.md) | [docs site](https://raft.micr.dev/)
+[setup](docs/operations.mdx) | [feature parity](docs/boat-capabilities.md) | [verification](docs/verification.mdx) | [agent skill](skills/raft-cli/SKILL.md) | [mcp server](docs/guides/mcp.mdx) | [sandbox sdk provider](sandbox-sdk/README.md) | [docs site](https://raft.micr.dev/)
 
 ## quickstart
 
@@ -76,6 +76,20 @@ raft new --location cloud --disposable
 plugins own their dependencies and provider guarantees. the core CLI still needs
 only Python. see [user plugins](docs/guides/plugins.mdx) and the runnable
 [sandbox-sdk adapter](examples/sandbox-sdk/README.md).
+
+## give an agent raft tools
+
+`raft mcp` is a Model Context Protocol server. it gives a coding agent typed tools
+for boxes, commands, files, snapshots and background jobs, so the agent does not
+have to learn the CLI first. install it into a harness with one command:
+
+```sh
+raft mcp install claude-code codex cursor
+raft mcp install cursor --name raft-lab --location lab --read-only
+```
+
+the server speaks MCP 2026-07-28 and the older `initialize` handshake. it runs on
+stdio only and holds no state. see the [MCP guide](docs/guides/mcp.mdx).
 
 ## image and workspace control
 

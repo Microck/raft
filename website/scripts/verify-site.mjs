@@ -45,6 +45,7 @@ try {
     '/docs/guides/background-jobs',
     '/docs/guides/long-running-services',
     '/docs/guides/scripting-ci',
+    '/docs/guides/mcp',
     '/docs/guides/ci-jobs',
     '/docs/guides/config-policy',
     '/docs/guides/plugins',
@@ -76,6 +77,7 @@ try {
     '/docs/releases/0.9.1',
     '/docs/releases/0.10.0',
     '/docs/releases/0.11.0',
+    '/docs/releases/0.12.0',
   ];
   const targets = new Set();
   const fragments = new Map();

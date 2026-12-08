@@ -75,6 +75,7 @@ def verify_npm():
                 "package/raft_jobs.py",
                 "package/raft_output.py",
                 "package/raft_plugins.py",
+                "package/raft_mcp.py",
             }:
                 if content != (ROOT / PurePosixPath(member.name).name).read_bytes():
                     raise ValueError("npm runtime differs from canonical Python source")
@@ -85,6 +86,7 @@ def verify_npm():
             "package/raft_jobs.py",
             "package/raft_output.py",
             "package/raft_plugins.py",
+            "package/raft_mcp.py",
             "package/LICENSE",
             "package/deploy/deploy.py",
             "package/images/incus/build.sh",
@@ -124,6 +126,7 @@ def main():
                 "raft_jobs.py",
                 "raft_output.py",
                 "raft_plugins.py",
+                "raft_mcp.py",
                 "deploy",
                 "docs",
                 "images",
@@ -143,6 +146,7 @@ def main():
             "raft_jobs.py",
             "raft_output.py",
             "raft_plugins.py",
+            "raft_mcp.py",
         } <= set(archive.namelist()):
             raise ValueError("Wheel missing CLI module")
     # A new environment avoids both editable checkouts and uv's cached same-version
@@ -161,7 +165,7 @@ def main():
                 str(python),
                 "-I",
                 "-c",
-                "import raft, raft_files, raft_run, raft_jobs, raft_output, raft_plugins",
+                "import raft, raft_files, raft_run, raft_jobs, raft_output, raft_plugins, raft_mcp",
             ],
             cwd=work,
             check=True,

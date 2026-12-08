@@ -1,6 +1,6 @@
 {
   "name": "@microck/raft",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "description": "Self-hosted Linux workspaces powered by Incus, an open-source alternative to boat.dev",
   "license": "MIT",
   "repository": {
@@ -26,6 +26,7 @@
     "raft_run.py",
     "raft_jobs.py", "raft_output.py",
     "raft_plugins.py",
+    "raft_mcp.py",
     "deploy/*.py",
     "deploy/*.sh",
     "deploy/*.conf",

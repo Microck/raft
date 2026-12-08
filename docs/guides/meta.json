@@ -13,6 +13,7 @@
     "background-jobs",
     "long-running-services",
     "scripting-ci",
+    "mcp",
     "ci-jobs",
     "---Operate---",
     "snapshots-forks",
