@@ -269,9 +269,16 @@ CHECK_NOTE = "python3 -c " + shlex.quote(CHECK_NOTE_CODE) + ' "$require" "$note"
 def host_policy(location):
     """Return a location's host policies and their last recorded changes, as raft config shows them."""
     # `incus query` rejects the --project flag that remote() always passes.
-    projects = json.loads(incus(location, "project", "list", "--format", "json"))
-    config = next(item for item in projects if item["name"] == PROJECT)["config"]
-    return parse_host_policy(location, config)
+    projects = json.loads(
+        host_read(
+            location,
+            "import subprocess\nprint(subprocess.check_output(['incus', 'project', 'list', '--format', 'json'], text=True))",
+        )
+    )
+    project = next((item for item in projects if item["name"] == PROJECT), None)
+    if project is None:
+        raise ValueError(f"{location}: Raft project is missing")
+    return parse_host_policy(location, project["config"])
 
 
 def parse_host_policy(location, config):
@@ -888,6 +895,7 @@ if own is not None:
     del own['imageVolumeBytes'], own['extentBytes']
 print(json.dumps({
     'cpus': len(os.sched_getaffinity(0)),
+    'loadAverage': list(os.getloadavg()),
     'memoryTotalBytes': int(memory['MemTotal:']) * 1024,
     'memoryAvailableBytes': int(memory['MemAvailable:']) * 1024,
     'hostDiskFreeBytes': disk.free,
@@ -1017,7 +1025,9 @@ def capacity(host, boxes):
         cpu_allocated += int(limits["limits.cpu"])
         memory_allocated += gib(limits["limits.memory"]) * GIB
     memory_reserve = max(2 * GIB, host["memoryTotalBytes"] // 10)
-    cpu_budget = max(0, host["cpus"] - 1)
+    cpu_reserve = 1 if host["cpus"] > 2 else 0
+    cpu_budget = max(0, host["cpus"] - cpu_reserve)
+    writable = min(host["sharedPool"]["freeBytes"], host["hostDiskFreeBytes"])
     memory_budget = max(0, host["memoryTotalBytes"] - memory_reserve)
     cpu_headroom = max(0, cpu_budget - cpu_allocated)
     memory_headroom = max(
@@ -1039,14 +1049,16 @@ def capacity(host, boxes):
                 "cpu": cpu,
                 "memoryGiB": 2 * cpu,
                 "fitEmptyHost": min(cpu_budget // cpu, memory_budget // memory),
-                "fitNow": min(cpu_headroom // cpu, memory_headroom // memory),
+                "fitNow": min(cpu_headroom // cpu, memory_headroom // memory)
+                if writable > 0
+                else 0,
             }
         )
         cpu *= 2
     warnings = []
     if cpu_allocated > cpu_budget or memory_allocated > memory_budget:
         warnings.append(
-            "Active boxes may use more CPU or RAM than the host budget; under load they share it"
+            "Configured active-box limits exceed the simultaneous-peak budget; this is not live utilization"
         )
     if host["memoryAvailableBytes"] < memory_reserve:
         warnings.append(
@@ -1054,7 +1066,7 @@ def capacity(host, boxes):
         )
     if host["hostDiskFreeBytes"] < 5 * GIB or host["sharedPool"]["freeBytes"] < 5 * GIB:
         warnings.append(
-            "Host or shared-pool free disk is below 5 GiB; check image and workspace growth"
+            "Host or shared-pool free disk is below 5 GiB; backing host space constrains writes even when guest space is free"
         )
     # LVM sizes thin pool metadata for every data block mapped, and reservations
     # keep mappings within that, so this should never fire. It stays because full
@@ -1071,7 +1083,9 @@ def capacity(host, boxes):
         "boxes": len(boxes),
         "activeBoxes": len(active),
         "allocated": {"cpus": cpu_allocated, "memoryBytes": memory_allocated},
-        "reserve": {"cpus": 1, "memoryBytes": memory_reserve},
+        "reserve": {"cpus": cpu_reserve, "memoryBytes": memory_reserve},
+        "estimateBasis": "conservative simultaneous-peak configured limits, not live free CPU",
+        "effectiveWritableDiskBytes": writable,
         "headroom": {"cpus": cpu_headroom, "memoryBytes": memory_headroom},
         "estimates": estimates,
         "warnings": warnings,
@@ -1080,23 +1094,29 @@ def capacity(host, boxes):
 
 def host_read(location, script):
     """Run a read-only host probe without taking the lifecycle/expiry lock."""
-    response = subprocess.run(
-        [
-            "ssh",
-            "-n",
-            "-T",
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ConnectTimeout=10",
-            settings(location)["ssh"],
-            shlex.join(["sudo", "-n", "python3", "-c", script]),
-        ],
-        capture_output=True,
-        text=True,
-    )
+    try:
+        response = subprocess.run(
+            [
+                "ssh",
+                "-n",
+                "-T",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=10",
+                settings(location)["ssh"],
+                shlex.join(["sudo", "-n", "python3", "-c", script]),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError(f"{location}: host inspection timed out after 30 seconds") from error
     if response.returncode:
-        raise RuntimeError(f"{location}: {response.stderr.strip()}")
+        raise RuntimeError(f"{location}: {response.stderr.strip() or 'host probe failed'}")
+    if not response.stdout.strip():
+        raise RuntimeError(f"{location}: host probe returned no output")
     return response.stdout
 
 
@@ -1127,20 +1147,25 @@ def print_capacity(report):
         f"{host['memoryTotalBytes'] / GIB:.1f} GiB RAM "
         f"({host['memoryAvailableBytes'] / GIB:.1f} GiB available)"
     )
+    print(
+        "Live host load average (1/5/15 min): "
+        + " / ".join(f"{value:.2f}" for value in host["loadAverage"])
+    )
     if report["note"]:
         print("Note: " + report["note"])
     print(f"Boxes: {report['boxes']} saved, {report['activeBoxes']} active")
     print(
-        f"Allocated to active boxes: {report['allocated']['cpus']} CPUs, "
+        f"Configured limits of active boxes: {report['allocated']['cpus']} CPUs, "
         f"{report['allocated']['memoryBytes'] / GIB:.1f} GiB; "
-        f"host reserve: 1 CPU, {report['reserve']['memoryBytes'] / GIB:.1f} GiB; "
-        f"headroom: {report['headroom']['cpus']} CPUs, "
+        f"host reserve: {report['reserve']['cpus']} CPU, {report['reserve']['memoryBytes'] / GIB:.1f} GiB; "
+        f"limit-based headroom: {report['headroom']['cpus']} CPUs, "
         f"{report['headroom']['memoryBytes'] / GIB:.1f} GiB"
     )
     print(
         f"Disk free: {host['sharedPool']['freeBytes'] / GIB:.1f} of "
         f"{host['sharedPool']['totalBytes'] / GIB:.1f} GiB shared pool, "
-        f"{host['hostDiskFreeBytes'] / GIB:.1f} GiB host"
+        f"{host['hostDiskFreeBytes'] / GIB:.1f} GiB backing host; "
+        f"{report['effectiveWritableDiskBytes'] / GIB:.1f} GiB effectively writable"
     )
     own = host["boxDiskPool"]
     if own is None:
@@ -1150,6 +1175,7 @@ def print_capacity(report):
             f"Own box disks: {(own['totalBytes'] - own['reservedBytes']) / GIB:.1f} of "
             f"{own['totalBytes'] / GIB:.1f} GiB unreserved"
         )
+    print("Simultaneous-peak limit estimates (zero does not mean an idle host is full):")
     print("CPU  RAM GiB  Fit on empty host  Fit now")
     for size in report["estimates"]:
         print(
@@ -1194,8 +1220,11 @@ vms = sum(box['type'] == 'virtual-machine' for box in boxes)
 mode = f'{vms} virtual machines' if vm_configured or vms else 'system containers (shared host kernel)'
 print(f'{len(boxes)} saved boxes; {mode}')
 """
-    print(location + ": ", end="", flush=True)
-    print(host_read(location, script), end="")
+    output = host_read(location, script)
+    if raft_output.active():
+        raft_output.data({"location": location, "report": output})
+    else:
+        print(location + ": " + output, end="")
 
 
 def transaction(location, script, *arguments, stdout=None):
@@ -1512,19 +1541,10 @@ def transfer(args, location, name):
             )
     else:
         destination = Path(args.destination).resolve()
-        with tempfile.NamedTemporaryFile(
-            dir=destination.parent, prefix=".raft-", delete=False
-        ) as target:
-            temporary = Path(target.name)
-            try:
-                response = remote(
-                    location, ["file", "pull", name + args.source, "-"], stdout=target
-                )
-                if response.returncode == 0:
-                    target.flush()
-                    os.replace(temporary, destination)
-            finally:
-                temporary.unlink(missing_ok=True)
+        with raft_files.download_target(destination) as target:
+            response = remote(location, ["file", "pull", name + args.source, "-"], stdout=target)
+            if response.returncode:
+                raise RuntimeError(response.stderr.decode(errors="replace").strip())
     if response.returncode:
         raise RuntimeError(response.stderr.decode().strip())
     return 0
@@ -2347,7 +2367,7 @@ def parser():
             note_options(command)
         if action == "exec":
             command.add_argument("--detach", action="store_true")
-            command.add_argument("command", nargs="+")
+            command.add_argument("command", nargs=argparse.REMAINDER)
         if action == "sync":
             command.add_argument("source")
             command.add_argument("destination")
@@ -2494,15 +2514,22 @@ def dispatch(args):
         if args.config_action is None:
             report = {"file": str(DEFAULTS_CONFIG), "defaults": effective_defaults(), "policy": {}}
             locations = [args.location] if args.location else configuration()
+            errors = {}
             for location in locations:
                 if "plugin" in settings(location):
                     report["policy"][location] = None
                     continue
                 try:
                     report["policy"][location] = host_policy(location)
-                except RuntimeError as error:
-                    raise RuntimeError(f"{location}: {error}") from error
+                except (OSError, ValueError, RuntimeError, KeyError) as error:
+                    errors[location] = str(error)
+            if errors:
+                report["errors"] = errors
+                if args.json_output:
+                    for location, message in errors.items():
+                        raft_output.error("operation", f"{location}: {message}")
             raft_output.data(report, indent=2)
+            return int(bool(errors))
         else:
             if args.location:
                 raise ValueError(
@@ -2563,71 +2590,84 @@ def dispatch(args):
         locations = configuration()
         if getattr(args, "location", None):
             locations = [args.location]
+        failed = False
         for location in locations:
-            entry = settings(location)
-            if "plugin" in entry:
-                result = raft_plugins.run(location, entry, args)
-                if result:
-                    return result
-                continue
-            if args.action == "capacity":
-                report = host_capacity(location)
-                if args.json or args.json_output:
-                    raft_output.data(report)
+            try:
+                entry = settings(location)
+                if "plugin" in entry:
+                    result = raft_plugins.run(location, entry, args)
+                    if result:
+                        if args.action not in {"list", "capacity", "doctor"}:
+                            return result
+                        raise RuntimeError(
+                            f"{location}: plugin inspection failed with status {result}"
+                        )
+                    continue
+                if args.action == "capacity":
+                    report = host_capacity(location)
+                    if args.json or args.json_output:
+                        raft_output.data(report)
+                    else:
+                        print_capacity(report)
+                elif args.action in ["gc", "prune"]:
+                    worker = ["sudo", "-n", "/usr/local/lib/raft/expire"]
+                    if args.action == "prune":
+                        worker += ["--prune-days", str(args.older_than)]
+                        if args.yes:
+                            worker += ["--yes"]
+                    if args.action == "prune":
+                        output = transaction(
+                            location,
+                            CHECK_WORKER + 'exec /usr/local/lib/raft/expire-worker "$@"',
+                            *worker[3:],
+                        )
+                    else:
+                        response = subprocess.run(
+                            [
+                                "ssh",
+                                "-T",
+                                "-o",
+                                "BatchMode=yes",
+                                settings(location)["ssh"],
+                                shlex.join(worker),
+                            ],
+                            capture_output=True,
+                            text=True,
+                        )
+                        if response.returncode:
+                            raise RuntimeError(response.stderr.strip())
+                        output = response.stdout
+                    if args.action == "prune":
+                        for line in output.splitlines():
+                            record = json.loads(line)
+                            record["box"] = location + ":" + record["box"]
+                            raft_output.data(record)
+                    else:
+                        print(output, end="")
+                elif args.action == "doctor":
+                    doctor(location)
                 else:
-                    print_capacity(report)
-            elif args.action in ["gc", "prune"]:
-                worker = ["sudo", "-n", "/usr/local/lib/raft/expire"]
-                if args.action == "prune":
-                    worker += ["--prune-days", str(args.older_than)]
-                    if args.yes:
-                        worker += ["--yes"]
-                if args.action == "prune":
-                    output = transaction(
-                        location,
-                        CHECK_WORKER + 'exec /usr/local/lib/raft/expire-worker "$@"',
-                        *worker[3:],
-                    )
-                else:
-                    response = subprocess.run(
-                        [
-                            "ssh",
-                            "-T",
-                            "-o",
-                            "BatchMode=yes",
-                            settings(location)["ssh"],
-                            shlex.join(worker),
-                        ],
-                        capture_output=True,
-                        text=True,
-                    )
-                    if response.returncode:
-                        raise RuntimeError(response.stderr.strip())
-                    output = response.stdout
-                if args.action == "prune":
-                    for line in output.splitlines():
-                        record = json.loads(line)
-                        record["box"] = location + ":" + record["box"]
-                        raft_output.data(record)
-                else:
-                    print(output, end="")
-            elif args.action == "doctor":
-                doctor(location)
-            else:
-                policy, boxes = host_inventory(location)
-                for box in boxes:
-                    deletion = delete_at(box, policy)
-                    raft_output.data(
-                        {
-                            "box": location + ":" + box["name"],
-                            "state": box["status"],
-                            "stopAt": box["config"].get("user.raft.expires", ""),
-                            "deleteAt": "" if deletion is None else str(deletion),
-                            "disk": box_disk(box),
-                            "note": read_box_note(box),
-                        }
-                    )
-        return 0
+                    policy, boxes = host_inventory(location)
+                    for box in boxes:
+                        deletion = delete_at(box, policy)
+                        raft_output.data(
+                            {
+                                "box": location + ":" + box["name"],
+                                "state": box["status"],
+                                "stopAt": box["config"].get("user.raft.expires", ""),
+                                "deleteAt": "" if deletion is None else str(deletion),
+                                "disk": box_disk(box),
+                                "note": read_box_note(box),
+                            }
+                        )
+            except (OSError, ValueError, RuntimeError, KeyError) as error:
+                if args.action not in {"list", "capacity", "doctor"}:
+                    raise
+                failed = True
+                raft_output.data({"location": location, "error": str(error)})
+                if args.json_output:
+                    raft_output.error("operation", f"{location}: {error}")
+        return int(failed)
     if args.action in {"logs", "status", "cancel"}:
         location, name = parse_handle(args.box)
         entry = settings(location)
@@ -2665,7 +2705,7 @@ def dispatch(args):
         if args.action == "status":
             record = json.loads(response.stdout)
             record["box"] = args.box
-            print(json.dumps(record))
+            raft_output.data(record)
         else:
             sys.stdout.buffer.write(response.stdout)
         return 0
@@ -2889,6 +2929,13 @@ def main():
     try:
         cli = parser()
         args = cli.parse_args()
+        # REMAINDER preserves shell flags even when a Windows shim consumes --.
+        # Keep the existing --detach position after BOX, before the literal payload.
+        if args.action == "exec" and args.command[:1] == ["--detach"]:
+            args.detach = True
+            args.command = args.command[1:]
+        if args.action == "exec" and not args.command:
+            cli.error("exec requires COMMAND [ARG ...]")
         if args.action == "_complete":
             words = args.words[1:] if args.words[:1] == ["--"] else args.words
             print("\n".join(raft_output.candidates(cli, words)))

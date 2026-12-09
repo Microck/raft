@@ -87,16 +87,29 @@ def policy_checks():
     assert capacity({**host, "boxDiskPool": idle}, [])["warnings"] == []
     full = capacity({**host, "boxDiskPool": {**own, "metadataUsedPercent": 85.0}}, [])
     assert len(full["warnings"]) == 1 and "metadata" in full["warnings"][0], full["warnings"]
-    for tiny in [{**host, "cpus": 1}, {**host, "memoryTotalBytes": GIB}]:
+    for tiny in [{**host, "memoryTotalBytes": GIB}]:
         estimates = capacity(tiny, [])["estimates"]
         assert [(r["cpu"], r["fitEmptyHost"]) for r in estimates] == [(1, 0)], estimates
+    single = capacity({**host, "cpus": 1}, [])
+    assert single["reserve"]["cpus"] == 0 and single["estimates"][0]["fitEmptyHost"] == 1
     large = capacity({**host, "cpus": 64, "memoryTotalBytes": 128 * GIB}, [])
     assert large["reserve"]["memoryBytes"] == 128 * GIB // 10
     assert [r["cpu"] for r in large["estimates"]] == [1, 2, 4, 8, 16, 32]
     assert large["estimates"][0]["fitEmptyHost"] == 57
-    for cpu, memory, expected in [(2, 8, 1), (4, 8, 3), (4, 16, 3), (8, 32, 7)]:
+    for cpu, memory, expected in [(2, 8, 2), (4, 8, 3), (4, 16, 3), (8, 32, 7)]:
         example = capacity({**host, "cpus": cpu, "memoryTotalBytes": memory * GIB}, [])
         assert example["estimates"][0]["fitEmptyHost"] == expected
+    small = capacity({**host, "cpus": 2, "loadAverage": [0.01, 0.02, 0.03]}, [running(1, "2GiB")])
+    assert small["reserve"]["cpus"] == 0
+    assert small["headroom"]["cpus"] == 1 and not small["warnings"]
+    assert small["estimates"][0]["fitNow"] == 1
+    assert small["host"]["loadAverage"] == [0.01, 0.02, 0.03]
+    full_backing = capacity({**host, "hostDiskFreeBytes": 0}, [])
+    assert full_backing["effectiveWritableDiskBytes"] == 0
+    assert all(shape["fitNow"] == 0 for shape in full_backing["estimates"])
+    assert "backing host" in full_backing["warnings"][0]
+    assert capacity(host, [])["effectiveWritableDiskBytes"] == 30 * GIB
+    assert capacity({**host, "hostDiskFreeBytes": GIB}, [])["effectiveWritableDiskBytes"] == GIB
     shared = {"expanded_devices": {"root": {"type": "disk", "path": "/", "pool": "raft-data"}}}
     own = {"expanded_devices": {"root": {"pool": "raft-disks", "size": "20GiB"}}}
     assert (box_disk(shared), box_disk(own)) == ("shared", "20GiB")

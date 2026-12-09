@@ -58,7 +58,7 @@ raft capacity --location lab --json
 raft usage "$box"
 ```
 
-`capacity` counts every non-`Stopped` box as active, subtracts active CPU/RAM limits, and leaves 1 CPU plus the larger of 2 GiB or 10% of host RAM for the host. Memory headroom also considers available RAM. These margins are advice, not enforced reservations. Example shapes double from 1 CPU / 2 GiB; other sizes are supported. Fit counts divide headroom by the requested CPU and RAM and take the smaller result.
+`capacity` counts every non-`Stopped` box as active, subtracts active CPU/RAM limits, and leaves 1 CPU on hosts with more than 2 CPUs (none on smaller hosts), plus the larger of 2 GiB or 10% of host RAM for the host. Memory headroom also considers available RAM. These margins are advice, not enforced reservations. Example shapes double from 1 CPU / 2 GiB; other sizes are supported. Fit counts divide limit-based headroom by the requested CPU and RAM and take the smaller result. These are conservative simultaneous-peak counts, not live free CPU. Measured load averages (1/5/15 minutes) and available RAM describe current host activity; idle boxes can share CPU even when limit-based fit is zero. Fit now is also zero when effective writable disk is exhausted. A positive count makes no guarantee about a build's disk footprint.
 
 | JSON field | Meaning |
 | --- | --- |
@@ -66,10 +66,16 @@ raft usage "$box"
 | `host` | CPU count, total/available RAM, host disk free, `sharedPool`, `boxDiskPool` |
 | `host.boxDiskPool` | `null` if disabled; otherwise `totalBytes`, `reservedBytes`, `usedBytes`, `metadataUsedPercent` |
 | `boxes`, `activeBoxes`, `allocated` | Saved/active counts and active CPU/RAM limits |
-| `reserve`, `headroom` | Advisory host margin and remaining CPU/RAM |
+| `reserve`, `headroom`, `estimateBasis` | Conservative simultaneous-peak margin and remaining configured-limit budget |
+| `host.loadAverage` | Live 1/5/15-minute load averages, not CPU usage percentages |
+| `effectiveWritableDiskBytes` | Minimum of shared-pool free bytes and backing-host free bytes |
 | `estimates` | Example sizes with `fitEmptyHost` and `fitNow` |
 | `warnings` | Overcommit, low memory/disk or high thin-pool metadata use |
 
 Own-disk space available for reservations is `totalBytes - reservedBytes`; written usage is not the same. `usedBytes` and `metadataUsedPercent` can be `null` while no own-disk volume is active. Warnings begin below 5 GiB host/shared-pool free space or at 80% own-pool metadata use; metadata exhaustion can stop all own-disk boxes and require offline repair.
 
 `list` reports `disk` as `shared` or a size. `info` exposes the root disk in `expanded_devices.root`. Running `usage` filesystem counters cover either the shared pool or one own disk, distinguished by `filesystemScope`; they are not per-box shared-storage accounting.
+
+The shared pool uses a loop-backed file on the host filesystem. Guest or pool free space can exceed backing-host free space; check `effectiveWritableDiskBytes` before large builds, uploads or copies. `usage` retains guest filesystem semantics and does not replace this host check.
+
+Unscoped inspection continues past failed locations. `capacity --json` emits a `{location, error}` record for each failure and exits 1 after reporting healthy hosts. Use `--location NAME` to inspect one host, or global `raft --json capacity` for JSONL data and exit events.

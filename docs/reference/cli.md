@@ -279,3 +279,13 @@ Serve Raft's box commands as Model Context Protocol tools on stdin and stdout, f
 `raft completions [-h] {bash,zsh,fish}`
 
 Print setup for bash, zsh or fish without host access. In Bash, use `source <(raft completions bash)`. The private `_complete` command serves these scripts, not ordinary workflows.
+
+### Inspection and controller output
+
+`capacity` separates live host load/available RAM from conservative simultaneous-peak CPU/RAM limit estimates. Small hosts (up to 2 CPUs) have no flat CPU reserve. `effectiveWritableDiskBytes` is the smaller of shared-pool and backing-host free bytes; an exhausted backing disk forces `fitNow` to zero. Check it before large builds even when `usage` shows free guest space.
+
+Unscoped `capacity`, `doctor`, `list` and `config` continue past host failures and return 1 for partial success. SSH inspection has a 30-second total timeout per location. Capacity JSON and list JSONL include `{location, error}` records. Config includes an `errors` map alongside successful policies. Global `--json` always emits valid JSONL, including doctor reports and a final exit event.
+
+`exec BOX -- bash -lc 'COMMAND'` forwards literal argv. If a Windows PowerShell/npm shim consumes `--`, `exec BOX bash -lc 'COMMAND'` also preserves shell flags. Put Raft options before the payload. Single-file downloads close their temporary files before atomic publication on Windows; failures preserve existing files.
+
+Detached jobs use `exec --detach BOX -- COMMAND`, followed by `status BOX JOB`, `logs BOX JOB` or `cancel BOX JOB`. MCP job tools report guest state in `job` and retained output in `logs` (possibly empty). Their top-level `exitCode` reports tool execution, while `job.exitCode` reports guest completion and remains null while running.
