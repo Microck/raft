@@ -936,6 +936,22 @@ class Server:
             pending = self.confirm(name, arguments, params, capabilities, modern)
             if pending:
                 return pending
+        status_record = None
+        if name == "raft_job_logs":
+            # Read status before logs so a completed status never pairs with stale
+            # earlier output (raft_jobs writes output before saving terminal state).
+            status = self.raft(["status", arguments["box"], arguments["job"]], key, records=True)
+            records = records_of(status)
+            if status["exitCode"] or len(records) != 1:
+                return tool_result(
+                    {
+                        **status,
+                        "exitCode": status["exitCode"] or 1,
+                        "errors": status.get("errors")
+                        or [{"code": "operation", "message": "Job status is unreadable"}],
+                    }
+                )
+            status_record = records[0]
         outcome = self.raft(
             definition["argv"](arguments),
             key,
@@ -948,24 +964,20 @@ class Server:
                 # The controller default may name another location.
                 for report in outcome["data"]:
                     report.get("defaults", {}).pop("location", None)
-        if name in {"raft_job_status", "raft_job_logs"} and not outcome["exitCode"]:
-            status = (
-                outcome
-                if name == "raft_job_status"
-                else self.raft(["status", arguments["box"], arguments["job"]], key, records=True)
-            )
-            records = records_of(status)
-            if status["exitCode"] or len(records) != 1:
+        if name == "raft_job_status" and not outcome["exitCode"]:
+            records = records_of(outcome)
+            if len(records) != 1:
                 return tool_result(
                     {
                         **outcome,
-                        "exitCode": status["exitCode"] or 1,
+                        "exitCode": 1,
                         "errors": [{"code": "operation", "message": "Job status is unreadable"}],
                     }
                 )
             outcome["job"] = records[0]
-            if name == "raft_job_logs":
-                outcome["logs"] = outcome.get("stdout", "")
+        elif name == "raft_job_logs" and not outcome["exitCode"]:
+            outcome["job"] = status_record
+            outcome["logs"] = outcome.get("stdout", "")
         job = outcome.get("stdout", "").strip()
         # Only a client that declared the extension on this request may get a task,
         # and only from a server whose tools let tasks/get read it back.
@@ -1101,7 +1113,11 @@ class Server:
             values = [record["location"] for record in records]
         elif argument.get("name") == "box":
             argv = ["list", *options({"location": self.location}, "location")]
-            values = [record["box"] for record in records_of(self.raft(argv, key, records=True))]
+            values = [
+                record["box"]
+                for record in records_of(self.raft(argv, key, records=True))
+                if isinstance(record.get("box"), str)
+            ]
         else:
             values = []
         values = sorted(value for value in values if value.startswith(argument["value"]))

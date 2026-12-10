@@ -275,9 +275,13 @@ def host_policy(location):
             "import subprocess\nprint(subprocess.check_output(['incus', 'project', 'list', '--format', 'json'], text=True))",
         )
     )
-    project = next((item for item in projects if item["name"] == PROJECT), None)
+    if not isinstance(projects, list) or any(not isinstance(item, dict) for item in projects):
+        raise ValueError(f"{location}: malformed project list reply")
+    project = next((item for item in projects if item.get("name") == PROJECT), None)
     if project is None:
         raise ValueError(f"{location}: Raft project is missing")
+    if not isinstance(project.get("config"), dict):
+        raise ValueError(f"{location}: malformed project config reply")
     return parse_host_policy(location, project["config"])
 
 
@@ -1124,18 +1128,29 @@ def host_inventory(location):
     # Keep both native reads on the host: network latency costs more than JSON
     # decoding. Do not lock read-only inventory behind a long backup or creation.
     report = json.loads(host_read(location, HOST_INVENTORY))
+    if (
+        not isinstance(report, dict)
+        or not isinstance(report.get("policy"), dict)
+        or not isinstance(report.get("boxes"), list)
+    ):
+        raise ValueError(f"{location}: malformed inventory reply")
     policy = parse_host_policy(location, report["policy"])
     boxes = [box for box in report["boxes"] if box["config"].get("user.raft") == "true"]
     return policy, boxes
 
 
 def host_capacity(location):
-    resources, boxes = host_read(location, HOST_RESOURCES + HOST_BOXES).splitlines()
-    boxes = [box for box in json.loads(boxes) if box["config"].get("user.raft") == "true"]
+    lines = host_read(location, HOST_RESOURCES + HOST_BOXES).splitlines()
+    if len(lines) != 2:
+        raise ValueError(f"{location}: malformed capacity reply")
+    resources, raw_boxes = json.loads(lines[0]), json.loads(lines[1])
+    if not isinstance(resources, dict) or not isinstance(raw_boxes, list):
+        raise ValueError(f"{location}: malformed capacity reply")
+    boxes = [box for box in raw_boxes if box["config"].get("user.raft") == "true"]
     return {
         "location": location,
         "note": settings(location).get("note", ""),
-        **capacity(json.loads(resources), boxes),
+        **capacity(resources, boxes),
     }
 
 
@@ -2521,7 +2536,7 @@ def dispatch(args):
                     continue
                 try:
                     report["policy"][location] = host_policy(location)
-                except (OSError, ValueError, RuntimeError, KeyError) as error:
+                except (OSError, ValueError, RuntimeError, KeyError, TypeError) as error:
                     errors[location] = str(error)
             if errors:
                 report["errors"] = errors
@@ -2597,7 +2612,11 @@ def dispatch(args):
                 if "plugin" in entry:
                     result = raft_plugins.run(location, entry, args)
                     if result:
-                        if args.action not in {"list", "capacity", "doctor"}:
+                        if result in {130, 143} or args.action not in {
+                            "list",
+                            "capacity",
+                            "doctor",
+                        }:
                             return result
                         raise RuntimeError(
                             f"{location}: plugin inspection failed with status {result}"
@@ -2660,13 +2679,15 @@ def dispatch(args):
                                 "note": read_box_note(box),
                             }
                         )
-            except (OSError, ValueError, RuntimeError, KeyError) as error:
+            except (OSError, ValueError, RuntimeError, KeyError, TypeError) as error:
                 if args.action not in {"list", "capacity", "doctor"}:
                     raise
                 failed = True
                 raft_output.data({"location": location, "error": str(error)})
                 if args.json_output:
                     raft_output.error("operation", f"{location}: {error}")
+                else:
+                    print(f"{location}: {error}", file=sys.stderr)
         return int(failed)
     if args.action in {"logs", "status", "cancel"}:
         location, name = parse_handle(args.box)
@@ -2912,6 +2933,25 @@ def exit_status(returncode):
     return 128 - returncode if returncode < 0 else returncode
 
 
+def parse_cli(argv=None):
+    raw = list(sys.argv[1:] if argv is None else argv)
+    cli = parser()
+    args = cli.parse_args(raw)
+    # REMAINDER preserves shell flags even when a Windows shim consumes --.
+    # Keep the existing --detach position after BOX, before the literal payload,
+    # unless an explicit -- already delimited the payload.
+    if args.action == "exec" and args.command[:1] == ["--detach"]:
+        delimited = len(raw) > len(args.command) and raw[-len(args.command) - 1] == "--"
+        if not delimited:
+            args.detach = True
+            args.command = args.command[1:]
+    if args.action == "exec" and not (
+        args.command[1:] if args.command[:1] == ["--"] else args.command
+    ):
+        cli.error("exec requires COMMAND [ARG ...]")
+    return cli, args
+
+
 def main():
     if sys.version_info < (3, 11, 8):
         print("raft: Python 3.11.8 or newer is required", file=sys.stderr)
@@ -2927,15 +2967,7 @@ def main():
     status = 1
     notice = None
     try:
-        cli = parser()
-        args = cli.parse_args()
-        # REMAINDER preserves shell flags even when a Windows shim consumes --.
-        # Keep the existing --detach position after BOX, before the literal payload.
-        if args.action == "exec" and args.command[:1] == ["--detach"]:
-            args.detach = True
-            args.command = args.command[1:]
-        if args.action == "exec" and not args.command:
-            cli.error("exec requires COMMAND [ARG ...]")
+        cli, args = parse_cli()
         if args.action == "_complete":
             words = args.words[1:] if args.words[:1] == ["--"] else args.words
             print("\n".join(raft_output.candidates(cli, words)))

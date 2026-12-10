@@ -27,6 +27,13 @@ if location == "empty":
 if location == "malformed":
     print("not JSON")
     sys.exit(0)
+if location == "nulljson":
+    if "loadAverage" in sys.argv[-1]:
+        print("{}")
+        print("null")
+    else:
+        print("null")
+    sys.exit(0)
 if location == "stalled":
     time.sleep(60)
     sys.exit(0)
@@ -49,6 +56,11 @@ elif "['incus', 'project', 'list'" in script:
 elif "worker_check" in script:
     print("healthy fixture host")
 elif "rfcmd-" in script:
+    import os
+    trace = os.environ.get("RAFT_JOB_TRACE")
+    if trace:
+        with open(trace, "a") as handle:
+            handle.write(f"{command[-3]}:{command[-1]}\n")
     if command[-3] == "logs":
         if command[-1] != "rfcmd-" + "0" * 32:
             sys.stdout.write("building\n")
@@ -64,11 +76,17 @@ else:
 def portable():
     for shell, flag in [("bash", "-lc"), ("sh", "-c")]:
         for separator in [[], ["--"]]:
-            args = raft.parser().parse_args(
+            _, args = raft.parse_cli(
                 ["exec", "lab:box", *separator, shell, flag, "echo a b", "--", "-x"]
             )
             payload = args.command[1:] if args.command[:1] == ["--"] else args.command
             assert payload == [shell, flag, "echo a b", "--", "-x"], payload
+    _, delimited_detach = raft.parse_cli(["exec", "lab:box", "--", "--detach", "ls"])
+    assert not delimited_detach.detach and delimited_detach.command == ["--detach", "ls"], (
+        delimited_detach
+    )
+    _, option_detach = raft.parse_cli(["exec", "lab:box", "--detach", "ls"])
+    assert option_detach.detach and option_detach.command == ["ls"], option_detach
     with tempfile.TemporaryDirectory() as work:
         destination = Path(work) / "artifact"
         destination.write_bytes(b"old")
@@ -126,7 +144,7 @@ def inspection():
         config.mkdir(parents=True)
         hosts = {
             name: {"ssh": name, "image": ""}
-            for name in ["offline", "empty", "malformed", "healthy"]
+            for name in ["offline", "empty", "malformed", "nulljson", "healthy"]
         }
         (config / "incus.json").write_text(json.dumps(hosts))
         env = {
@@ -135,6 +153,18 @@ def inspection():
             "PATH": work + os.pathsep + os.environ["PATH"],
             "RAFT_NO_UPDATE_CHECK": "1",
         }
+        for action in ["list", "capacity"]:
+            missing = subprocess.run(
+                [*CLI, action, "--location", "missing-location"],
+                env=env,
+                capture_output=True,
+                timeout=10,
+            )
+            assert missing.returncode == 1 and b"Unknown location" in missing.stderr, (
+                action,
+                missing,
+            )
+
         for action in ["capacity", "list", "config", "doctor"]:
             for global_json in [False, True]:
                 command = [*CLI, *(["--json"] if global_json else []), action]
@@ -151,6 +181,7 @@ def inspection():
                         "offline",
                         "empty",
                         "malformed",
+                        "nulljson",
                     }
                     continue
                 records = [json.loads(line) for line in result.stdout.splitlines()]
@@ -158,11 +189,11 @@ def inspection():
                     assert records.pop() == {"type": "exit", "code": 1}
                     records = [r["value"] for r in records if r["type"] == "data"]
                 if action == "config":
-                    assert "healthy" in records[0]["policy"] and len(records[0]["errors"]) == 3
+                    assert "healthy" in records[0]["policy"] and len(records[0]["errors"]) == 4
                 else:
-                    # Doctor's arbitrary host text is valid, including the malformed fixture.
+                    # Doctor's arbitrary host text is valid, including malformed/null JSON fixtures.
                     errors = [r for r in records if "error" in r]
-                    assert len(errors) == (2 if action == "doctor" else 3), records
+                    assert len(errors) == (2 if action == "doctor" else 4), records
                     assert any(
                         r.get("location") == "healthy" or r.get("box", "").startswith("healthy:")
                         for r in records
@@ -192,10 +223,42 @@ def inspection():
             and "timed out" in records[0]["error"]
             and records[1]["location"] == "healthy"
         )
-        (config / "incus.json").write_text(json.dumps({"healthy": hosts["healthy"]}))
+        # Plugin cancellation stops inspection immediately with the signal status.
+        for code in [130, 143]:
+            plugin = root / f"cancel-{code}"
+            plugin.write_text(
+                f"#!{sys.executable}\nimport json, sys\n"
+                'if sys.argv[1:] == ["describe"]:\n'
+                '    print(json.dumps({"protocol": 1, "commands": ["list", "capacity", "doctor"]}))\n'
+                "    sys.exit(0)\n"
+                f"sys.exit({code})\n"
+            )
+            plugin.chmod(0o755)
+            (config / "incus.json").write_text(
+                json.dumps(
+                    {
+                        "cancelled": {"plugin": [str(plugin)]},
+                        "healthy": hosts["healthy"],
+                    }
+                )
+            )
+            for action in ["list", "capacity", "doctor"]:
+                result = subprocess.run([*CLI, action], env=env, capture_output=True, timeout=10)
+                assert result.returncode == code and b"healthy" not in result.stdout, (
+                    action,
+                    code,
+                    result,
+                )
+
+        # Partial inventory failures still allow MCP box completion to return healthy boxes.
+        (config / "incus.json").write_text(
+            json.dumps({"offline": hosts["offline"], "healthy": hosts["healthy"]})
+        )
+        trace = root / "job-trace.txt"
         server_program = """
 import json, raft_mcp, sys
 server = raft_mcp.Server([sys.executable, 'raft.py'], 'test', location=None, read_only=False, confirm_destructive=False, names=raft_mcp.TOOLS)
+print(json.dumps(server.complete({'argument': {'name': 'box', 'value': ''}}, 'test')))
 for job in ['0'*32, '1'*32, 'f'*32]:
     for name in ['raft_job_status', 'raft_job_logs']:
         print(json.dumps(server.call({'name': name, 'arguments': {'box': 'healthy:rf-0123456789abcdef', 'job': 'rfcmd-'+job}}, {}, False, 'test')['structuredContent']))
@@ -203,12 +266,18 @@ for job in ['0'*32, '1'*32, 'f'*32]:
         result = subprocess.run(
             [sys.executable, "-c", server_program],
             cwd=ROOT,
-            env=env,
+            env={**env, "RAFT_JOB_TRACE": str(trace)},
             capture_output=True,
             timeout=15,
         )
         assert result.returncode == 0, result.stderr
-        results = [json.loads(line) for line in result.stdout.splitlines()]
+        lines = [json.loads(line) for line in result.stdout.splitlines()]
+        completion, results = lines[0], lines[1:]
+        assert completion["completion"] == {
+            "values": ["healthy:rf-0123456789abcdef"],
+            "total": 1,
+            "hasMore": False,
+        }, completion
         assert len(results) == 6, (result.stdout, result.stderr)
         for index, result in enumerate(results):
             assert result["exitCode"] == 0 and result["job"]["exitCode"] == (
@@ -216,6 +285,13 @@ for job in ['0'*32, '1'*32, 'f'*32]:
             ), result
             if index % 2:
                 assert result["logs"] == ("" if index == 1 else "building\n"), result
+        # Each raft_job_logs call reads status before logs so terminal state never outruns logs.
+        traced = trace.read_text().splitlines()
+        assert traced == [
+            f"{step}:rfcmd-{job}"
+            for job in ["0" * 32, "1" * 32, "f" * 32]
+            for step in ["status", "status", "logs"]
+        ], traced
         print("partial inspection, stalled probes and running/completed/empty job results passed")
 
 
