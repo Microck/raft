@@ -7,22 +7,15 @@ description: Create and operate private Linux workspaces with Raft. Discover the
 
 ## Discover before choosing a workflow
 
-1. Run `raft --version` and `raft --help`. The installed command tree is the
-   capability source. Do not infer support from Boat, a newer release, or this
-   skill. Never update the CLI merely to make an example work.
-2. Match the task to a command in that help. Read `raft COMMAND --help` and
-   nested help until you reach the operation. Read its arguments, defaults,
-   output and constraints before invoking it. Revisit help when the version
-   changes or the task needs a different operation.
-3. If help cannot answer a material question, inspect the matching installed
-   source or that version's Raft command reference and runtime contract. In a
-   checkout these are `docs/reference/cli.md` and `docs/contract.md`; published
-   sources are at https://github.com/Microck/raft. Current website documentation
-   can describe unreleased code. Report unsupported capabilities instead of
-   inventing flags or silently using native Incus to bypass Raft.
-
-This skill defines the operating procedure. Command help and runtime inspection
-supply the changing feature set, sizes, limits and software inventory.
+1. Run `raft --version` and `raft --help`. Use installed capabilities, not
+   assumptions from Boat, newer releases or this skill. Never update the CLI
+   merely to make an example work.
+2. Read command and nested help through the operation, including arguments,
+   defaults, output and constraints. Revisit help when the version or task changes.
+3. For material gaps, inspect the installed source or matching version's
+   `docs/reference/cli.md` and `docs/contract.md` (published at
+   https://github.com/Microck/raft). Web docs may describe unreleased code.
+   Report unsupported capabilities; never invent flags or bypass Raft with Incus.
 
 ## Select a host and establish ownership
 
@@ -30,9 +23,9 @@ supply the changing feature set, sizes, limits and software inventory.
    notes when choosing a location; do not change them to fit the task.
 2. Read help for `config`, `capacity`, `doctor` and `list`. Inspect the chosen
    host's defaults, required note fields, retention, health, capacity and boxes.
-   Use location filtering when supported so an unrelated offline host does not
-   prevent inspection. On older versions without it, report the limitation;
-   do not rewrite the operator's inventory.
+   Inspect healthy results even if another location fails; current versions
+   return per-location errors and status 1 for partial success. Use location
+   filtering for a chosen host; never rewrite inventory to hide an offline host.
 3. Read existing box notes before using a box. A handle or familiar name does
    not establish ownership. Operate only on task-owned boxes unless authorized
    otherwise, and keep the exact location-qualified handle returned by creation.
@@ -40,8 +33,10 @@ supply the changing feature set, sizes, limits and software inventory.
    in help. Update its note when the plan changes. Obey host policy errors;
    never weaken policy or defaults to get past them.
 5. Size the box for the workload using the host's actual capacity and storage
-   capabilities. Capacity is advice, not a box-count quota. Check free disk
-   before large uploads, builds, snapshots or copies.
+   capabilities. Read live load and available RAM separately from configured
+   limits: simultaneous-peak fit is advice, not a quota or live free CPU. Before
+   large writes, check effective writable disk and backing-host free space in
+   capacity; guest usage alone cannot reveal an exhausted backing filesystem.
 
 ## Choose lifecycle and verify work
 
@@ -55,10 +50,13 @@ supply the changing feature set, sizes, limits and software inventory.
 - Probe the needed guest service after creation; a returned handle does not
   prove readiness. Inspect tool versions inside the guest and its `/opt/raft/`
   inventory instead of assuming an image has every compiler, agent or login.
-- Exec takes literal arguments. Use an explicit shell for shell syntax. Preserve
-  the command's exit status and collect artifacts before cleanup, including on
-  failure. After an uncertain transport failure, inspect the exact handle or job
-  before rerunning a payload that might already have executed.
+- Exec takes literal arguments; use a shell for shell syntax. Put Raft options
+  before the payload. Windows launchers may consume `--`; shell flags still
+  belong to the payload. For background work use `exec --detach`, then `status`,
+  `logs` or `cancel` with the returned job ID. MCP tool exitCode confirms the
+  call; inspect job.state and job.exitCode for guest completion, and logs for
+  output. Keep payload status and collect artifacts before cleanup, including
+  failures. After transport uncertainty, inspect before rerunning the payload.
 - For temporary work, confirm destruction even after a failed command. For
   reusable work, stop when finished and report the handle and retention deadline.
   An SSH error or an eventual TTL is not proof of immediate cleanup.

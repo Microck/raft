@@ -6,6 +6,7 @@ uses Python's data filter, and publication uses renameat2(RENAME_NOREPLACE).
 
 import argparse
 import ctypes
+from contextlib import contextmanager
 import os
 from pathlib import Path, PurePosixPath
 import shutil
@@ -14,6 +15,20 @@ import sys
 import tarfile
 import tempfile
 from types import SimpleNamespace
+
+
+@contextmanager
+def download_target(destination):
+    """Publish only after successful receipt and close, including on Windows."""
+    destination = Path(destination).resolve()
+    target = tempfile.NamedTemporaryFile(dir=destination.parent, prefix=".raft-", delete=False)
+    temporary = Path(target.name)
+    try:
+        with target:
+            yield target
+        os.replace(temporary, destination)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def publish(source, destination):

@@ -4,7 +4,6 @@ import argparse
 import base64
 import json
 import os
-import select
 import sys
 import threading
 
@@ -43,8 +42,12 @@ class JsonOutput:
             os.dup2(writer, fd)
             os.close(writer)
         _active = self
-        self.thread = threading.Thread(target=self.drain, daemon=True)
-        self.thread.start()
+        self.threads = [
+            threading.Thread(target=self.drain, args=(fd, kind), daemon=True)
+            for fd, kind in self.readers.items()
+        ]
+        for thread in self.threads:
+            thread.start()
         return self
 
     def event(self, kind, **fields):
@@ -62,19 +65,12 @@ class JsonOutput:
                 # after its consumer exits. No output can be delivered anymore.
                 self.closed = True
 
-    def drain(self):
-        readers = self.readers
-        while readers:
-            ready, _, _ = select.select(readers, [], [])
-            for fd in ready:
-                chunk = os.read(fd, 16384)
-                if chunk and not self.closed:
-                    self.event(
-                        readers[fd], encoding="base64", data=base64.b64encode(chunk).decode()
-                    )
-                elif not chunk:
-                    del readers[fd]
-                    os.close(fd)
+    def drain(self, fd, kind):
+        try:
+            while chunk := os.read(fd, 16384):
+                self.event(kind, encoding="base64", data=base64.b64encode(chunk).decode())
+        finally:
+            os.close(fd)
 
     def finish(self, status):
         global _active
@@ -83,10 +79,15 @@ class JsonOutput:
         for fd, original in self.saved.items():
             os.dup2(original, fd)
             os.close(original)
-        self.thread.join()
+        for thread in self.threads:
+            thread.join()
         self.event("exit", code=status)
         os.close(self.output)
         _active = None
+
+
+def active():
+    return _active is not None
 
 
 def data(value, *, indent=None):

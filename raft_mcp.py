@@ -58,7 +58,9 @@ expansion. Pass detach for anything longer than a minute or two, then poll \
 raft_job_status and read raft_job_logs.
 
 Each result carries exitCode, stdout, stderr and any JSON records in data. Only \
-exitCode 0 confirms success. After a transport error, inspect the box or job before \
+exitCode 0 confirms tool success. Detached job tools include job.state and the \
+guest's nullable job.exitCode; job logs include logs even when empty. After a \
+transport error, inspect the box or job before \
 rerunning a command that may already have run.
 
 Snapshots, forks and restores need a stopped box. Stopping ends processes and \
@@ -123,7 +125,15 @@ RESULT_SCHEMA = {
     "type": "object",
     "required": ["exitCode"],
     "properties": {
-        "exitCode": {"type": "integer", "description": "Command status; only 0 is success"},
+        "exitCode": {
+            "type": "integer",
+            "description": "CLI/tool status; 0 does not imply a detached job completed",
+        },
+        "job": {"type": "object", "description": "Guest job state, including its own exitCode"},
+        "logs": {
+            "type": "string",
+            "description": "Retained job output; empty string means no logs yet",
+        },
         "data": {"type": "array", "description": "JSON records the command reported"},
         "stdout": {"type": "string"},
         "stderr": {"type": "string"},
@@ -174,10 +184,6 @@ def run_argv(a):
 # Validated values such as handles go before "--" and free text after it, so
 # neither can be read as an option.
 TOOLS = {}
-# argparse before Python 3.13 removes the separator and then the next "--" inside
-# a command, which would corrupt `git log -- file`. A spare separator takes that
-# loss. The child runs on this interpreter, so the choice always matches it.
-SEPARATOR = ["--", "--"] if sys.version_info < (3, 13) else ["--"]
 
 
 def tool(name, title, description, properties, required, argv, **hints):
@@ -295,7 +301,7 @@ tool(
         "stdin": text("Text piped to the command's stdin; not available with detach"),
     },
     ["box", "command"],
-    lambda a: ["exec", *options(a, "detach"), a["box"], *SEPARATOR, *a["command"]],
+    lambda a: ["exec", *options(a, "detach"), a["box"], "--", *a["command"]],
     open_world=True,
 )
 tool(
@@ -930,6 +936,22 @@ class Server:
             pending = self.confirm(name, arguments, params, capabilities, modern)
             if pending:
                 return pending
+        status_record = None
+        if name == "raft_job_logs":
+            # Read status before logs so a completed status never pairs with stale
+            # earlier output (raft_jobs writes output before saving terminal state).
+            status = self.raft(["status", arguments["box"], arguments["job"]], key, records=True)
+            records = records_of(status)
+            if status["exitCode"] or len(records) != 1:
+                return tool_result(
+                    {
+                        **status,
+                        "exitCode": status["exitCode"] or 1,
+                        "errors": status.get("errors")
+                        or [{"code": "operation", "message": "Job status is unreadable"}],
+                    }
+                )
+            status_record = records[0]
         outcome = self.raft(
             definition["argv"](arguments),
             key,
@@ -942,6 +964,20 @@ class Server:
                 # The controller default may name another location.
                 for report in outcome["data"]:
                     report.get("defaults", {}).pop("location", None)
+        if name == "raft_job_status" and not outcome["exitCode"]:
+            records = records_of(outcome)
+            if len(records) != 1:
+                return tool_result(
+                    {
+                        **outcome,
+                        "exitCode": 1,
+                        "errors": [{"code": "operation", "message": "Job status is unreadable"}],
+                    }
+                )
+            outcome["job"] = records[0]
+        elif name == "raft_job_logs" and not outcome["exitCode"]:
+            outcome["job"] = status_record
+            outcome["logs"] = outcome.get("stdout", "")
         job = outcome.get("stdout", "").strip()
         # Only a client that declared the extension on this request may get a task,
         # and only from a server whose tools let tasks/get read it back.
@@ -1077,7 +1113,11 @@ class Server:
             values = [record["location"] for record in records]
         elif argument.get("name") == "box":
             argv = ["list", *options({"location": self.location}, "location")]
-            values = [record["box"] for record in records_of(self.raft(argv, key, records=True))]
+            values = [
+                record["box"]
+                for record in records_of(self.raft(argv, key, records=True))
+                if isinstance(record.get("box"), str)
+            ]
         else:
             values = []
         values = sorted(value for value in values if value.startswith(argument["value"]))
