@@ -28,7 +28,7 @@ Versions up to 0.12.1 read only whole CPUs and whole GiB of RAM. Before you inst
 
 1. Run `raft config`. Replace `cpu` or `memory` defaults such as `0.5`, `shared` or `512MiB` with `raft config set`, or remove them with `raft config unset`.
 2. Run `raft info BOX` for each box, including stopped ones, and look at `limits.memory` in `expanded_config`. Older versions reject any value in MiB, even `1024MiB`, and their `capacity` fails for a whole host while such a box is active. For each of these boxes, check `user.raft.disposable` before you act:
-   - `false`: the box is persistent. Run `raft usage BOX` and save any files it reports in RAM, because stopping loses them. Stop the box, then resume it with `raft resume BOX --ttl 3600 --cpu 1 --memory 1GiB` or larger sizes.
+   - `false`: the box is persistent. If it is running, run `raft usage BOX`, save any files it reports in RAM because stopping loses them, then stop the box. Once it is stopped, run `raft resume BOX --ttl 3600 --cpu 1 --memory 1GiB` or use larger sizes. You can stop it again afterwards.
    - `true`: the box is disposable, and stopping it deletes it with all its files. Download what you need first, or wait until its owner has finished with it.
 3. Install the older version and check that `raft capacity` reads every host.
 
