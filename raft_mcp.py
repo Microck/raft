@@ -574,10 +574,13 @@ def matches(schema, value):
         return any(matches(option, value) for option in schema["anyOf"])
     kind = schema["type"]
     if kind == "string":
+        # JSON Schema's $ and \d are stricter than Python's, which also accept a
+        # trailing newline and non-ASCII digits.
+        pattern = re.sub(r"\$$", r"\\Z", schema.get("pattern", ""))
         return (
             isinstance(value, str)
             and "\0" not in value
-            and ("pattern" not in schema or re.search(schema["pattern"], value) is not None)
+            and re.search(pattern, value, re.ASCII) is not None
         )
     if kind == "integer":
         return type(value) is int and value >= schema.get("minimum", value)

@@ -194,13 +194,13 @@ def sizing_checks():
             raft_mcp.CPU,
             cpu_count,
             [2, "2", "0.1", "0.5", "1.25", "shared"],
-            [0, 0.125, "0.05", "0.125", "1.", "all"],
+            [0, 0.125, "0.05", "0.125", "1.", "all", "2\n", "1.\u0662"],
         ),
         (
             raft_mcp.MEMORY,
             memory_size,
             ["256MiB", "999MiB", "1536MiB", "4GiB"],
-            ["128MiB", "255MiB", "0GiB", "1GB"],
+            ["128MiB", "255MiB", "0GiB", "1GB", "256MiB\n", "2\u0661GiB"],
         ),
     ]:
         for value in accepted:
