@@ -65,7 +65,8 @@ URL for `forward`, which promises a private loopback tunnel.
 
 Commands across all locations can partially complete before a later location
 fails. Use `--location` on `list`, `capacity`, `doctor`, `gc` and `prune` to select
-one location. Raft never retries an uncertain plugin action. `config` reports
+one location. `list --all-projects` is refused for a plugin location without
+running the plugin. Raft never retries an uncertain plugin action. `config` reports
 `null` for plugin host policies; controller defaults still apply to `new`.
 
 ## Executable protocol, version 1

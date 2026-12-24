@@ -93,9 +93,11 @@ Build and pin a native VM image for an existing Incus location. Pass `--image-ar
 
 ### `list`
 
-`raft list [-h] [--location LOCATION]`
+`raft list [-h] [--location LOCATION] [--all-projects]`
 
 Print one JSON object per box with `box`, `state`, `stopAt`, `deleteAt`, `disk` and `note`. Empty inventories emit no records; deadline fields are Unix-second strings or `""`. Read ownership notes before using a box.
+
+Only Raft's own boxes appear. To see everything Incus holds on one host, run `raft list --all-projects --location lab`. It prints every instance in every Incus project, stopped ones included, with `box`, `location`, `project`, `name`, `type` and `state`. `box` is `null` for an instance Raft does not manage. Configuration and notes are left out. The list is complete or the command fails with exit code 1, so do not read an error as an empty host. Docker containers and other host processes are not Incus instances and do not appear; `capacity` shows live load. Plugin locations refuse the flag.
 
 ### `capacity`
 
