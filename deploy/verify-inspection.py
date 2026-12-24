@@ -82,6 +82,30 @@ else:
     sys.exit("unexpected fixture command: " + script)
 """
 
+# Stands in for ssh, sudo and incus, by name, so the real host script runs here. Each
+# incus command line has a scripted [exit code, output]; any other call fails. The
+# ssh stand-in keeps its reply: that file is everything that would leave the host.
+SHARED_HOST = r"""
+import json, os, subprocess, sys
+from pathlib import Path
+tool = Path(sys.argv[0])
+arguments = sys.argv[1:]
+if tool.name == "ssh":
+    reply = subprocess.run(["sh", "-c", arguments[-1]], capture_output=True, text=True)
+    (tool.parent / "sent").write_text(reply.stdout + reply.stderr)
+    sys.stdout.write(reply.stdout)
+    sys.stderr.write(reply.stderr)
+    sys.exit(reply.returncode)
+replies = json.loads((tool.parent / "replies.json").read_text())
+if tool.name == "sudo" and "sudo" not in replies:
+    assert arguments[0] == "-n", arguments
+    os.execvp(arguments[1], arguments[1:])
+call = "sudo" if tool.name == "sudo" else " ".join(arguments)
+code, output = replies.get(call, [1, "unexpected call: " + call])
+print(output, file=sys.stderr if code else sys.stdout)
+sys.exit(code)
+"""
+
 
 def portable():
     for shell, flag in [("bash", "-lc"), ("sh", "-c")]:
@@ -209,6 +233,23 @@ def inspection():
                         for r in records
                     )
 
+        # A whole-host list is complete or an error; an unusable reply is not an empty host.
+        for name, reason in [
+            ("offline", "fixture host is offline"),
+            ("empty", "host probe returned no output"),
+            ("malformed", "Expecting value"),
+            ("nulljson", "malformed instance list reply"),
+        ]:
+            result = subprocess.run(
+                [*CLI, "list", "--all-projects", "--location", name],
+                env=env,
+                capture_output=True,
+                timeout=10,
+            )
+            record = json.loads(result.stdout)
+            assert result.returncode == 1 and reason.encode() in result.stderr, (name, result)
+            assert set(record) == {"location", "error"} and reason in record["error"], record
+
         for action in ["capacity", "list", "config", "doctor"]:
             result = subprocess.run(
                 [*CLI, "--json", action, "--location", "healthy"],
@@ -321,6 +362,130 @@ for job in ['0'*32, '1'*32, 'f'*32]:
         print("partial inspection, stalled probes and running/completed/empty job results passed")
 
 
+def whole_host():
+    """list --all-projects shows every project's instances, or fails; list stays scoped."""
+    secret = "another-projects-token"
+    config = {"user.raft": "true", "environment.TOKEN": secret}
+
+    def native(project, name, kind="container", status="Running", config=config):
+        devices = {"root": {"pool": "raft-data"}}
+        return {
+            "project": project,
+            "name": name,
+            "type": kind,
+            "status": status,
+            "config": config,
+            "expanded_devices": devices,
+        }
+
+    box = "rf-0123456789abcdef"
+    instances = [
+        # Same name and marker as Raft's box, but another project: it gets no handle.
+        native("default", box),
+        # Incus lists an instance it cannot load in state Error, without its config.
+        native("other", "database", "virtual-machine", "Error", None),
+        native("raft", box),
+        native("raft", "raft-builder", status="Stopped", config={}),
+    ]
+    everything = "list --all-projects --fast --format json"
+    healthy = {
+        "query /1.0": [0, json.dumps({"auth_user_method": "unix"})],
+        everything: [0, json.dumps(instances)],
+        "--project raft list --fast --format json": [0, json.dumps(instances[2:])],
+        "--project raft project list --format json": [
+            0,
+            json.dumps([{"name": "raft", "config": {}}]),
+        ],
+    }
+    with tempfile.TemporaryDirectory() as work:
+        root = Path(work)
+        for tool in ["ssh", "sudo", "incus"]:
+            (root / tool).write_text(f"#!{sys.executable}\n" + SHARED_HOST)
+            (root / tool).chmod(0o755)
+        inventory = root / ".config/raft/incus.json"
+        inventory.parent.mkdir(parents=True)
+        # Raft runs a plugin's handshake first, so any run of this one shows in the error.
+        plugin = [sys.executable, "-c", "raise SystemExit('the plugin ran')"]
+        inventory.write_text(
+            json.dumps({"lab": {"ssh": "lab", "image": ""}, "cloud": {"plugin": plugin}})
+        )
+        env = {
+            **os.environ,
+            "HOME": work,
+            "PATH": work + os.pathsep + os.environ["PATH"],
+            "RAFT_NO_UPDATE_CHECK": "1",
+        }
+
+        def raft_list(*arguments, options=(), changes=None):
+            (root / "replies.json").write_text(json.dumps({**healthy, **(changes or {})}))
+            (root / "sent").write_text("")
+            result = subprocess.run(
+                [*CLI, *options, "list", *arguments],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            sent = (root / "sent").read_text()
+            if "--all-projects" in arguments:
+                assert secret not in sent + result.stdout + result.stderr, (arguments, sent)
+            return result, sent
+
+        whole = ["--all-projects", "--location", "lab"]
+        fields = ["box", "location", "project", "name", "type", "state"]
+        expected = [
+            dict(zip(fields, values))
+            for values in [
+                (None, "lab", "default", box, "container", "Running"),
+                (None, "lab", "other", "database", "virtual-machine", "Error"),
+                ("lab:" + box, "lab", "raft", box, "container", "Running"),
+                (None, "lab", "raft", "raft-builder", "container", "Stopped"),
+            ]
+        ]
+        result, _ = raft_list(*whole)
+        assert result.returncode == 0 and not result.stderr, result
+        assert result.stdout == "".join(json.dumps(record) + "\n" for record in expected), result
+        result, _ = raft_list(*whole, options=["--json"])
+        events = [json.loads(line) for line in result.stdout.splitlines()]
+        assert events == [
+            *({"type": "data", "value": record} for record in expected),
+            {"type": "exit", "code": 0},
+        ], events
+        result, _ = raft_list(*whole, changes={everything: [0, "[]"]})
+        assert (result.returncode, result.stdout, result.stderr) == (0, "", ""), result
+
+        # Without the flag, list asks only about Raft's project and shows only its boxes.
+        result, _ = raft_list("--location", "lab")
+        assert result.returncode == 0, result
+        records = [json.loads(line) for line in result.stdout.splitlines()]
+        assert [record["box"] for record in records] == ["lab:" + box], records
+        assert set(records[0]) == {"box", "state", "stopAt", "deleteAt", "disk", "note"}, records
+
+        cut = json.dumps(instances)[:-20]
+        unnamed = json.dumps([*instances, native("", "stray")])
+        for changes, reason in [
+            ({"sudo": [1, "sudo: a password is required"]}, "a password is required"),
+            ({everything: [1, "Error: not authorized"]}, "not authorized"),
+            ({everything: [1, "Error: unknown flag: --all-projects"]}, "unknown flag"),
+            # A limited client gets a shorter list and exit code 0.
+            ({"query /1.0": [0, json.dumps({"auth_user_method": "tls"})]}, "local Unix socket"),
+            ({everything: [0, unnamed]}, "without its project"),
+            ({everything: [0, cut]}, "JSONDecodeError"),
+        ]:
+            result, _ = raft_list(*whole, changes=changes)
+            assert result.returncode == 1 and reason in result.stderr, (reason, result)
+            record = json.loads(result.stdout)
+            assert set(record) == {"location", "error"} and reason in record["error"], record
+
+        result, _ = raft_list("--all-projects", "--location", "cloud")
+        assert result.returncode == 1 and "cloud is a plugin location" in result.stderr, result
+        assert "the plugin ran" not in result.stderr, result
+        result, sent = raft_list("--all-projects")
+        assert result.returncode == 2 and "requires --location" in result.stderr, result
+        assert not sent and not result.stdout, (sent, result)
+    print("whole-host listing, its refusals and unchanged project scope passed")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -330,3 +495,4 @@ if __name__ == "__main__":
     portable()
     if not args.portable:
         inspection()
+        whole_host()

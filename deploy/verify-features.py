@@ -30,6 +30,7 @@ from raft import (  # noqa: E402
     RESERVE_BOX_DISK,
     RETENTION_KEY,
     RETENTION_SINCE_KEY,
+    SHARED_POOL,
     disk_origin,
     host_problems,
     host_inventory,
@@ -751,6 +752,38 @@ def verify_read_reports(location):
     print(f"{location}: batched metadata and offline-host isolation passed", flush=True)
 
 
+def verify_whole_host(location, box):
+    """Find a native instance outside Raft's project without reading its configuration."""
+    name = "raft-verify-" + os.urandom(6).hex()
+    transaction(
+        location,
+        'incus --project default create "$1" --empty --storage "$2" -c user.verify=private-value',
+        name,
+        SHARED_POOL,
+    )
+    try:
+        response = live.raft("list", "--all-projects", "--location", location)
+        assert "private-value" not in response.stdout + response.stderr, response
+        records = [json.loads(line) for line in response.stdout.splitlines()]
+        for project, handle, instance_name, state in [
+            ("default", None, name, "Stopped"),
+            ("raft", box, parse_handle(box)[1], "Running"),
+        ]:
+            assert {
+                "box": handle,
+                "location": location,
+                "project": project,
+                "name": instance_name,
+                "type": "container",
+                "state": state,
+            } in records, records
+        scoped = live.raft("list", "--location", location).stdout
+        assert box in scoped and name not in scoped, scoped
+    finally:
+        transaction(location, 'incus --project default delete "$1"', name)
+    print(f"{location}: whole-host listing found an instance outside Raft's project", flush=True)
+
+
 def verify_transaction_stdin(location):
     program = """import sys, tempfile
 from raft import transaction
@@ -1106,6 +1139,7 @@ def verify(location, isolated_worker=False):
         print(
             f"{location}: box note template, listing, replacement and clearing passed", flush=True
         )
+        verify_whole_host(location, box)
         verify_note_policy(location, create, listed_note, fixtures)
         with tempfile.TemporaryDirectory(prefix="raft-tree-test-") as work:
             root = Path(work)

@@ -871,6 +871,36 @@ boxes = json.loads(subprocess.run(['incus', '--project', project, 'list', '--fas
 print(json.dumps({'policy': next(p for p in projects if p['name'] == project)['config'], 'boxes': boxes}))
 """
 )
+# Every project's instances, for `list --all-projects`. The answer must be complete,
+# and other projects' data must stay on the host:
+# - Incus leaves out instances a limited client may not view and still succeeds. Its
+#   local Unix socket is never limited, so any other connection is refused.
+# - `incus list` fails if its version lacks --all-projects. The API ignores unknown
+#   parameters and would answer for one project as if it were all of them.
+# - Instance configuration can hold secrets, so only the listed fields cross SSH.
+HOST_INSTANCES = (
+    "project = "
+    + repr(PROJECT)
+    + "\n"
+    + """import json, subprocess, sys
+def read(*arguments):
+    response = subprocess.run(['incus', *arguments], capture_output=True, text=True)
+    if response.returncode:
+        sys.exit(response.stderr.strip() or f'incus {arguments[0]} failed')
+    return json.loads(response.stdout)
+if read('query', '/1.0').get('auth_user_method') != 'unix':
+    sys.exit('Incus was not reached through its local Unix socket, so it may leave out instances')
+instances = []
+for item in read('list', '--all-projects', '--fast', '--format', 'json'):
+    record = {key: item.get(key) for key in ['project', 'name', 'type', 'status']}
+    if not all(record.values()):
+        sys.exit('Incus returned an instance without its project, name, type or state')
+    # An instance Incus cannot load has state Error and no config.
+    marked = (item['config'] or {}).get('user.raft') == 'true'
+    instances.append({**record, 'raft': marked and item['project'] == project})
+print(json.dumps(instances))
+"""
+)
 
 
 REQUIRE_STOPPED = """state=$(incus --project raft list "$1" --fast --format json | python3 -c 'import json,sys; print(next(x["status"] for x in json.load(sys.stdin) if x["name"] == sys.argv[1] and x["config"].get("user.raft") == "true"))' "$1")
@@ -1397,6 +1427,26 @@ def host_read(location, script, timeout=30):
     if not response.stdout.strip():
         raise RuntimeError(f"{location}: host probe returned no output")
     return response.stdout
+
+
+def host_instances(location):
+    """Describe every Incus instance on the host, in any project, or raise."""
+    instances = json.loads(host_read(location, HOST_INSTANCES))
+    if not isinstance(instances, list):
+        raise ValueError(f"{location}: malformed instance list reply")
+    return [
+        {
+            # An instance in another project can share a box's name, and a handle for
+            # it would lead commands to that box. Only Raft's own boxes get one.
+            "box": f"{location}:{item['name']}" if item["raft"] else None,
+            "location": location,
+            "project": item["project"],
+            "name": item["name"],
+            "type": item["type"],
+            "state": item["status"],
+        }
+        for item in instances
+    ]
 
 
 def host_inventory(location):
@@ -2741,6 +2791,12 @@ def parser():
         description="List boxes as JSONL. Read note before using a box; deleteAt is its stopped-box deletion deadline, or empty when none is due.",
     )
     listing.add_argument("--location")
+    listing.add_argument(
+        "--all-projects",
+        action="store_true",
+        help="List every Incus instance on the --location host, in any project, by name, "
+        "type and state only. Fails rather than print a partial list",
+    )
     report = commands.add_parser("capacity", help=ADVISORY, description=ADVISORY)
     report.add_argument("--location")
     report.add_argument("--json", action="store_true")
@@ -3048,6 +3104,11 @@ def dispatch(args):
             try:
                 entry = settings(location)
                 if "plugin" in entry:
+                    # Plugins cannot say whether their list covers the whole provider.
+                    if getattr(args, "all_projects", False):
+                        raise ValueError(
+                            f"{location} is a plugin location; --all-projects requires Incus"
+                        )
                     result = raft_plugins.run(location, entry, args)
                     if result:
                         if result in {130, 143} or args.action not in {
@@ -3103,6 +3164,9 @@ def dispatch(args):
                         print(output, end="")
                 elif args.action == "doctor":
                     doctor(location)
+                elif args.all_projects:
+                    for record in host_instances(location):
+                        raft_output.data(record)
                 else:
                     policy, boxes = host_inventory(location)
                     for box in boxes:
@@ -3403,6 +3467,9 @@ def parse_cli(argv=None):
         args.command[1:] if args.command[:1] == ["--"] else args.command
     ):
         cli.error("exec requires COMMAND [ARG ...]")
+    # A whole-host list is complete or an error, so it answers for one named host.
+    if args.action == "list" and args.all_projects and not args.location:
+        cli.error("list --all-projects requires --location")
     return cli, args
 
 
