@@ -41,12 +41,22 @@ command = shlex.split(sys.argv[-1])
 script = " ".join(command)
 GIB = 1024**3
 box = {"name": "rf-0123456789abcdef", "status": "Running", "type": "container",
-       "config": {"user.raft": "true"}, "expanded_config": {"limits.cpu": "1", "limits.memory": "2GiB"},
+       "config": {"user.raft": "true", "user.raft.note": json.dumps({"purpose": "tests", "owner": "ana"})}, "expanded_config": {"limits.cpu": "1", "limits.memory": "2GiB"},
        "expanded_devices": {"root": {"pool": "raft-data"}}}
-if "loadAverage" in script:
-    print(json.dumps({"cpus": 2, "loadAverage": [0.01, 0.02, 0.03],
+if "Too little free disk" in script:
+    # The host check refuses before Incus runs; the controller then measures the pool.
+    sys.exit("Too little free disk for a box in the shared pool: 0.4 GiB free")
+elif "BUDGET" in script:
+    print(json.dumps([
+        {"type": "container", "project": "default", "name": "other", "exclusiveBytes": GIB, "totalBytes": GIB},
+        {"type": "container", "project": "raft", "name": box["name"], "exclusiveBytes": 50*GIB, "totalBytes": 57*GIB},
+        {"type": "image", "project": None, "name": "a"*64, "exclusiveBytes": None, "totalBytes": None}]))
+elif script.endswith("--fast --format json"):
+    print(json.dumps([box]))
+elif "loadAverage" in script:
+    print(json.dumps({"cpus": 2, "busyCpus": 0.02, "boxUsage": {box["name"]: {"cpus": 0.01, "memoryBytes": GIB}}, "loadAverage": [0.01, 0.02, 0.03],
         "memoryTotalBytes": 12*GIB, "memoryAvailableBytes": 10*GIB,
-        "hostDiskFreeBytes": 0, "sharedPool": {"totalBytes": 60*GIB, "freeBytes": 51*GIB},
+        "hostDiskFreeBytes": 0, "sharedPool": {"totalBytes": 60*GIB, "freeBytes": GIB},
         "boxDiskPool": None}))
     print(json.dumps([box]))
 elif "'policy':" in script:
@@ -209,6 +219,22 @@ def inspection():
             records = [json.loads(line) for line in result.stdout.splitlines()]
             assert result.returncode == 0 and records[-1] == {"type": "exit", "code": 0}, records
             assert not any(r["type"] == "error" for r in records), records
+
+        # Low shared-pool space explains itself, and creation is refused with the same names.
+        fixture = {"ssh": "healthy", "image": "a" * 64}
+        (config / "incus.json").write_text(json.dumps({"healthy": fixture}))
+        result = subprocess.run([*CLI, "capacity"], env=env, capture_output=True, text=True)
+        refused = subprocess.run([*CLI, "new"], env=env, capture_output=True, text=True)
+        assert refused.returncode == 1 and not refused.stdout, refused
+        assert "0.4 GiB free" in refused.stderr, refused.stderr
+        for output in [result.stdout, refused.stderr]:
+            held = [line.strip() for line in output.splitlines() if line.startswith("  ")]
+            held = [line for line in held if "GiB  " in line or "not measured" in line]
+            assert held[:3] == [
+                "not measured in time  cached image " + "a" * 12,
+                "50.0 GiB  healthy:rf-0123456789abcdef (owner: ana, purpose: tests)",
+                "1.0 GiB  container other in Incus project default, not managed by raft",
+            ], output
 
         # A connected but stalled host also has a wall-clock bound.
         (config / "incus.json").write_text(

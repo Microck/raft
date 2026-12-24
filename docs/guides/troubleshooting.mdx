@@ -31,11 +31,12 @@ raft capacity --location lab
 
 | Symptom or error | What to do |
 | --- | --- |
-| "Requested N CPUs, but this host has M" or oversized RAM | Use a size no larger than the host total shown by `capacity`. CPU counts are whole positive numbers; RAM and disk use whole `GiB`. |
+| "Requested N CPUs, but this host has M" or oversized RAM | Use a size no larger than the host total shown by `capacity`. See [sizes](../reference/capacity.mdx#small-and-burstable-boxes). |
+| "Too little free disk for a box in the shared pool" | The error lists the largest users. Ask an owner to free space, use another location, or pass `--allow-low-disk`. See [low disk space](../reference/capacity.mdx#when-disk-space-runs-low). |
 | "has no raft-disks pool" | Own disks are opt-in. Use `--disk shared` for image-based creation, unset a disk default, or [enable the pool](../reference/capacity.mdx#own-box-disks). |
 | "own box disks would need ... more of raft-disks" | Check unreserved capacity. Every own-disk box, snapshot and cached image reserves space. Choose a smaller disk, use shared storage, or back up and delete only data you no longer need. |
 | "No space left on device" in an own-disk box | Remove unneeded guest files or Docker data. For a larger persistent copy, stop it, snapshot it and use `new --from` with `--disk SIZE`; see [disk copies](./snapshots-forks.mdx#start-from-a-snapshot). |
-| Low shared-pool or host disk warning | `capacity` warns below 5 GiB. Review images, snapshots and boxes before deleting anything. Shared-pool growth can affect every box. |
+| Low shared-pool or host disk warning | `capacity` warns below 5 GiB and lists what fills the pool. If only the host disk is low, look outside Raft with `du` on the host. Review images, snapshots and boxes before deleting anything. Shared-pool growth can affect every box. |
 | Thin pool metadata warning | At 80% or more, inspect the host with `sudo lvs` before creating more own-disk boxes. Full metadata can stop all own-disk boxes and require offline repair. |
 
 A configured `defaults.disk` can cause creation failures even without `--disk`; the error names it. `--disk shared` is not accepted with `--from`.

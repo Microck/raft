@@ -46,8 +46,8 @@ Optional `~/.config/raft/config.json` has one top-level `defaults` object. For e
 | --- | --- | --- |
 | `location` | Configured location name | First inventory entry |
 | `ttl` | 60 to 2,592,000 seconds | `600` |
-| `cpu` | Positive whole number, up to the host CPU count | `1` |
-| `memory` | Positive whole GiB, such as `16GiB`, up to host RAM rounded up to GiB | `2GiB` |
+| `cpu` | Number from 0.1 with up to two decimals, up to the host CPU count, or `shared` | `1` |
+| `memory` | Whole GiB or at least 256 MiB, such as `16GiB` or `512MiB`, up to host RAM rounded up to GiB | `2GiB` |
 | `disk` | Positive whole GiB for an own disk, or `shared` | `shared` |
 | `disposable` | JSON boolean; `true` or `false` in `config set` | `false` |
 

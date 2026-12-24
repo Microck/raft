@@ -19,7 +19,8 @@ and reject unsupported options.
 
 - `box` is the exact location-qualified handle returned by creation, not a native Incus name. Inspect `raft list` and its ownership note first.
 - TTL is seconds, 60 to 2,592,000. It is required on resume, extend and fork. `run` uses `--timeout` instead.
-- `--cpu` takes a positive whole number. `--memory`, `--disk` and `--disk-pool` use whole GiB, such as `4GiB`. `--disk` also accepts `shared` for image-based creation. See [sizing](./capacity.mdx).
+- `--cpu` takes a number from 0.1 with up to two decimals, such as `2` or `0.5`, or `shared`; VMs need a whole number. `--memory` uses whole GiB or at least 256 MiB, such as `4GiB` or `512MiB`. `--disk` and `--disk-pool` use whole GiB. `--disk` also accepts `shared` for image-based creation. See [sizing](./capacity.mdx).
+- `--allow-low-disk` starts a shared-pool box even when the pool or host disk has less than 5 GiB free. See [low disk space](./capacity.mdx#when-disk-space-runs-low).
 - `--purpose`, `--owner` and `--next` are nonempty note fields. Supplying owner or next requires purpose; a host can require more fields.
 - `--location` defaults to all configured hosts for reports/maintenance, but selects one host for creation. `--from` fixes creation to its snapshot's host. See [configuration](./configuration.mdx).
 - Tunnel ports must be 1 to 65535. Recursive transfers require running guests and absent destinations with existing parents.
@@ -28,13 +29,13 @@ and reject unsupported options.
 
 ### `new`
 
-`raft new [-h] [--location LOCATION] [--ttl TTL] [--cpu CPU] [--memory MEMORY] [--disk SIZE] [--disposable | --persistent] [--vm | --from LOCATION:BOX/SNAPSHOT] [--purpose PURPOSE] [--owner OWNER] [--next NEXT]`
+`raft new [-h] [--location LOCATION] [--ttl TTL] [--cpu CPU] [--memory MEMORY] [--disk SIZE] [--allow-low-disk] [--disposable | --persistent] [--vm | --from LOCATION:BOX/SNAPSHOT] [--purpose PURPOSE] [--owner OWNER] [--next NEXT]`
 
 Create and start a box; stdout is its exact `LOCATION:rf-` handle with 16 lowercase hex digits. Guest services may still be starting. Use `--vm` to boot the location’s pinned VM image. Explicit flags override controller defaults; image-based built-ins are first location, 600 seconds, 1 CPU, 2GiB, shared disk and persistent. `--from` copies a named same-host snapshot, keeps its instance type and sizes unless the sizes are overridden, and never inherits its note. Its source may run. `--disk shared` is rejected with `--from`. See [defaults](./configuration.mdx#defaults-for-new).
 
 ### `run`
 
-`raft run [-h] [--location LOCATION] [--cpu CPU] [--memory MEMORY] [--disk SIZE] [--vm | --from LOCATION:BOX/SNAPSHOT] [--purpose PURPOSE] [--owner OWNER] [--next NEXT] [--timeout TIMEOUT] [--push DIRECTORY | --push-all DIRECTORY] [--cwd CWD] [--pull GUEST_DIRECTORY NEW_LOCAL_DIRECTORY] -- COMMAND [ARG ...]`
+`raft run [-h] [--location LOCATION] [--cpu CPU] [--memory MEMORY] [--disk SIZE] [--allow-low-disk] [--vm | --from LOCATION:BOX/SNAPSHOT] [--purpose PURPOSE] [--owner OWNER] [--next NEXT] [--timeout TIMEOUT] [--push DIRECTORY | --push-all DIRECTORY] [--cwd CWD] [--pull GUEST_DIRECTORY NEW_LOCAL_DIRECTORY] -- COMMAND [ARG ...]`
 
 Create a disposable box, optionally a VM with `--vm`, and wait for command readiness, optionally upload, execute, collect directories and clean up. `--timeout` is 1 to 2,591,880 seconds, default 600, for all setup/upload/execution. Collection and cleanup each get 30 seconds. `--push` selects Git-tracked/unignored files without `.git` and rejects submodules; `--push-all` copies the full inspected tree. `--cwd` defaults to `/workspace/project` with upload or `/workspace` without it. Upload destinations must be new with an existing parent. Repeat `--pull` to collect directories into absent local destinations with existing parents, even after payload failure. See [CI limits and exit codes](../guides/ci-jobs.mdx).
 
@@ -99,7 +100,7 @@ Print one JSON object per box with `box`, `state`, `stopAt`, `deleteAt`, `disk` 
 
 ### `capacity`
 
-`raft capacity [-h] [--location LOCATION] [--json]`
+`raft capacity [-h] [--location LOCATION] [--json] [--disk]`
 
 Print advisory host estimates; local `--json` emits one JSON object per host rather than text. No box-count or aggregate CPU/RAM budget is enforced. Oversized individual requests and own-disk reservations are checked separately. See [capacity fields](./capacity.mdx).
 
@@ -147,7 +148,7 @@ End guest processes. Persistent boxes retain disk and snapshots; disposable boxe
 
 ### `resume`
 
-`raft resume [-h] --ttl TTL [--cpu CPU] [--memory MEMORY] box`
+`raft resume [-h] --ttl TTL [--cpu CPU] [--memory MEMORY] [--allow-low-disk] box`
 
 Require a stopped box, start it and set a new host-clock lifetime. Optional CPU/RAM flags replace only those limits before startup. Disk and process memory are not resized or restored.
 
@@ -219,7 +220,7 @@ Replace a stopped box's files from a named snapshot while retaining instance con
 
 ### `fork`
 
-`raft fork [-h] --ttl TTL [--cpu CPU] [--memory MEMORY] [--disposable] [--purpose PURPOSE] [--owner OWNER] [--next NEXT] box`
+`raft fork [-h] --ttl TTL [--cpu CPU] [--memory MEMORY] [--allow-low-disk] [--disposable] [--purpose PURPOSE] [--owner OWNER] [--next NEXT] box`
 
 Copy a stopped box on the same host, without its snapshots, and start the copy with a fresh MAC and deadline. Omitted CPU/RAM and the disk inherit from the source; disk cannot be overridden. Persistent unless `--disposable`, regardless of controller defaults. Note flags replace the whole inherited note.
 
@@ -263,7 +264,7 @@ Export a stopped persistent box and snapshots to a new private gzip archive. Inc
 
 `raft usage [-h] box`
 
-Print running guest CPU/memory counters and filesystem space as JSON. `filesystemScope` distinguishes shared-pool space from the box's own disk; a shared-pool VM reports space within its guest filesystem. A shared-pool container reports pool-wide space.
+Print running guest CPU/memory counters and filesystem space as JSON. `filesystemScope` distinguishes shared-pool space from the box's own disk; a shared-pool VM reports space within its guest filesystem. A shared-pool container reports pool-wide space. `workspaceMount` describes a separate mount at `/workspace`, `memoryFilesystems` lists tmpfs use, and `warnings` names files that a stop would lose.
 
 ### `mcp`
 
@@ -282,7 +283,7 @@ Print setup for bash, zsh or fish without host access. In Bash, use `source <(ra
 
 ### Inspection and controller output
 
-`capacity` separates live host load/available RAM from conservative simultaneous-peak CPU/RAM limit estimates. Small hosts (up to 2 CPUs) have no flat CPU reserve. `effectiveWritableDiskBytes` is the smaller of shared-pool and backing-host free bytes; an exhausted backing disk forces `fitNow` to zero. Check it before large builds even when `usage` shows free guest space.
+`capacity` bases `headroom` and `fitNow` on measured CPU and available RAM, and reports what the configured limits leave as `limitHeadroom`. Small hosts (up to 2 CPUs) have no flat CPU reserve. `effectiveWritableDiskBytes` is the smaller of shared-pool and backing-host free bytes; an exhausted backing disk forces `fitNow` to zero. Check it before large builds even when `usage` shows free guest space.
 
 Unscoped `capacity`, `doctor`, `list` and `config` continue past host failures and return 1 for partial success. SSH inspection has a 30-second total timeout per location. Capacity JSON and list JSONL include `{location, error}` records. Config includes an `errors` map alongside successful policies. Global `--json` always emits valid JSONL, including doctor reports and a final exit event.
 

@@ -29,7 +29,7 @@ Without global JSON mode, stdout is command-specific:
 | `logs` | Retained combined output |
 | `exec`, `run` | Payload stdout and stderr |
 
-`stopAt` and `deleteAt` are Unix seconds encoded as strings, or `""` when absent. `note` is a note object or `null`; `disk` is `"shared"` or a size such as `"20GiB"`. `usage` reports `memoryBytes`, `memoryLimit`, `cpuTime`, `effectiveCpus`, `filesystemUsedBytes`, `filesystemAvailableBytes` and `filesystemScope`. Shared filesystem counters describe the pool, not one box.
+`stopAt` and `deleteAt` are Unix seconds encoded as strings, or `""` when absent. `note` is a note object or `null`; `disk` is `"shared"` or a size such as `"20GiB"`. `usage` reports `memoryBytes`, `memoryLimit`, `cpuTime`, `effectiveCpus`, `filesystemUsedBytes`, `filesystemAvailableBytes`, `filesystemScope`, `workspaceMount`, `memoryFilesystems` and `warnings`. Shared filesystem counters describe the pool, not one box.
 
 Keep stderr separate from parsed stdout. Recovery prints its allocated handle on stderr before import completes. Set `RAFT_NO_UPDATE_CHECK=1` for pinned runs to suppress release notices; JSON mode also suppresses them.
 

@@ -22,6 +22,16 @@ For a chosen version, use `raft self-update --version 0.7.1`. Source checkouts, 
 
 Raft may print a daily stderr notice about available releases but never installs them automatically. Set `RAFT_NO_UPDATE_CHECK=1` to disable the notice. CLI updates leave hosts, existing boxes and image pins unchanged.
 
+### Return to an older controller
+
+Versions up to 0.12.1 read only whole CPUs and whole GiB of RAM. Before you install one, undo newer sizes with the current version:
+
+1. Run `raft config`. Replace `cpu` or `memory` defaults such as `0.5`, `shared` or `512MiB` with `raft config set`, or remove them with `raft config unset`.
+2. Run `raft info BOX` for each box, including stopped ones, and look at `limits.memory` in `expanded_config`. Older versions reject any value in MiB, even `1024MiB`, and their `capacity` fails for a whole host while such a box is active. For each of these boxes, check `user.raft.disposable` before you act:
+   - `false`: the box is persistent. If it is running, run `raft usage BOX`, save any files it reports in RAM because stopping loses them, then stop the box. Once it is stopped, run `raft resume BOX --ttl 3600 --cpu 1 --memory 1GiB` or use larger sizes. You can stop it again afterwards.
+   - `true`: the box is disposable, and stopping it deletes it with all its files. Download what you need first, or wait until its owner has finished with it.
+3. Install the older version and check that `raft capacity` reads every host.
+
 ## Redeploy matching host code
 
 If `doctor` reports an incompatible expiry worker, obtain a separate checkout matching your CLI. This example pins 0.7.1; use the chosen version consistently:

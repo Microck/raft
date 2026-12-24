@@ -32,6 +32,6 @@ The shared storage pool is 60 GiB. Optional [own box disks](./reference/capacity
 
 Boxes share the host kernel. Guest root is not host root, but your controller's SSH identity has host sudo. Give that identity only to trusted operators and jobs. Raft has not had a security audit.
 
-CPU and RAM limits cap individual boxes, not reserve hardware. `raft capacity` leaves an advisory margin of 1 CPU and the larger of 2 GiB or 10% of RAM. Raft has no box-count cap, but oversized requests and insufficient own-disk reservations fail.
+CPU and RAM limits cap individual boxes, not reserve hardware. `raft capacity` leaves an advisory margin of 1 CPU and the larger of 2 GiB or 10% of RAM. Raft has no box-count cap, but oversized requests, insufficient own-disk reservations and shared-pool boxes with less than 5 GiB free disk fail.
 
 Continue with [host setup](./operations.mdx), which checks host prerequisites before changing anything.

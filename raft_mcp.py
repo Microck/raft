@@ -93,8 +93,18 @@ SNAPSHOT = text("Snapshot name: letters, digits, _ or -, up to 64 characters", N
 ONE_LOCATION = text("Configured location; see raft_locations", LOCATION)
 ANY_LOCATION = text("Only this location (default: every configured location)", LOCATION)
 TTL = number("Lifetime in seconds, 60 to 2592000", 60)
-CPU = number("CPU limit, a whole number")
-MEMORY = text("RAM limit in whole GiB, e.g. 4GiB", r"^[1-9][0-9]*GiB$")
+CPU = {
+    "description": 'CPU limit: 2, "0.5" or low-priority "shared"',
+    # Fractions are strings: JSON Schema cannot limit a number's decimals exactly.
+    "anyOf": [
+        {"type": "integer", "minimum": 1},
+        {"type": "string", "pattern": r"^(shared|0\.[1-9]\d?|[1-9]\d*(\.\d{1,2})?)$"},
+    ],
+}
+MEMORY = text(
+    "RAM, e.g. 4GiB or 512MiB", r"^([1-9]\d*GiB|(25[6-9]|2[6-9]\d|[3-9]\d\d|[1-9]\d{3,})MiB)$"
+)
+LOW_DISK = flag("Skip the free disk check")
 NOTE = {
     "purpose": text("Box note: what the box is for"),
     "owner": text("Box note: who uses the box"),
@@ -108,6 +118,7 @@ SIZING = {
         "Own fixed-size disk such as 20GiB, or shared for the shared pool",
         r"^([1-9][0-9]*GiB|shared)$",
     ),
+    "allow_low_disk": LOW_DISK,
     "vm": flag("Boot a virtual machine from the location's pinned VM image"),
     "from": text(
         "LOCATION:BOX/SNAPSHOT to copy instead of the image, filesystem secrets included",
@@ -233,11 +244,6 @@ for report, title, description in [
         "Show defaults and policy",
         "Show defaults for new boxes and each host's required note fields and retention.",
     ),
-    (
-        "capacity",
-        "Estimate host capacity",
-        "Report host CPU, RAM and disk headroom. Advisory, not a quota.",
-    ),
     ("doctor", "Check host health", "Check host services, the expiry worker and storage."),
     ("list", "List boxes", "List boxes with state, deadlines, disk and ownership note."),
 ]:
@@ -250,6 +256,18 @@ for report, title, description in [
         lambda a, report=report: [report, *options(a, "location")],
         read_only=True,
     )
+tool(
+    "capacity",
+    "Estimate host capacity",
+    "Report host CPU, RAM and disk headroom and live box use. Advisory, not a quota.",
+    {
+        "location": ANY_LOCATION,
+        "disk": flag("Measure each box's disk use too; can take minutes"),
+    },
+    [],
+    lambda a: ["capacity", *options(a, "location", "disk")],
+    read_only=True,
+)
 box_tool(
     "info",
     "Inspect a box",
@@ -340,9 +358,9 @@ box_tool(
     "resume",
     "Resume a box",
     "Start a stopped box with a new lifetime.",
-    {"ttl": TTL, "cpu": CPU, "memory": MEMORY},
+    {"ttl": TTL, "cpu": CPU, "memory": MEMORY, "allow_low_disk": LOW_DISK},
     ["ttl"],
-    before=["ttl", "cpu", "memory"],
+    before=["ttl", "cpu", "memory", "allow_low_disk"],
 )
 box_tool(
     "extend",
@@ -460,11 +478,16 @@ tool(
         "ttl": TTL,
         "cpu": CPU,
         "memory": MEMORY,
+        "allow_low_disk": LOW_DISK,
         "disposable": flag("Delete the copy on stop or expiry"),
         **NOTE,
     },
     ["box", "ttl"],
-    lambda a: ["fork", *options(a, "ttl", "cpu", "memory", "disposable", *NOTE), a["box"]],
+    lambda a: [
+        "fork",
+        *options(a, "ttl", "cpu", "memory", "allow_low_disk", "disposable", *NOTE),
+        a["box"],
+    ],
 )
 box_tool(
     "job_cancel",
@@ -547,12 +570,17 @@ def invalid(message):
 
 
 def matches(schema, value):
+    if "anyOf" in schema:
+        return any(matches(option, value) for option in schema["anyOf"])
     kind = schema["type"]
     if kind == "string":
+        # JSON Schema's $ and \d are stricter than Python's, which also accept a
+        # trailing newline and non-ASCII digits.
+        pattern = re.sub(r"\$$", r"\\Z", schema.get("pattern", ""))
         return (
             isinstance(value, str)
             and "\0" not in value
-            and ("pattern" not in schema or re.search(schema["pattern"], value) is not None)
+            and re.search(pattern, value, re.ASCII) is not None
         )
     if kind == "integer":
         return type(value) is int and value >= schema.get("minimum", value)
