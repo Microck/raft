@@ -33,10 +33,12 @@ description: Create and operate private Linux workspaces with Raft. Discover the
    in help. Update its note when the plan changes. Obey host policy errors;
    never weaken policy or defaults to get past them.
 5. Size the box for the workload using the host's actual capacity and storage
-   capabilities. Read live load and available RAM separately from configured
-   limits: simultaneous-peak fit is advice, not a quota or live free CPU. Before
+   capabilities. Headroom and fit come from live use, so running boxes can
+   still grow into them; the limit-based headroom shows the worst case. Before
    large writes, check effective writable disk and backing-host free space in
    capacity; guest usage alone cannot reveal an exhausted backing filesystem.
+   If creation is refused for low disk, use another location or report the boxes
+   the error names; do not override the check or delete boxes you do not own.
 
 ## Choose lifecycle and verify work
 

@@ -5,7 +5,7 @@ description: Choose CPU, RAM and disk limits and read advisory host estimates.
 
 # Size a box and check capacity
 
-You can choose any positive whole CPU count and whole GiB RAM size up to the host total. CPU and RAM are ceilings, not hardware reservations. Raft has no box-count cap; `capacity` estimates do not block creation. Own disks do require storage reservations.
+You can choose any CPU and RAM size up to the host total. CPU and RAM are ceilings, not hardware reservations. Raft has no box-count cap; `capacity` estimates do not block creation. Own disks require storage reservations, and shared-pool boxes need [5 GiB of free disk](#when-disk-space-runs-low).
 
 ## Choose CPU and RAM
 
@@ -16,6 +16,22 @@ box=$(raft new --location lab --ttl 3600 --cpu 2 --memory 4GiB --disk shared --p
 Without flags or controller defaults, image-based creation uses 1 CPU, 2 GiB RAM and shared storage. Snapshot copies and forks keep source sizes instead of controller size defaults. CPU or RAM requests above the whole host fail before changes; RAM comparison rounds host memory up to whole GiB.
 
 For a stopped box, `raft resume "$box" --ttl 1800 --cpu 2 --memory 8GiB` replaces only supplied limits. Fork accepts the same CPU/RAM overrides. The CLI does not resize a running box or change a disk on resume or fork.
+
+### Small and burstable boxes
+
+| Flag | Effect |
+| --- | --- |
+| `--cpu 0.5` | Caps the box at half a CPU. Any value from 0.1 with up to two decimals works. |
+| `--cpu shared` | Lets the box use every idle host CPU, at half the normal priority. Boxes with a CPU count win when CPUs are busy. |
+| `--memory 512MiB` | Caps RAM below 1 GiB. The minimum is 256 MiB. |
+
+For a short compile job, combine them:
+
+```sh
+raft run --location lab --cpu shared --memory 1GiB --push . -- make
+```
+
+Fractional and shared CPUs work only in containers. VMs need a whole CPU count. `resume` and `fork` accept the same values and replace the old limit.
 
 ## Own box disks
 
@@ -55,10 +71,13 @@ Plan for the cached image's 10 GiB default plus all boxes and snapshots. The poo
 ```sh
 raft capacity --location lab
 raft capacity --location lab --json
+raft capacity --location lab --disk
 raft usage "$box"
 ```
 
-`capacity` counts every non-`Stopped` box as active, subtracts active CPU/RAM limits, and leaves 1 CPU on hosts with more than 2 CPUs (none on smaller hosts), plus the larger of 2 GiB or 10% of host RAM for the host. Memory headroom also considers available RAM. These margins are advice, not enforced reservations. Example shapes double from 1 CPU / 2 GiB; other sizes are supported. Fit counts divide limit-based headroom by the requested CPU and RAM and take the smaller result. These are conservative simultaneous-peak counts, not live free CPU. Measured load averages (1/5/15 minutes) and available RAM describe current host activity; idle boxes can share CPU even when limit-based fit is zero. Fit now is also zero when effective writable disk is exhausted. A positive count makes no guarantee about a build's disk footprint.
+`capacity` measures the host for one second. `headroom` is the CPU nobody used in that second and the RAM available now, minus a margin: 1 CPU on hosts with more than 2 CPUs, and the larger of 2 GiB or 10% of host RAM. Fit now divides that headroom by each example shape, rounding free CPU to the nearest whole CPU. It is zero when the disk is full. An idle box therefore does not make a host look full, whatever its limits.
+
+Fit now is a snapshot. Running boxes can grow to their limits later, so `limitHeadroom` shows what would remain if every active box used all it is allowed, and a warning appears when the limits exceed the host. Every non-`Stopped` box counts as active. Boxes with shared CPUs add nothing to the CPU total because they yield to the others. No count guarantees room for a build's files.
 
 | JSON field | Meaning |
 | --- | --- |
@@ -66,7 +85,11 @@ raft usage "$box"
 | `host` | CPU count, total/available RAM, host disk free, `sharedPool`, `boxDiskPool` |
 | `host.boxDiskPool` | `null` if disabled; otherwise `totalBytes`, `reservedBytes`, `usedBytes`, `metadataUsedPercent` |
 | `boxes`, `activeBoxes`, `allocated` | Saved/active counts and active CPU/RAM limits |
-| `reserve`, `headroom`, `estimateBasis` | Conservative simultaneous-peak margin and remaining configured-limit budget |
+| `reserve`, `headroom`, `estimateBasis` | Margin kept for the host, and measured CPU and RAM left above it |
+| `limitHeadroom` | CPU and RAM left if every active box reached its limits |
+| `activeBoxUsage` | Per active box: `cpus` and `memoryBytes` in use, `cpuLimit` (a number or `"shared"`) and `memoryLimitBytes`. RAM includes file cache. Use is `null` for VMs |
+| `poolUsage` | What holds the shared pool, or `null` when not measured; see [below](#find-what-fills-the-shared-pool) |
+| `host.busyCpus` | CPUs in use on the host, measured over one second |
 | `host.loadAverage` | Live 1/5/15-minute load averages, not CPU usage percentages |
 | `effectiveWritableDiskBytes` | Minimum of shared-pool free bytes and backing-host free bytes |
 | `estimates` | Example sizes with `fitEmptyHost` and `fitNow` |
@@ -74,7 +97,30 @@ raft usage "$box"
 
 Own-disk space available for reservations is `totalBytes - reservedBytes`; written usage is not the same. `usedBytes` and `metadataUsedPercent` can be `null` while no own-disk volume is active. Warnings begin below 5 GiB host/shared-pool free space or at 80% own-pool metadata use; metadata exhaustion can stop all own-disk boxes and require offline repair.
 
-`list` reports `disk` as `shared` or a size. `info` exposes the root disk in `expanded_devices.root`. Running `usage` filesystem counters cover either the shared pool or one own disk, distinguished by `filesystemScope`; they are not per-box shared-storage accounting.
+`list` reports `disk` as `shared` or a size. `info` exposes the root disk in `expanded_devices.root`. Running `usage` filesystem counters read the box's root filesystem: either the whole shared pool or one own disk, distinguished by `filesystemScope`. A separate mount at `/workspace` appears in `workspaceMount`, and `inMemory` tells whether its files live in RAM. `memoryFilesystems` lists tmpfs use. Above 256 MiB, `warnings` says how much is lost when the box stops.
+
+## Find what fills the shared pool
+
+`raft capacity --location lab --disk` measures each box on the host and lists the largest first, with owner notes. It also lists cached images and anything in the pool that Raft does not manage. It reads the metadata of every file, so a large box takes tens of seconds. Raft gives up after 10 minutes.
+
+| `poolUsage` field | Meaning |
+| --- | --- |
+| `box`, `note` | Raft handle and note, or `null` for anything Raft does not manage |
+| `type`, `project`, `name` | `container`, `virtual-machine`, `image` or `volume`, and its Incus project and name |
+| `exclusiveBytes` | Space only this entry holds. Blocks shared between a box and its own snapshots are not counted, so deleting both can free more |
+| `totalBytes` | All data it refers to, including blocks shared with the image or other boxes |
+
+Both sizes include the box's snapshots, and are `null` when time ran out.
+
+## When disk space runs low
+
+Below 5 GiB free in the shared pool, `capacity` measures its use without `--disk`, for up to 60 seconds. `new`, `run`, `fork` and `resume` refuse a shared-pool box when either the pool or the host disk is below 5 GiB. Nothing is created, and the error names the largest users. Ask an owner to free space, choose another location, or pass `--allow-low-disk` to continue. Own-disk boxes skip this check because their space is already reserved.
+
+If the host disk is low but the pool is not, something outside Raft usually fills it. Look on the host:
+
+```sh title="HOST"
+sudo du -xh --max-depth=3 / | sort -rh | head -30
+```
 
 The shared pool uses a loop-backed file on the host filesystem. Guest or pool free space can exceed backing-host free space; check `effectiveWritableDiskBytes` before large builds, uploads or copies. `usage` retains guest filesystem semantics and does not replace this host check.
 

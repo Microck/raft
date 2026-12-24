@@ -4,6 +4,7 @@ import argparse
 import importlib.util
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -11,7 +12,19 @@ import time
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-from raft import BOX_DISK_POOL, box_disk, capacity, gib, settings  # noqa: E402
+from raft import (  # noqa: E402
+    BOX_DISK_POOL,
+    LOW_DISK_REFUSAL,
+    USAGE,
+    box_disk,
+    capacity,
+    cpu_count,
+    gib,
+    memory_file_warnings,
+    memory_size,
+    settings,
+    sizing,
+)
 
 spec = importlib.util.spec_from_file_location("live", Path(__file__).with_name("verify-live.py"))
 live = importlib.util.module_from_spec(spec)
@@ -36,6 +49,7 @@ def policy_checks():
     }
     host = {
         "cpus": 8,
+        "busyCpus": 2.0,
         "memoryTotalBytes": 16 * GIB,
         "memoryAvailableBytes": 14 * GIB,
         "hostDiskFreeBytes": 40 * GIB,
@@ -43,8 +57,8 @@ def policy_checks():
         "boxDiskPool": own,
     }
 
-    def running(cpu, memory):
-        config = {"limits.cpu": str(cpu), "limits.memory": memory}
+    def running(cpu, memory, **extra):
+        config = {"limits.cpu": str(cpu), "limits.memory": memory, **extra}
         return {"name": "rf-fixture", "status": "Running", "expanded_config": config}
 
     stopped = {"status": "Stopped"}
@@ -53,7 +67,9 @@ def policy_checks():
     assert "enforced" not in json.dumps(report).lower()
     assert report["boxes"] == 2 and report["activeBoxes"] == 1
     assert report["allocated"] == {"cpus": 2, "memoryBytes": 4 * GIB}
-    assert report["headroom"] == {"cpus": 5, "memoryBytes": 10 * GIB}
+    assert report["limitHeadroom"] == {"cpus": 5, "memoryBytes": 10 * GIB}
+    # Headroom is measured: 8 CPUs less 1 reserved and 2 busy, 14 GiB available less 2.
+    assert report["headroom"] == {"cpus": 5, "memoryBytes": 12 * GIB}
     # Shapes double from the default at 2 GiB per CPU while they fit an empty host.
     shapes = [
         (r["cpu"], r["memoryGiB"], r["fitEmptyHost"], r["fitNow"]) for r in report["estimates"]
@@ -62,15 +78,37 @@ def policy_checks():
     # Any whole size counts, including sizes larger than the old 2 CPU / 8 GiB menu.
     odd = capacity(host, [running(3, "12GiB")])
     assert odd["allocated"] == {"cpus": 3, "memoryBytes": 12 * GIB}
-    assert odd["headroom"] == {"cpus": 4, "memoryBytes": 2 * GIB}
+    assert odd["limitHeadroom"] == {"cpus": 4, "memoryBytes": 2 * GIB}
+    # Large limits on idle boxes warn about a joint peak but do not make the host look full.
     over = capacity(host, [running(8, "16GiB")])
-    assert over["warnings"] and all(r["fitNow"] == 0 for r in over["estimates"])
-    try:
-        capacity(host, [running(1, "512MiB")])
-    except ValueError as error:
-        assert "rf-fixture" in str(error)
-    else:
-        raise AssertionError("Sizing Raft never writes was counted")
+    assert over["limitHeadroom"] == {"cpus": 0, "memoryBytes": 0}
+    assert len(over["warnings"]) == 1 and over["estimates"] == report["estimates"]
+    busy = capacity({**host, "busyCpus": 7.9}, [])
+    assert busy["headroom"]["cpus"] == 0 and busy["estimates"][0]["fitNow"] == 0
+    # Fractional, shared and native Incus limits are counted, never rejected.
+    allowance = "limits.cpu.allowance"
+    for box, cpus, memory in [
+        (running(1, "512MiB", **{allowance: "50ms/100ms"}), 0.5, GIB // 2),
+        (running(2, "1GiB", **{allowance: "150ms/100ms"}), 1.5, GIB),
+        (running(8, "1GiB", **{allowance: "50%"}), 0, GIB),
+        (running("0-2,5", "1GB"), 4, 10**9),
+        (running("", "50%"), 8, 8 * GIB),
+        (running(1, ""), 1, 16 * GIB),
+    ]:
+        counted = capacity(host, [box])["allocated"]
+        assert counted == {"cpus": cpus, "memoryBytes": memory}, (box, counted)
+    live_use = {"rf-fixture": {"cpus": 0.25, "memoryBytes": GIB}}
+    assert capacity(host, [running(2, "4GiB")], live_use)["activeBoxUsage"] == [
+        {
+            "box": "rf-fixture",
+            "cpus": 0.25,
+            "memoryBytes": GIB,
+            "cpuLimit": 2,
+            "memoryLimitBytes": 4 * GIB,
+        }
+    ]
+    # A VM has no container cgroup; its use is unknown, not zero.
+    assert report["activeBoxUsage"][0]["memoryBytes"] is None
     # Saved boxes never reduce the estimates: there is no box count limit.
     many = capacity(host, [stopped] * 12)
     assert many["boxes"] == 12
@@ -99,15 +137,21 @@ def policy_checks():
     for cpu, memory, expected in [(2, 8, 2), (4, 8, 3), (4, 16, 3), (8, 32, 7)]:
         example = capacity({**host, "cpus": cpu, "memoryTotalBytes": memory * GIB}, [])
         assert example["estimates"][0]["fitEmptyHost"] == expected
-    small = capacity({**host, "cpus": 2, "loadAverage": [0.01, 0.02, 0.03]}, [running(1, "2GiB")])
-    assert small["reserve"]["cpus"] == 0
-    assert small["headroom"]["cpus"] == 1 and not small["warnings"]
-    assert small["estimates"][0]["fitNow"] == 1
+    # An idle two-CPU host whose one box is capped at both CPUs still has room.
+    small = capacity(
+        {**host, "cpus": 2, "busyCpus": 0.03, "loadAverage": [0.01, 0.02, 0.03]},
+        [running(2, "2GiB")],
+    )
+    assert small["reserve"]["cpus"] == 0 and small["limitHeadroom"]["cpus"] == 0
+    assert small["headroom"]["cpus"] == 1.97 and not small["warnings"]
+    assert small["estimates"][0]["fitNow"] == 2
     assert small["host"]["loadAverage"] == [0.01, 0.02, 0.03]
     full_backing = capacity({**host, "hostDiskFreeBytes": 0}, [])
     assert full_backing["effectiveWritableDiskBytes"] == 0
     assert all(shape["fitNow"] == 0 for shape in full_backing["estimates"])
     assert "backing host" in full_backing["warnings"][0]
+    full_pool = {**host, "sharedPool": {"totalBytes": 60 * GIB, "freeBytes": GIB}}
+    assert "Shared-pool" in capacity(full_pool, [])["warnings"][0]
     assert capacity(host, [])["effectiveWritableDiskBytes"] == 30 * GIB
     assert capacity({**host, "hostDiskFreeBytes": GIB}, [])["effectiveWritableDiskBytes"] == GIB
     shared = {"expanded_devices": {"root": {"type": "disk", "path": "/", "pool": "raft-data"}}}
@@ -118,6 +162,67 @@ def policy_checks():
         "low RAM/disk, optional own-disk pool, thin metadata and disk reporting passed",
         flush=True,
     )
+
+
+def sizing_checks():
+    assert [cpu_count(text) for text in ["2", "2.0", "0.5", "1.25", "shared"]] == [
+        2,
+        2,
+        0.5,
+        1.25,
+        "shared",
+    ]
+    assert type(cpu_count("2")) is int
+    assert [memory_size(text) for text in ["256MiB", "4GiB"]] == ["256MiB", "4GiB"]
+    for parse, value in [
+        *((cpu_count, text) for text in ["0", "0.05", "-1", "1.234", "many", "nan"]),
+        *((memory_size, text) for text in ["255MiB", "0GiB", "1.5GiB", "512MB", "512"]),
+    ]:
+        try:
+            parse(value)
+        except argparse.ArgumentTypeError:
+            continue
+        raise AssertionError(f"{value} was accepted")
+
+    def values(cpu, memory=None, **options):
+        return sizing(argparse.Namespace(cpu=cpu, memory=memory), **options)
+
+    # A whole count clears the allowance a fractional or shared source would keep.
+    assert values(2, "512MiB") == ["limits.cpu=2", "limits.cpu.allowance=", "limits.memory=512MiB"]
+    assert values(1.5) == ["limits.cpu=2", "limits.cpu.allowance=150ms/100ms"]
+    assert values("shared") == ["limits.cpu.allowance=50%"]
+    assert values(2, vm=True) == ["limits.cpu=2"]
+    for cpu in [0.5, "shared"]:
+        try:
+            values(cpu, vm=True)
+        except ValueError as error:
+            assert "whole CPU count" in str(error)
+        else:
+            raise AssertionError("A VM accepted a container-only CPU limit")
+    print("Fractional, shared and MiB sizing passed", flush=True)
+
+
+def usage_checks():
+    """Run the guest probe against this machine's real root and tmpfs mounts."""
+    assert Path("/dev/shm").stat().st_dev != Path("/").stat().st_dev
+    with tempfile.TemporaryDirectory(dir="/dev/shm") as work:
+        (Path(work) / "result").write_bytes(b"x" * 1024**2)
+        # The VM branch reads /proc, which exists outside a container cgroup too.
+        probe = [sys.executable, "-c", USAGE, "virtual-machine"]
+        moved = json.loads(subprocess.check_output([*probe, "/", work], text=True))
+        plain = json.loads(subprocess.check_output([*probe, "/", "/"], text=True))
+    root = shutil.disk_usage("/")
+    for usage in [moved, plain]:
+        # Other processes write to this machine, so allow some drift.
+        assert abs(usage["filesystemUsedBytes"] - root.used) < GIB, (usage, root)
+    assert moved["workspaceMount"]["filesystem"] == "tmpfs" and moved["workspaceMount"]["inMemory"]
+    assert moved["workspaceMount"]["usedBytes"] >= 1024**2
+    assert any(item["path"] == "/dev/shm" for item in moved["memoryFilesystems"])
+    assert plain["workspaceMount"] is None
+    assert memory_file_warnings([{"path": "/run", "usedBytes": 1024**2}]) == []
+    warning = memory_file_warnings([{"path": "/dev/shm", "usedBytes": 2 * GIB}])
+    assert "2.0 GiB" in warning[0] and "/dev/shm" in warning[0] and "deadline" in warning[0]
+    print("Usage reads the root filesystem and reports a RAM-backed workspace", flush=True)
 
 
 def command(*args):
@@ -151,6 +256,15 @@ def live_checks(location):
         text = command("capacity", "--location", location)
         assert text.startswith("Advisory estimate only") and "CPU  RAM GiB" in text
         assert "enforced" not in text.lower()
+        live_use = next(item for item in active["activeBoxUsage"] if item["box"] == box)
+        assert live_use["memoryBytes"] > 0 and live_use["cpus"] is not None, live_use
+        assert (live_use["cpuLimit"], live_use["memoryLimitBytes"]) == (1, GIB), live_use
+        assert active["poolUsage"] is None or active["warnings"]
+        measured = json.loads(command("capacity", "--location", location, "--disk", "--json"))
+        held = next(item for item in measured["poolUsage"] if item["box"] == box)
+        assert 0 < held["exclusiveBytes"] < held["totalBytes"], held
+        assert any(item["type"] == "image" for item in measured["poolUsage"])
+        low_disk_check(location, box)
         # Limits beyond the whole host fail before Incus would quietly clip them.
         host = active["host"]
         memory = -(-host["memoryTotalBytes"] // GIB) + 1
@@ -178,6 +292,67 @@ def live_checks(location):
     assert final["activeBoxes"] == baseline["activeBoxes"]
     assert final["allocated"] == baseline["allocated"]
     print(f"{location}: real capacity reporting and oversized-request refusal passed", flush=True)
+
+
+def low_disk_check(location, box):
+    """Prove the refusal on a real host by raising the threshold, not by filling its disk."""
+    program = (
+        "import sys, raft\n"
+        "raft.CHECK_DISK_SPACE = raft.CHECK_DISK_SPACE.replace(str(raft.LOW_DISK), str(1 << 62))\n"
+        "sys.exit(raft.main())"
+    )
+    before = command("list", "--location", location).splitlines()
+    refused = subprocess.run(
+        [sys.executable, "-c", program, "new", "--location", location, "--disk", "shared"],
+        cwd=ROOT,
+        env=live.CONTROLLER_ENV,
+        capture_output=True,
+        text=True,
+    )
+    assert refused.returncode == 1 and LOW_DISK_REFUSAL in refused.stderr, refused
+    assert "nothing was changed" in refused.stderr and box in refused.stderr, refused.stderr
+    assert command("list", "--location", location).splitlines() == before
+
+
+def sizing_live_checks(location):
+    """Prove small sizes reach the guest cgroup and that resizing replaces them."""
+    box = command(
+        "new", "--location", location, "--cpu", "0.5", "--memory", "512MiB", "--ttl", "600",
+        "--persistent",
+    )  # fmt: skip
+
+    def cgroup(name):
+        return live.execute(box, "cat", "/sys/fs/cgroup/" + name).strip()
+
+    try:
+        live.wait_running(box)
+        assert cgroup("memory.max") == str(GIB // 2)
+        quota, period = map(int, cgroup("cpu.max").split())
+        assert quota * 2 == period, (quota, period)
+        default_weight = int(cgroup("cpu.weight"))
+        entry = next(i for i in report(location)["activeBoxUsage"] if i["box"] == box)
+        assert (entry["cpuLimit"], entry["memoryLimitBytes"]) == (0.5, GIB // 2), entry
+        command("stop", box)
+        command("resume", box, "--ttl", "600", "--cpu", "shared", "--memory", "1GiB")
+        live.wait_running(box)
+        assert cgroup("cpu.max").startswith("max ")
+        assert int(cgroup("cpu.weight")) < default_weight
+        cpus = int(live.execute(box, "nproc"))
+        assert cpus == report(location)["host"]["cpus"]
+        entry = next(i for i in report(location)["activeBoxUsage"] if i["box"] == box)
+        assert entry["cpuLimit"] == "shared", entry
+        command("stop", box)
+        command("resume", box, "--ttl", "600", "--cpu", "1")
+        live.wait_running(box)
+        assert cgroup("cpu.max").startswith("max ") and int(live.execute(box, "nproc")) == 1
+        assert int(cgroup("cpu.weight")) == default_weight
+        # A RAM-backed workspace no longer hides the pool from usage.
+        live.execute(box, "mount", "-t", "tmpfs", "tmpfs", "/workspace")
+        usage = json.loads(command("usage", box))
+        assert usage["workspaceMount"]["inMemory"] and usage["filesystemUsedBytes"] > GIB, usage
+    finally:
+        command("destroy", box)
+    print(f"{location}: fractional, shared and MiB sizing reached the guest", flush=True)
 
 
 def disk_size(box):
@@ -430,6 +605,9 @@ if __name__ == "__main__":
     parser.add_argument("--location", help="Also test a real host with its own fixtures")
     args = parser.parse_args()
     policy_checks()
+    sizing_checks()
+    usage_checks()
     if args.location:
         live_checks(args.location)
+        sizing_live_checks(args.location)
         disk_checks(args.location)

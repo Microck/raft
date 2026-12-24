@@ -155,7 +155,7 @@ records differences, sources and test coverage.
 | Create/list/inspect/delete | ✅ | ✅ | Single operator |
 | Persistent stop/resume | ✅ | ✅ | Shared host kernel |
 | TTL and lifetime extension | ✅ | ✅ | Persistent boxes retain disk; disposable boxes delete |
-| CPU/memory sizing and usage | ✅ | ✅ | Any whole CPU count and GiB size up to the host. Usage covers the shared pool or the box's own disk |
+| CPU/memory sizing and usage | ✅ | ✅ | Whole, fractional or shared CPUs and MiB or GiB of RAM up to the host. Usage covers the shared pool or the box's own disk |
 | Host capacity estimates | ❌ | ✅ | Advisory only; Raft has no box count limit. Boat reports plan limits |
 | Root terminal and command execution | ✅ | ✅ | Host SSH transport |
 | Disposable foreground CI jobs | ✅ | ✅ | `raft run` provides a fixed timeout, Git-aware upload, artifact collection and guarded cleanup |

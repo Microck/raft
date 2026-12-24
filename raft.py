@@ -11,6 +11,7 @@ import getpass
 import hashlib
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -42,7 +43,10 @@ CONFIG = Path.home() / ".config/raft/incus.json"
 DEFAULTS_CONFIG = Path.home() / ".config/raft/config.json"
 PROJECT = "raft"
 LOCATION_NAME = r"[a-zA-Z0-9][a-zA-Z0-9_-]*"
+MIB = 1024**2
 GIB = 1024**3
+# Below this much free space, capacity warns and creation in the shared pool stops.
+LOW_DISK = 5 * GIB
 # Boxes use the shared Btrfs pool unless `new --disk` gives them their own disk:
 # a fixed-size thin logical volume in this LVM pool. Deployment always creates the
 # shared pool; the own-disk pool exists only on hosts deployed with --disk-pool.
@@ -61,11 +65,58 @@ VM = "virtual-machine"
 KVM_CHECK = """test -c /dev/kvm && test -w /dev/kvm || { echo 'VM workspaces require usable KVM on the Incus host' >&2; exit 1; }
 """
 
+# Runs in the guest. Arguments: instance type, root path and workspace path. A box
+# can mount something else over /workspace, so pool space is always read from the
+# root filesystem and a separate workspace mount is reported on its own.
 USAGE = """import json, os, shutil, sys
 from pathlib import Path
+kind, root, workspace = sys.argv[1:]
 group = Path('/sys/fs/cgroup')
-disk = shutil.disk_usage('/workspace')
-if sys.argv[1] == 'virtual-machine':
+disk = shutil.disk_usage(root)
+mounts = []
+for line in Path('/proc/self/mounts').read_text().splitlines():
+    _, path, filesystem, options, *_ = line.split()
+    for code, character in [('040', ' '), ('011', chr(9)), ('012', chr(10)), ('134', chr(92))]:
+        path = path.replace(chr(92) + code, character)
+    mounts.append((path, filesystem, options.split(',')))
+
+def mounted(path):
+    # The last mount wins among equal mount points, as in the kernel.
+    path = os.path.realpath(path)
+    return max(
+        (mount for mount in mounts if os.path.commonpath([mount[0], path]) == mount[0]),
+        key=lambda mount: len(mount[0]),
+    )
+
+def in_memory(mount):
+    # An overlay stores its writes wherever its upper directory lives.
+    _, filesystem, options = mount
+    if filesystem != 'overlay':
+        return filesystem in ('tmpfs', 'ramfs')
+    upper = next((option[9:] for option in options if option.startswith('upperdir=')), None)
+    return upper is not None and mounted(upper)[1] in ('tmpfs', 'ramfs')
+
+separate = None
+if os.stat(workspace).st_dev != os.stat(root).st_dev:
+    space = shutil.disk_usage(workspace)
+    mount = mounted(workspace)
+    separate = {
+        'filesystem': mount[1],
+        'usedBytes': space.used,
+        'availableBytes': space.free,
+        'inMemory': in_memory(mount),
+    }
+# Bind mounts repeat one tmpfs under several paths; count each device once.
+memory_files = {}
+for path, filesystem, _ in mounts:
+    if filesystem == 'tmpfs':
+        try:
+            device, used = os.stat(path).st_dev, shutil.disk_usage(path).used
+        except OSError:
+            continue
+        if used:
+            memory_files.setdefault(device, {'path': path, 'usedBytes': used})
+if kind == 'virtual-machine':
     memory = dict(line.split()[:2] for line in Path('/proc/meminfo').read_text().splitlines())
     limit = int(memory['MemTotal:']) * 1024
     used = limit - int(memory['MemAvailable:']) * 1024
@@ -89,8 +140,13 @@ print(json.dumps({
     'effectiveCpus': (group / 'cpuset.cpus.effective').read_text().strip(),
     'filesystemUsedBytes': disk.used,
     'filesystemAvailableBytes': disk.free,
+    'workspaceMount': separate,
+    'memoryFilesystems': sorted(memory_files.values(), key=lambda item: -item['usedBytes']),
 }))
 """
+# Files in RAM-backed filesystems vanish when a box stops. Every box keeps a few
+# MiB under /run, so usage warns only once the amount looks like someone's work.
+MEMORY_FILES_WARNING = 256 * 1024**2
 
 
 def configuration():
@@ -199,16 +255,34 @@ def read_box_note(box):
 
 
 def cpu_count(value):
-    """Parse --cpu: any positive whole number of CPUs."""
-    if not re.fullmatch(r"[1-9][0-9]*", value):
-        raise argparse.ArgumentTypeError("CPU count must be a positive whole number")
-    return int(value)
+    """Parse --cpu: whole CPUs, a fraction such as 0.5, or shared.
+
+    Whole counts stay int, so plugins keep receiving the values they always did.
+    """
+    if value == "shared":
+        return value
+    if not re.fullmatch(r"[0-9]+(\.[0-9]{1,2})?", value) or float(value) < 0.1:
+        raise argparse.ArgumentTypeError(
+            "CPU count must be a number from 0.1 with at most two decimals, e.g. 2 or 0.5, or shared"
+        )
+    count = float(value)
+    return int(count) if count.is_integer() else count
 
 
 def gib_size(value):
-    """Parse --memory, --disk and --disk-pool. Whole GiB like 16GiB is the one accepted form."""
+    """Parse --disk and --disk-pool. Whole GiB like 16GiB is the one accepted form."""
     if not re.fullmatch(r"[1-9][0-9]*GiB", value):
         raise argparse.ArgumentTypeError("Use a whole number of GiB, e.g. 16GiB")
+    return value
+
+
+def memory_size(value):
+    """Parse --memory: whole GiB, or whole MiB from 256MiB for small boxes."""
+    match = re.fullmatch(r"([1-9][0-9]*)(MiB|GiB)", value)
+    if match is None or (match[2] == "MiB" and int(match[1]) < 256):
+        raise argparse.ArgumentTypeError(
+            "Use whole GiB or at least 256 whole MiB, e.g. 16GiB or 512MiB"
+        )
     return value
 
 
@@ -889,8 +963,34 @@ def reserve(location, pool, added, origin=''):
 HOST_RESOURCES = (
     BOX_DISK_ACCOUNTING
     + """
-import os, shutil
+import os, re, shutil, time
 from pathlib import Path
+
+def cpu_seconds():
+    # Busy host CPU time: everything except idle and iowait. Guest time is in user.
+    user, nice, system, _, _, irq, softirq, steal, *_ = map(
+        int, Path('/proc/stat').read_text().splitlines()[0].split()[1:]
+    )
+    return (user + nice + system + irq + softirq + steal) / os.sysconf('SC_CLK_TCK')
+
+def box_counters():
+    # Container cgroups only. LXC adds a -N suffix when an old cgroup lingers.
+    counters = {}
+    for group in Path('/sys/fs/cgroup').glob('lxc.payload.raft_*'):
+        match = re.fullmatch(r'lxc\\.payload\\.raft_(rf-[a-f0-9]{16})(-[0-9]+)?', group.name)
+        if not match:
+            continue
+        try:
+            cpu = dict(line.split() for line in (group / 'cpu.stat').read_text().splitlines())
+            memory = int((group / 'memory.current').read_text())
+        except (OSError, ValueError):
+            continue  # The box stopped while it was being read.
+        counters[match[1]] = (int(cpu['usage_usec']) / 1000000, memory)
+    return counters
+
+began, busy, before = time.monotonic(), cpu_seconds(), box_counters()
+time.sleep(1)
+elapsed, busy, after = time.monotonic() - began, cpu_seconds() - busy, box_counters()
 memory = dict(line.split()[:2] for line in Path('/proc/meminfo').read_text().splitlines())
 disk = shutil.disk_usage('/var/lib/incus')
 space = query('/1.0/storage-pools/raft-data/resources')['space']
@@ -900,13 +1000,85 @@ if own is not None:
 print(json.dumps({
     'cpus': len(os.sched_getaffinity(0)),
     'loadAverage': list(os.getloadavg()),
+    'busyCpus': round(max(0, busy) / elapsed, 2),
     'memoryTotalBytes': int(memory['MemTotal:']) * 1024,
     'memoryAvailableBytes': int(memory['MemAvailable:']) * 1024,
     'hostDiskFreeBytes': disk.free,
     'sharedPool': {'totalBytes': space['total'], 'freeBytes': space['total'] - space['used']},
     'boxDiskPool': own,
+    'boxUsage': {
+        name: {'cpus': round(max(0, used - before[name][0]) / elapsed, 2), 'memoryBytes': memory}
+        for name, (used, memory) in after.items() if name in before
+    },
 }))
 """
+)
+
+# Measures what holds the shared pool, across every Incus project, as one JSON
+# list. It runs as root and walks every file, so it is never part of a routine
+# probe and never holds the lifecycle lock. pool_usage() prepends BUDGET, the
+# seconds after which unfinished volumes are reported without a size. Incus names volumes PROJECT_INSTANCE outside the default project;
+# neither part can contain an underscore.
+DISK_USAGE = (
+    "POOL = "
+    + repr("/var/lib/incus/storage-pools/" + SHARED_POOL)
+    + """
+import json, subprocess, sys, time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+deadline = time.monotonic() + BUDGET
+
+def measure(path):
+    try:
+        report = subprocess.run(['btrfs', 'filesystem', 'du', '-s', '--raw', str(path)], check=True,
+                                capture_output=True, text=True, timeout=max(1, deadline - time.monotonic()))
+        total, exclusive = report.stdout.splitlines()[-1].split()[:2]
+        return int(total), int(exclusive)
+    except (subprocess.SubprocessError, ValueError, IndexError):
+        return None
+
+kinds = {'containers': 'container', 'virtual-machines': 'virtual-machine', 'images': 'image', 'custom': 'volume'}
+owners = {}
+for directory in Path(POOL).iterdir():
+    kind = kinds.get(directory.name.removesuffix('-snapshots'), directory.name)
+    for path in directory.iterdir():
+        project, separator, name = path.name.partition('_')
+        if kind == 'image' or not separator:
+            project, name = None if kind == 'image' else 'default', path.name
+        owners.setdefault((kind, project, name), []).append(path)
+with ThreadPoolExecutor(2) as pool:
+    sizes = {key: [pool.submit(measure, path) for path in paths] for key, paths in owners.items()}
+report = []
+for (kind, project, name), measured in sizes.items():
+    measured = [size.result() for size in measured]
+    known = None not in measured
+    report.append({
+        'type': kind, 'project': project, 'name': name,
+        'exclusiveBytes': sum(size[1] for size in measured) if known else None,
+        'totalBytes': sum(size[0] for size in measured) if known else None,
+    })
+print(json.dumps(report))
+"""
+)
+
+# Run inside creation transactions, before Incus creates anything in the shared
+# pool. The pool is a sparse file, so writes also need free space on the host disk.
+# The controller recognizes LOW_DISK_REFUSAL and adds what holds the space.
+LOW_DISK_REFUSAL = "Too little free disk for a box in the shared pool"
+CHECK_DISK_SPACE = (
+    "python3 -c "
+    + shlex.quote(
+        f"""import json, shutil, subprocess, sys
+space = json.loads(subprocess.run(['incus', 'query', '/1.0/storage-pools/{SHARED_POOL}/resources'],
+                                  check=True, capture_output=True).stdout)['space']
+pool, host = space['total'] - space['used'], shutil.disk_usage('/var/lib/incus').free
+if min(pool, host) < {LOW_DISK}:
+    sys.exit(f'{LOW_DISK_REFUSAL}: {{pool / {GIB}:.1f}} GiB free in {SHARED_POOL}, {{host / {GIB}:.1f}} GiB '
+             'free on the host disk, {LOW_DISK // GIB} GiB needed in both; nothing was changed. Free space, '
+             'use another location, or pass --allow-low-disk')
+"""
+    )
+    + "\n"
 )
 
 # Reservation check run inside lifecycle transactions before Incus adds a thin
@@ -1012,35 +1184,88 @@ ADVISORY = (
 )
 
 
-def capacity(host, boxes):
-    """Advisory planning numbers, not a reservation, admission rule or limit."""
+# Incus memory suffixes, for limits set with native commands.
+MEMORY_UNITS = {
+    "": 1,
+    "B": 1,
+    **{
+        prefix + suffix: base**power
+        for suffix, base in [("B", 1000), ("iB", 1024)]
+        for power, prefix in enumerate("KMGTPE", 1)
+    },
+    "kB": 1000,
+}
+
+
+def box_limits(box, host):
+    """Return the most CPUs and memory bytes a box may use.
+
+    A shared-CPU box counts as zero CPUs: it yields to boxes with a CPU limit, so
+    it never takes CPU time they need. Native Incus forms are accepted too, and a
+    missing limit means the whole host.
+    """
+    config = box["expanded_config"]
+    cpu = config.get("limits.cpu", "")
+    if not cpu:
+        cpus = host["cpus"]
+    elif cpu.isdigit():
+        cpus = int(cpu)
+    else:
+        # A pinned set such as 0-3,8.
+        ranges = [part.partition("-") for part in cpu.split(",")]
+        cpus = sum(int(last or first) - int(first) + 1 for first, _, last in ranges)
+    allowance = config.get("limits.cpu.allowance", "")
+    if allowance.endswith("%"):
+        # Raft writes this for --cpu shared: a weight under contention, not a cap.
+        cpus = 0
+    elif allowance:
+        quota, period = (float(part.strip().removesuffix("ms")) for part in allowance.split("/"))
+        cpus = min(cpus, round(quota / period, 2))
+    memory = config.get("limits.memory", "")
+    if not memory:
+        return cpus, host["memoryTotalBytes"]
+    if memory.endswith("%"):
+        return cpus, host["memoryTotalBytes"] * int(memory[:-1]) // 100
+    amount, unit = re.fullmatch(r"([0-9]+)\s*([A-Za-z]*)", memory).groups()
+    return cpus, int(amount) * MEMORY_UNITS[unit]
+
+
+def capacity(host, boxes, live=None):
+    """Advisory planning numbers, not a reservation, admission rule or limit.
+
+    Boxes share the host at run time, so headroom and fitNow come from measured
+    use. The sum of configured limits is reported beside them as limitHeadroom.
+    """
+    live = live or {}
     active = [box for box in boxes if box["status"] != "Stopped"]
     cpu_allocated = 0
     memory_allocated = 0
+    usage = []
     for box in active:
-        limits = box["expanded_config"]
-        # Raft writes whole CPU counts and whole GiB; other forms come from native Incus edits.
-        if not re.fullmatch(r"[1-9][0-9]*", limits["limits.cpu"]) or not re.fullmatch(
-            r"[1-9][0-9]*GiB", limits["limits.memory"]
-        ):
-            raise ValueError(
-                f"Active box {box['name']} has sizing Raft did not set; inspect its Incus configuration"
-            )
-        cpu_allocated += int(limits["limits.cpu"])
-        memory_allocated += gib(limits["limits.memory"]) * GIB
+        cpus, memory = box_limits(box, host)
+        cpu_allocated += cpus
+        memory_allocated += memory
+        # Virtual machines have no container cgroup, so their use is unknown here.
+        used = live.get(box["name"], {"cpus": None, "memoryBytes": None})
+        usage.append(
+            {
+                "box": box["name"],
+                **used,
+                "cpuLimit": cpus or "shared",
+                "memoryLimitBytes": memory,
+            }
+        )
+    cpu_allocated = round(cpu_allocated, 2)
     memory_reserve = max(2 * GIB, host["memoryTotalBytes"] // 10)
     cpu_reserve = 1 if host["cpus"] > 2 else 0
     cpu_budget = max(0, host["cpus"] - cpu_reserve)
     writable = min(host["sharedPool"]["freeBytes"], host["hostDiskFreeBytes"])
     memory_budget = max(0, host["memoryTotalBytes"] - memory_reserve)
-    cpu_headroom = max(0, cpu_budget - cpu_allocated)
-    memory_headroom = max(
-        0,
-        min(
-            memory_budget - memory_allocated,
-            host["memoryAvailableBytes"] - memory_reserve,
-        ),
-    )
+    cpu_headroom = max(0, round(cpu_budget - host["busyCpus"], 2))
+    memory_headroom = max(0, host["memoryAvailableBytes"] - memory_reserve)
+    # Background activity always takes a few hundredths of a CPU. Rounding to the
+    # nearest whole CPU keeps an idle host from losing a CPU it can share.
+    free_cpus = int(cpu_headroom + 0.5)
     # Example shapes double from the 1 CPU / 2 GiB default at 2 GiB per CPU and
     # stop at the largest that fits an empty host. Boxes may use any other size;
     # headroom lets callers work out counts for those.
@@ -1053,24 +1278,30 @@ def capacity(host, boxes):
                 "cpu": cpu,
                 "memoryGiB": 2 * cpu,
                 "fitEmptyHost": min(cpu_budget // cpu, memory_budget // memory),
-                "fitNow": min(cpu_headroom // cpu, memory_headroom // memory)
-                if writable > 0
-                else 0,
+                "fitNow": min(free_cpus // cpu, memory_headroom // memory) if writable > 0 else 0,
             }
         )
         cpu *= 2
     warnings = []
     if cpu_allocated > cpu_budget or memory_allocated > memory_budget:
         warnings.append(
-            "Configured active-box limits exceed the simultaneous-peak budget; this is not live utilization"
+            "Configured active-box limits exceed the host; boxes will slow down or run out of RAM if all peak at once"
         )
     if host["memoryAvailableBytes"] < memory_reserve:
         warnings.append(
             "Available host RAM is below the reserve; stop idle boxes or reduce other workloads"
         )
-    if host["hostDiskFreeBytes"] < 5 * GIB or host["sharedPool"]["freeBytes"] < 5 * GIB:
+    if host["sharedPool"]["freeBytes"] < LOW_DISK:
         warnings.append(
-            "Host or shared-pool free disk is below 5 GiB; backing host space constrains writes even when guest space is free"
+            f"Shared-pool free disk is {host['sharedPool']['freeBytes'] / GIB:.1f} GiB, below 5 GiB; "
+            "new shared-pool boxes are refused without --allow-low-disk"
+        )
+    if host["hostDiskFreeBytes"] < LOW_DISK:
+        warnings.append(
+            f"The backing host disk has {host['hostDiskFreeBytes'] / GIB:.1f} GiB free, below 5 GiB. "
+            "The shared pool grows into it, so writes can fail even when guest space is free, and new "
+            "shared-pool boxes are refused without --allow-low-disk. Find the cause on the host with "
+            "sudo du -xh --max-depth=3 / | sort -rh | head"
         )
     # LVM sizes thin pool metadata for every data block mapped, and reservations
     # keep mappings within that, so this should never fire. It stays because full
@@ -1088,15 +1319,20 @@ def capacity(host, boxes):
         "activeBoxes": len(active),
         "allocated": {"cpus": cpu_allocated, "memoryBytes": memory_allocated},
         "reserve": {"cpus": cpu_reserve, "memoryBytes": memory_reserve},
-        "estimateBasis": "conservative simultaneous-peak configured limits, not live free CPU",
+        "estimateBasis": "measured CPU use over one second and available RAM, minus the reserve",
         "effectiveWritableDiskBytes": writable,
         "headroom": {"cpus": cpu_headroom, "memoryBytes": memory_headroom},
+        "limitHeadroom": {
+            "cpus": max(0, round(cpu_budget - cpu_allocated, 2)),
+            "memoryBytes": max(0, memory_budget - memory_allocated),
+        },
+        "activeBoxUsage": usage,
         "estimates": estimates,
         "warnings": warnings,
     }
 
 
-def host_read(location, script):
+def host_read(location, script, timeout=30):
     """Run a read-only host probe without taking the lifecycle/expiry lock."""
     try:
         response = subprocess.run(
@@ -1113,10 +1349,12 @@ def host_read(location, script):
             ],
             capture_output=True,
             text=True,
-            timeout=30,
+            timeout=timeout,
         )
     except subprocess.TimeoutExpired as error:
-        raise RuntimeError(f"{location}: host inspection timed out after 30 seconds") from error
+        raise RuntimeError(
+            f"{location}: host inspection timed out after {timeout} seconds"
+        ) from error
     if response.returncode:
         raise RuntimeError(f"{location}: {response.stderr.strip() or 'host probe failed'}")
     if not response.stdout.strip():
@@ -1139,7 +1377,58 @@ def host_inventory(location):
     return policy, boxes
 
 
-def host_capacity(location):
+def pool_usage(location, boxes, budget):
+    """Measure what holds the shared pool, largest first, giving up after budget seconds.
+
+    Volumes the budget did not cover have null sizes and come first: a volume that
+    takes too long to walk is usually a large one.
+    """
+    report = json.loads(
+        host_read(location, f"BUDGET = {budget}\n" + DISK_USAGE, timeout=budget + 30)
+    )
+    notes = {box["name"]: read_box_note(box) for box in boxes}
+    for item in report:
+        # Raft lists only its own boxes, so anything else needs its Incus name.
+        owned = item["project"] == PROJECT and item["name"] in notes
+        item["box"] = f"{location}:{item['name']}" if owned else None
+        item["note"] = notes.get(item["name"]) if owned else None
+    return sorted(
+        report,
+        key=lambda item: (item["exclusiveBytes"] is not None, -(item["exclusiveBytes"] or 0)),
+    )
+
+
+def describe_pool_use(item):
+    """One line for a pool_usage() record: size, name and who to ask about it."""
+    exclusive = item["exclusiveBytes"]
+    size = "not measured in time" if exclusive is None else f"{exclusive / GIB:.1f} GiB"
+    if item["box"]:
+        note = item["note"] or {}
+        about = ", ".join(
+            f"{field}: {note[field]}" for field in ["owner", "purpose"] if field in note
+        )
+        return f"{size}  {item['box']}" + (f" ({about})" if about else " (no note)")
+    if item["type"] == "image":
+        return f"{size}  cached image {item['name'][:12]}"
+    return f"{size}  {item['type']} {item['name']} in Incus project {item['project']}, not managed by raft"
+
+
+def largest_pool_use(usage):
+    """The five largest holders plus everything Raft does not manage."""
+    return [
+        item
+        for index, item in enumerate(usage)
+        if index < 5 or (item["box"] is None and item["type"] != "image")
+    ]
+
+
+# Seconds to measure the pool when the caller asked for it, and when Raft does it
+# unasked to explain low space.
+DISK_BUDGET = 600
+LOW_DISK_BUDGET = 60
+
+
+def host_capacity(location, disk=False):
     lines = host_read(location, HOST_RESOURCES + HOST_BOXES).splitlines()
     if len(lines) != 2:
         raise ValueError(f"{location}: malformed capacity reply")
@@ -1147,11 +1436,26 @@ def host_capacity(location):
     if not isinstance(resources, dict) or not isinstance(raw_boxes, list):
         raise ValueError(f"{location}: malformed capacity reply")
     boxes = [box for box in raw_boxes if box["config"].get("user.raft") == "true"]
-    return {
+    live = resources.pop("boxUsage")
+    report = {
         "location": location,
         "note": settings(location).get("note", ""),
-        **capacity(resources, boxes),
+        **capacity(resources, boxes, live),
+        "poolUsage": None,
     }
+    for item in report["activeBoxUsage"]:
+        item["box"] = location + ":" + item["box"]
+    if disk or resources["sharedPool"]["freeBytes"] < LOW_DISK:
+        try:
+            report["poolUsage"] = pool_usage(
+                location, boxes, DISK_BUDGET if disk else LOW_DISK_BUDGET
+            )
+        except (OSError, ValueError, RuntimeError) as error:
+            # Without --disk this only explains a warning; keep the rest of the report.
+            if disk:
+                raise
+            report["warnings"].append(f"Could not measure what fills the shared pool: {error}")
+    return report
 
 
 def print_capacity(report):
@@ -1173,9 +1477,24 @@ def print_capacity(report):
         f"Configured limits of active boxes: {report['allocated']['cpus']} CPUs, "
         f"{report['allocated']['memoryBytes'] / GIB:.1f} GiB; "
         f"host reserve: {report['reserve']['cpus']} CPU, {report['reserve']['memoryBytes'] / GIB:.1f} GiB; "
-        f"limit-based headroom: {report['headroom']['cpus']} CPUs, "
-        f"{report['headroom']['memoryBytes'] / GIB:.1f} GiB"
+        f"limit-based headroom: {report['limitHeadroom']['cpus']} CPUs, "
+        f"{report['limitHeadroom']['memoryBytes'] / GIB:.1f} GiB"
     )
+    print(
+        f"In use now: {host['busyCpus']} of {host['cpus']} CPUs; live headroom: "
+        f"{report['headroom']['cpus']} CPUs, {report['headroom']['memoryBytes'] / GIB:.1f} GiB"
+    )
+    for item in report["activeBoxUsage"]:
+        limit = item["cpuLimit"]
+        limits = f"limit {limit} CPUs" if limit != "shared" else "shared CPUs"
+        limits += f", {item['memoryLimitBytes'] / GIB:.1f} GiB"
+        if item["memoryBytes"] is None:
+            print(f"  {item['box']}: live use unavailable ({limits})")
+        else:
+            print(
+                f"  {item['box']}: {item['cpus']} CPUs, "
+                f"{item['memoryBytes'] / GIB:.1f} GiB with file cache ({limits})"
+            )
     print(
         f"Disk free: {host['sharedPool']['freeBytes'] / GIB:.1f} of "
         f"{host['sharedPool']['totalBytes'] / GIB:.1f} GiB shared pool, "
@@ -1190,7 +1509,11 @@ def print_capacity(report):
             f"Own box disks: {(own['totalBytes'] - own['reservedBytes']) / GIB:.1f} of "
             f"{own['totalBytes'] / GIB:.1f} GiB unreserved"
         )
-    print("Simultaneous-peak limit estimates (zero does not mean an idle host is full):")
+    if report["poolUsage"] is not None:
+        print("Shared pool use (space only that entry holds, snapshots included):")
+        for item in largest_pool_use(report["poolUsage"]):
+            print("  " + describe_pool_use(item))
+    print("Estimates from live use:")
     print("CPU  RAM GiB  Fit on empty host  Fit now")
     for size in report["estimates"]:
         print(
@@ -1198,8 +1521,8 @@ def print_capacity(report):
             f"{size['fitNow']:>7}"
         )
     print(
-        "Counts assume every box uses its full CPU and RAM at once. Boxes share host CPUs, "
-        "so more can run when they are not all busy. Any whole CPU count and GiB size works."
+        "Fit now is a snapshot: running boxes can grow up to their limits later. "
+        "Other sizes work too, including --cpu 0.5, --cpu shared and --memory 512MiB."
     )
     for warning in report["warnings"]:
         print("Warning: " + warning)
@@ -1331,13 +1654,43 @@ def snapshot_name(value):
     return value
 
 
-def sizing(args):
+def sizing(args, *, vm=False):
+    """Incus config values for --cpu and --memory, as KEY=VALUE strings."""
     values = []
-    for field in ["cpu", "memory"]:
-        value = getattr(args, field, None)
-        if value is not None:
-            values += ["-c", f"limits.{field}={value}"]
+    cpu = getattr(args, "cpu", None)
+    if cpu is not None:
+        if vm:
+            if not isinstance(cpu, int):
+                raise ValueError("Virtual machines take a whole CPU count; use --cpu 1 or more")
+            values.append(f"limits.cpu={cpu}")
+        else:
+            # The allowance is always written, so resizing a box replaces an old one.
+            if cpu == "shared":
+                # Half the default weight: sized boxes win when CPUs are contended.
+                # shared_cpus() supplies limits.cpu, which only the host knows.
+                values.append("limits.cpu.allowance=50%")
+            elif isinstance(cpu, int):
+                values += [f"limits.cpu={cpu}", "limits.cpu.allowance="]
+            else:
+                # A hard quota, spread over enough CPUs to spend it.
+                values += [
+                    f"limits.cpu={math.ceil(cpu)}",
+                    f"limits.cpu.allowance={round(cpu * 100)}ms/100ms",
+                ]
+    if getattr(args, "memory", None) is not None:
+        values.append(f"limits.memory={args.memory}")
     return values
+
+
+def shared_cpus(args, flag=""):
+    """Shell that appends every host CPU to "$@" for --cpu shared."""
+    if args.cpu != "shared":
+        return ""
+    return f'set -- "$@" {flag} limits.cpu="$(nproc)"\n'
+
+
+def config_flags(values):
+    return [part for value in values for part in ["-c", value]]
 
 
 def fits_host(args):
@@ -1346,21 +1699,47 @@ def fits_host(args):
     Incus accepts such limits and quietly gives the box less, so an agent would
     plan around resources it never gets. MemTotal is rounded up to whole GiB:
     an 8 GiB machine reports about 7.7 GiB and must still accept 8GiB. The
-    parsers already restrict both values to whole numbers, so they embed safely.
+    parsers already restrict both values, so they embed safely.
     """
     checks = ""
-    if args.cpu is not None:
+    if args.cpu is not None and args.cpu != "shared":
         checks += (
-            f'test {args.cpu} -le "$(nproc)" || '
+            f'test {math.ceil(args.cpu)} -le "$(nproc)" || '
             f'{{ echo "Requested {args.cpu} CPUs, but this host has $(nproc)" >&2; exit 1; }}\n'
         )
     if args.memory is not None:
+        amount = int(args.memory[:-3]) * (1024 if args.memory.endswith("GiB") else 1)
         checks += (
             "total=$(awk '/^MemTotal:/ {print int(($2 + 1048575) / 1048576)}' /proc/meminfo)\n"
-            f'test {gib(args.memory)} -le "$total" || '
+            f'test {amount} -le "$((total * 1024))" || '
             f'{{ echo "Requested {args.memory} RAM, but this host has $total GiB" >&2; exit 1; }}\n'
         )
     return checks
+
+
+def disk_space(args, disk):
+    """Shell check that a shared-pool box has room; own disks reserve theirs instead."""
+    if disk != "shared" or getattr(args, "allow_low_disk", False):
+        return ""
+    return CHECK_DISK_SPACE
+
+
+def admission(location, script, *arguments):
+    """Run a creation transaction, naming the pool's largest users when space is low.
+
+    Measuring walks every file, so it happens after the refusal released the lock.
+    """
+    try:
+        return transaction(location, script, *arguments)
+    except RuntimeError as error:
+        if LOW_DISK_REFUSAL not in str(error):
+            raise
+        try:
+            usage = pool_usage(location, inventory(location), LOW_DISK_BUDGET)
+        except (OSError, ValueError, RuntimeError) as problem:
+            raise RuntimeError(f"{error}\nCould not measure the shared pool: {problem}") from error
+        lines = "\n".join("  " + describe_pool_use(item) for item in largest_pool_use(usage))
+        raise RuntimeError(f"{error}\nLargest users of the shared pool:\n{lines}") from error
 
 
 def own_disk(size):
@@ -1394,7 +1773,7 @@ def create_box(location, name, setup, *arguments, expires_on_init=False, rollbac
             # Roll back only the VM initialized above, while still holding the host lock.
             start += ' || { status=$?; incus --project raft delete "$name" --force || true; exit "$status"; }'
     try:
-        transaction(location, setup + "; " + start, *arguments)
+        admission(location, setup + "; " + start, *arguments)
     except KeyboardInterrupt:
         if rollback:
             print(f"VM creation handle: {handle}", file=sys.stderr)
@@ -1423,7 +1802,8 @@ def new(args, *, run_id=None, on_allocate=None):
         if args.location is not None and args.location != location:
             raise ValueError("Snapshot templates must stay on their source host")
         args.location = location
-        vm = instance(location, original)["type"] == VM
+        original_box = instance(location, original)
+        vm = original_box["type"] == VM
         source = original + "/" + snapshot
     if source is None:
         source = settings(args.location).get("vmImage" if vm else "image", "")
@@ -1436,6 +1816,9 @@ def new(args, *, run_id=None, on_allocate=None):
             raise ValueError(
                 "Build an image and configure its full immutable fingerprint before creating boxes"
             )
+    # Validate the size before any host work; a VM rejects fractional CPUs.
+    sizes = config_flags(sizing(args, vm=vm))
+    disk = args.disk or (box_disk(original_box) if args.template else "shared")
     note = settings(args.location).get("note")
     if note:
         # Stderr keeps stdout limited to the handle for scripts.
@@ -1451,6 +1834,7 @@ def new(args, *, run_id=None, on_allocate=None):
         + (CHECK_WORKER if args.disposable else "")
         + (KVM_CHECK if vm else "")
         + fits_host(args)
+        + disk_space(args, disk)
         # Plain boxes from the image stay off raft-disks and skip the check.
         + (
             reserve_box_disk(
@@ -1465,6 +1849,7 @@ def new(args, *, run_id=None, on_allocate=None):
             else ""
         )
         + 'lifetime="$1"; name="$2"; note="$3"; shift 3\n'
+        + shared_cpus(args, "-c")
         + READ_NOTE_POLICY
         + CHECK_NOTE
         # Always set the note, so a box created from a snapshot never inherits the
@@ -1491,7 +1876,7 @@ def new(args, *, run_id=None, on_allocate=None):
         f"user.raft.disposable={'true' if args.disposable else 'false'}",
         "-c",
         "volatile.eth0.hwaddr=",
-        *sizing(args),
+        *sizes,
         # Without --disk, init uses the profile's shared pool and copy keeps the
         # snapshot's disk: the shared pool or an own disk of the same size. Copies
         # within either pool are snapshots that share the source's blocks.
@@ -1754,7 +2139,7 @@ NEW_DEFAULTS = {
     "location": (None, location_name),
     "ttl": (600, ttl),
     "cpu": (DEFAULT_CPU, cpu_count),
-    "memory": (DEFAULT_MEMORY, gib_size),
+    "memory": (DEFAULT_MEMORY, memory_size),
     "disk": ("shared", disk_size),
     # new --disposable and --persistent override it. Unlike the sizes it applies
     # to new --from too: a snapshot carries no lifecycle, new always sets one.
@@ -2142,6 +2527,14 @@ def note_options(command):
     )
 
 
+def low_disk_option(command):
+    command.add_argument(
+        "--allow-low-disk",
+        action="store_true",
+        help="Start the box even with less than 5 GiB free in the shared pool or on its host disk",
+    )
+
+
 def creation_options(command, *, lifecycle=True):
     command.add_argument("--location", default=None)
     # Omitted options take ~/.config/raft/config.json defaults, then NEW_DEFAULTS.
@@ -2153,12 +2546,13 @@ def creation_options(command, *, lifecycle=True):
     command.add_argument(
         "--cpu",
         type=cpu_count,
-        help=f"CPU limit (default: config, else {DEFAULT_CPU}; with --from, the snapshot's)",
+        help="CPU limit: whole, a fraction such as 0.5, or shared to use idle host CPUs at low "
+        f"priority (default: config, else {DEFAULT_CPU}; with --from, the snapshot's)",
     )
     command.add_argument(
         "--memory",
-        type=gib_size,
-        help="RAM limit, e.g. 16GiB "
+        type=memory_size,
+        help="RAM limit, e.g. 16GiB or 512MiB "
         f"(default: config, else {DEFAULT_MEMORY}; with --from, the snapshot's)",
     )
     command.add_argument(
@@ -2169,6 +2563,7 @@ def creation_options(command, *, lifecycle=True):
         "or shared for the shared pool "
         "(default: config, else shared; with --from, the snapshot's disk)",
     )
+    low_disk_option(command)
     if lifecycle:
         policy = command.add_mutually_exclusive_group()
         policy.add_argument(
@@ -2313,6 +2708,12 @@ def parser():
     report = commands.add_parser("capacity", help=ADVISORY, description=ADVISORY)
     report.add_argument("--location")
     report.add_argument("--json", action="store_true")
+    report.add_argument(
+        "--disk",
+        action="store_true",
+        help="Also measure how much of the shared pool each box holds; reads every file, "
+        "so it can take minutes",
+    )
     doctor_command = commands.add_parser("doctor", help="Check host services, worker and storage")
     doctor_command.add_argument("--location", help="Inspect only this configured host")
     gc = commands.add_parser(
@@ -2364,7 +2765,7 @@ def parser():
         "status": "Print retained job state, exit code, timestamps and dropped bytes as JSON, even after workspace deletion.",
         "cancel": "Stop the guest job control group. Host-retained output remains available for seven days.",
         "backup": "Export a stopped persistent box and its snapshots to a new private archive. Includes credentials. The host lifecycle lock delays expiry while exporting.",
-        "usage": "Report running guest cgroup CPU and memory counters and filesystem space as JSON. filesystemScope distinguishes shared storage from an own disk.",
+        "usage": "Report running guest cgroup CPU and memory counters and root filesystem space as JSON. filesystemScope distinguishes shared storage from an own disk. workspaceMount covers a separate mount at /workspace, and warnings name files kept in RAM.",
     }.items():
         command = commands.add_parser(
             action, help=description.split(". ")[0], description=description
@@ -2376,7 +2777,8 @@ def parser():
             )
         if action in ["resume", "fork"]:
             command.add_argument("--cpu", type=cpu_count)
-            command.add_argument("--memory", type=gib_size)
+            command.add_argument("--memory", type=memory_size)
+            low_disk_option(command)
         if action == "fork":
             command.add_argument("--disposable", action="store_true")
             note_options(command)
@@ -2623,7 +3025,7 @@ def dispatch(args):
                         )
                     continue
                 if args.action == "capacity":
-                    report = host_capacity(location)
+                    report = host_capacity(location, args.disk)
                     if args.json or args.json_output:
                         raft_output.data(report)
                     else:
@@ -2743,7 +3145,9 @@ def dispatch(args):
         backup(args, location, name)
     elif args.action == "usage":
         # Resource counters require a running guest; info remains metadata-only.
-        response = execute(location, name, ["python3", "-c", USAGE, box["type"]], capture=True)
+        response = execute(
+            location, name, ["python3", "-c", USAGE, box["type"], "/", "/workspace"], capture=True
+        )
         if response.returncode:
             raise RuntimeError(response.stderr.decode().strip())
         usage = json.loads(response.stdout)
@@ -2756,6 +3160,7 @@ def dispatch(args):
                 if disk == "shared"
                 else f"own {disk} box disk"
             )
+        usage["warnings"] = memory_file_warnings(usage["memoryFilesystems"])
         raft_output.data(usage)
     elif args.action == "destroy":
         incus(location, "delete", name, "--force", locked=True)
@@ -2773,18 +3178,16 @@ def dispatch(args):
             name,
         )
     elif args.action == "resume":
-        overrides = []
-        for field in ["cpu", "memory"]:
-            value = getattr(args, field)
-            if value is not None:
-                overrides.append(f"limits.{field}={value}")
-        transaction(
+        overrides = sizing(args, vm=box["type"] == VM)
+        admission(
             location,
             REQUIRE_STOPPED
             + (KVM_CHECK if box["type"] == VM else "")
             + fits_host(args)
-            + 'name="$1"; lifetime="$2"; shift 2; '
-            'if [ "$#" -gt 0 ]; then incus --project raft config set "$name" "$@"; fi; '
+            + disk_space(args, box_disk(box))
+            + 'name="$1"; lifetime="$2"; shift 2\n'
+            + shared_cpus(args)
+            + 'if [ "$#" -gt 0 ]; then incus --project raft config set "$name" "$@"; fi; '
             'incus --project raft start "$name"; '
             'incus --project raft config set "$name" user.raft.stopped-at=; '
             'incus --project raft config set "$name" user.raft.expires="$(( $(date +%s) + lifetime ))"',
@@ -2876,6 +3279,7 @@ def dispatch(args):
             f"fork {args.box} --ttl {args.ttl}",
             "" if fields else " Forks keep the source note unless you give a new one.",
         )
+        sizes = config_flags(sizing(args, vm=box["type"] == VM))
         child = "rf-" + uuid.uuid4().hex[:16]
         handle = create_box(
             location,
@@ -2884,10 +3288,12 @@ def dispatch(args):
             + REQUIRE_STOPPED
             + (KVM_CHECK if box["type"] == VM else "")
             + fits_host(args)
+            + disk_space(args, box_disk(box))
             + reserve_box_disk(location, None, name, vm=box["type"] == VM)
             + 'name="$2"; lifetime="$3"; source="$1"; note="$4"; shift 4\n'
+            + shared_cpus(args, "-c")
             # Read the source note under the lock, so the check sees what the copy keeps.
-            'if [ -z "$note" ]; then note=$(incus --project raft config get "$source" user.raft.note); fi\n'
+            + 'if [ -z "$note" ]; then note=$(incus --project raft config get "$source" user.raft.note); fi\n'
             + READ_NOTE_POLICY
             + CHECK_NOTE
             + '\nincus --project raft copy "$source" "$name" --instance-only "$@" -c user.raft.note="$note"',
@@ -2903,7 +3309,7 @@ def dispatch(args):
             f"user.raft.disposable={'true' if args.disposable else 'false'}",
             "-c",
             "volatile.eth0.hwaddr=",
-            *sizing(args),
+            *sizes,
             rollback=box["type"] == VM,
         )
         print(handle)
@@ -2926,6 +3332,18 @@ def dispatch(args):
             print(f"{args.backend} viewer: http://127.0.0.1:{args.local}{path}", flush=True)
         return forward(location, name, port, args.local, box)
     return 0
+
+
+def memory_file_warnings(filesystems):
+    """Warn when a box keeps enough files in RAM that stopping it could lose work."""
+    total = sum(item["usedBytes"] for item in filesystems)
+    if total < MEMORY_FILES_WARNING:
+        return []
+    paths = ", ".join(item["path"] for item in filesystems if item["usedBytes"] >= MIB)
+    return [
+        f"{total / GIB:.1f} GiB of files are in RAM ({paths}) and are lost when the box stops or "
+        "reaches its deadline. Download them, copy them to disk, or extend the deadline"
+    ]
 
 
 def exit_status(returncode):
