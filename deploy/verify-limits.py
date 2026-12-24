@@ -376,14 +376,16 @@ def sizing_live_checks(location):
         assert int(cgroup("cpu.weight")) == default_weight
         # A RAM-backed workspace no longer hides the pool from usage, and only the
         # visible one of two stacked mounts counts, whichever is on top.
-        live.execute(box, "mkdir", "/srv/saved")
+        live.execute(box, "mkdir", "/srv/saved", "/srv/other")
         live.execute(box, "mount", "--bind", "/srv/saved", "/workspace")
         live.execute(box, "mount", "-t", "tmpfs", "tmpfs", "/workspace")
         live.execute(box, "dd", "if=/dev/zero", "of=/workspace/held", "bs=1M", "count=300")
         usage = json.loads(command("usage", box))
         assert usage["workspaceMount"]["inMemory"] and usage["filesystemUsedBytes"] > GIB, usage
         assert "/workspace" in usage["warnings"][0], usage
-        live.execute(box, "mount", "--bind", "/srv/saved", "/workspace")
+        # Guest mounts are shared, so the tmpfs also covers /srv/saved. Only another
+        # directory hides it.
+        live.execute(box, "mount", "--bind", "/srv/other", "/workspace")
         usage = json.loads(command("usage", box))
         assert usage["workspaceMount"] is None and usage["warnings"] == [], usage
     finally:
