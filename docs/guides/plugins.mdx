@@ -110,6 +110,8 @@ including defaults, plus the resolved `location`. For `new`, explicit flags beat
 controller defaults. Without configured sizing defaults, omitted `--cpu`,
 `--memory` and `--disk` are `null`, so fixed-template providers can use their
 defaults. Incus image creation still defaults to one CPU, 2 GiB and shared disk.
+Configured sizes can be fractional, `shared` or in MiB; a plugin must reject
+sizes it cannot provide, as the sandbox-sdk example does.
 TTL defaults to 600 seconds. Plugin implementations must define whether and how
 their provider enforces that TTL.
 Box IDs are opaque nonempty strings after the first colon. Encode IDs if needed

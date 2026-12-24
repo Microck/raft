@@ -34,7 +34,8 @@ description: Create and operate private Linux workspaces with Raft. Discover the
    never weaken policy or defaults to get past them.
 5. Size the box for the workload using the host's actual capacity and storage
    capabilities. Headroom and fit come from live use, so running boxes can
-   still grow into them; the limit-based headroom shows the worst case. Before
+   still grow into them. The limit-based headroom shows what remains if they reach
+   their CPU and RAM limits, but leaves out CPU used by shared-CPU boxes. Before
    large writes, check effective writable disk and backing-host free space in
    capacity; guest usage alone cannot reveal an exhausted backing filesystem.
    If creation is refused for low disk, use another location or report the boxes

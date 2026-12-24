@@ -475,7 +475,8 @@ def verify_arguments():
             assert rejected.returncode == 2 and "Traceback" not in rejected.stderr
     for options in [
         ["--cpu", "0"],
-        ["--cpu", "1.5"],
+        ["--cpu", "1.234"],
+        ["--memory", "128MiB"],
         ["--memory", "16"],
         ["--memory", "0GiB"],
         ["--memory", "1.5GiB"],

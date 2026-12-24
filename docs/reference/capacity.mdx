@@ -22,7 +22,7 @@ For a stopped box, `raft resume "$box" --ttl 1800 --cpu 2 --memory 8GiB` replace
 | Flag | Effect |
 | --- | --- |
 | `--cpu 0.5` | Caps the box at half a CPU. Any value from 0.1 with up to two decimals works. |
-| `--cpu shared` | Lets the box use every idle host CPU, at half the normal priority. Boxes with a CPU count win when CPUs are busy. |
+| `--cpu shared` | Lets the box use all host CPUs at half the normal priority. When CPUs are busy, a box with a CPU count gets about twice as much CPU time. |
 | `--memory 512MiB` | Caps RAM below 1 GiB. The minimum is 256 MiB. |
 
 For a short compile job, combine them:
@@ -77,7 +77,7 @@ raft usage "$box"
 
 `capacity` measures the host for one second. `headroom` is the CPU nobody used in that second and the RAM available now, minus a margin: 1 CPU on hosts with more than 2 CPUs, and the larger of 2 GiB or 10% of host RAM. Fit now divides that headroom by each example shape, rounding free CPU to the nearest whole CPU. It is zero when the disk is full. An idle box therefore does not make a host look full, whatever its limits.
 
-Fit now is a snapshot. Running boxes can grow to their limits later, so `limitHeadroom` shows what would remain if every active box used all it is allowed, and a warning appears when the limits exceed the host. Every non-`Stopped` box counts as active. Boxes with shared CPUs add nothing to the CPU total because they yield to the others. No count guarantees room for a build's files.
+Fit now is a snapshot. Running boxes can grow to their limits later, so `limitHeadroom` shows what would remain if every active box used all it is allowed, and a warning appears when the limits exceed the host. Every non-`Stopped` box counts as active. Boxes with shared CPUs have no CPU limit to add up, so `limitHeadroom` leaves them out even though they can compete for that CPU. No count guarantees room for a build's files.
 
 | JSON field | Meaning |
 | --- | --- |
@@ -101,7 +101,7 @@ Own-disk space available for reservations is `totalBytes - reservedBytes`; writt
 
 ## Find what fills the shared pool
 
-`raft capacity --location lab --disk` measures each box on the host and lists the largest first, with owner notes. It also lists cached images and anything in the pool that Raft does not manage. It reads the metadata of every file, so a large box takes tens of seconds. Raft gives up after 10 minutes.
+`raft capacity --location lab --disk` measures each box on the host and lists the largest first, with owner notes. It also lists cached images and anything in the pool that Raft does not manage. It reads the metadata of every file, so a large box takes tens of seconds. Raft gives up after 10 minutes. Only one measurement runs per host at a time; a second one fails with a message to retry.
 
 | `poolUsage` field | Meaning |
 | --- | --- |

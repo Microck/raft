@@ -12,6 +12,7 @@ import time
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+import raft_mcp  # noqa: E402
 from raft import (  # noqa: E402
     BOX_DISK_POOL,
     LOW_DISK_REFUSAL,
@@ -91,6 +92,9 @@ def policy_checks():
         (running(1, "512MiB", **{allowance: "50ms/100ms"}), 0.5, GIB // 2),
         (running(2, "1GiB", **{allowance: "150ms/100ms"}), 1.5, GIB),
         (running(8, "1GiB", **{allowance: "50%"}), 0, GIB),
+        # Other percentages are native weights and keep the CPU count.
+        (running(2, "1GiB", **{allowance: "100%"}), 2, GIB),
+        (running(2, "1GiB", **{allowance: "50%"}), 2, GIB),
         (running("0-2,5", "1GB"), 4, 10**9),
         (running("", "50%"), 8, 8 * GIB),
         (running(1, ""), 1, 16 * GIB),
@@ -184,6 +188,26 @@ def sizing_checks():
             continue
         raise AssertionError(f"{value} was accepted")
 
+    # The MCP schemas accept exactly what the CLI parsers accept.
+    for schema, parse, accepted, rejected in [
+        (
+            raft_mcp.CPU,
+            cpu_count,
+            [2, "2", "0.1", "0.5", "1.25", "shared"],
+            [0, 0.125, "0.05", "0.125", "1.", "all"],
+        ),
+        (
+            raft_mcp.MEMORY,
+            memory_size,
+            ["256MiB", "999MiB", "1536MiB", "4GiB"],
+            ["128MiB", "255MiB", "0GiB", "1GB"],
+        ),
+    ]:
+        for value in accepted:
+            assert raft_mcp.matches(schema, value), value
+            parse(str(value))
+        assert not any(raft_mcp.matches(schema, value) for value in rejected), rejected
+
     def values(cpu, memory=None, **options):
         return sizing(argparse.Namespace(cpu=cpu, memory=memory), **options)
 
@@ -264,7 +288,7 @@ def live_checks(location):
         held = next(item for item in measured["poolUsage"] if item["box"] == box)
         assert 0 < held["exclusiveBytes"] < held["totalBytes"], held
         assert any(item["type"] == "image" for item in measured["poolUsage"])
-        low_disk_check(location, box)
+        low_disk_check(location)
         # Limits beyond the whole host fail before Incus would quietly clip them.
         host = active["host"]
         memory = -(-host["memoryTotalBytes"] // GIB) + 1
@@ -294,7 +318,7 @@ def live_checks(location):
     print(f"{location}: real capacity reporting and oversized-request refusal passed", flush=True)
 
 
-def low_disk_check(location, box):
+def low_disk_check(location):
     """Prove the refusal on a real host by raising the threshold, not by filling its disk."""
     program = (
         "import sys, raft\n"
@@ -309,8 +333,12 @@ def low_disk_check(location, box):
         capture_output=True,
         text=True,
     )
+    if refused.returncode == 0:
+        command("destroy", refused.stdout.strip())
     assert refused.returncode == 1 and LOW_DISK_REFUSAL in refused.stderr, refused
-    assert "nothing was changed" in refused.stderr and box in refused.stderr, refused.stderr
+    assert "nothing was changed" in refused.stderr, refused.stderr
+    # The image is always in the pool, so a working measurement names something.
+    assert "Largest users of the shared pool:\n  " in refused.stderr, refused.stderr
     assert command("list", "--location", location).splitlines() == before
 
 
@@ -346,10 +374,18 @@ def sizing_live_checks(location):
         live.wait_running(box)
         assert cgroup("cpu.max").startswith("max ") and int(live.execute(box, "nproc")) == 1
         assert int(cgroup("cpu.weight")) == default_weight
-        # A RAM-backed workspace no longer hides the pool from usage.
+        # A RAM-backed workspace no longer hides the pool from usage, and only the
+        # visible one of two stacked mounts counts, whichever is on top.
+        live.execute(box, "mkdir", "/srv/saved")
+        live.execute(box, "mount", "--bind", "/srv/saved", "/workspace")
         live.execute(box, "mount", "-t", "tmpfs", "tmpfs", "/workspace")
+        live.execute(box, "dd", "if=/dev/zero", "of=/workspace/held", "bs=1M", "count=300")
         usage = json.loads(command("usage", box))
         assert usage["workspaceMount"]["inMemory"] and usage["filesystemUsedBytes"] > GIB, usage
+        assert "/workspace" in usage["warnings"][0], usage
+        live.execute(box, "mount", "--bind", "/srv/saved", "/workspace")
+        usage = json.loads(command("usage", box))
+        assert usage["workspaceMount"] is None and usage["warnings"] == [], usage
     finally:
         command("destroy", box)
     print(f"{location}: fractional, shared and MiB sizing reached the guest", flush=True)

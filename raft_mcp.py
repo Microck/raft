@@ -94,11 +94,17 @@ ONE_LOCATION = text("Configured location; see raft_locations", LOCATION)
 ANY_LOCATION = text("Only this location (default: every configured location)", LOCATION)
 TTL = number("Lifetime in seconds, 60 to 2592000", 60)
 CPU = {
-    "description": "CPU limit, e.g. 2 or 0.5, or shared for idle host CPUs",
-    "anyOf": [{"type": "number", "minimum": 0.1}, {"type": "string", "enum": ["shared"]}],
+    "description": 'CPU limit: 2, "0.5" or low-priority "shared"',
+    # Fractions are strings: JSON Schema cannot limit a number's decimals exactly.
+    "anyOf": [
+        {"type": "integer", "minimum": 1},
+        {"type": "string", "pattern": r"^(shared|0\.[1-9]\d?|[1-9]\d*(\.\d{1,2})?)$"},
+    ],
 }
-MEMORY = text("RAM limit, e.g. 4GiB or 512MiB", r"^[1-9][0-9]*[GM]iB$")
-LOW_DISK = flag("Skip the 5 GiB free disk check")
+MEMORY = text(
+    "RAM, e.g. 4GiB or 512MiB", r"^([1-9]\d*GiB|(25[6-9]|2[6-9]\d|[3-9]\d\d|[1-9]\d{3,})MiB)$"
+)
+LOW_DISK = flag("Skip the free disk check")
 NOTE = {
     "purpose": text("Box note: what the box is for"),
     "owner": text("Box note: who uses the box"),
@@ -571,13 +577,10 @@ def matches(schema, value):
         return (
             isinstance(value, str)
             and "\0" not in value
-            and value in schema.get("enum", [value])
             and ("pattern" not in schema or re.search(schema["pattern"], value) is not None)
         )
     if kind == "integer":
         return type(value) is int and value >= schema.get("minimum", value)
-    if kind == "number":
-        return type(value) in {int, float} and value >= schema.get("minimum", value)
     if kind == "boolean":
         return type(value) is bool
     return (

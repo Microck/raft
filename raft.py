@@ -57,6 +57,9 @@ BOX_DISK_POOL = "raft-disks"
 # unless a flag overrides it; config.json defaults never do.
 DEFAULT_CPU = 1
 DEFAULT_MEMORY = "2GiB"
+# Scheduling weight of --cpu shared: half the default, so sized boxes get twice the
+# CPU time of a shared one when both compete.
+SHARED_ALLOWANCE = "50%"
 # Box notes follow one template so any agent can tell why a box exists, who uses
 # it and what happens to it next. Each value is free text; purpose is required.
 BOX_NOTE_FIELDS = ["purpose", "owner", "next"]
@@ -74,48 +77,71 @@ kind, root, workspace = sys.argv[1:]
 group = Path('/sys/fs/cgroup')
 disk = shutil.disk_usage(root)
 mounts = []
-for line in Path('/proc/self/mounts').read_text().splitlines():
-    _, path, filesystem, options, *_ = line.split()
+for line in Path('/proc/self/mountinfo').read_text().splitlines():
+    fields, _, source = line.partition(' - ')
+    device, _, path = fields.split()[2:5]
+    filesystem, _, options = source.split(' ', 2)
     for code, character in [('040', ' '), ('011', chr(9)), ('012', chr(10)), ('134', chr(92))]:
         path = path.replace(chr(92) + code, character)
-    mounts.append((path, filesystem, options.split(',')))
+    mounts.append((path, filesystem, options.split(','), os.makedev(*map(int, device.split(':')))))
 
 def mounted(path):
-    # The last mount wins among equal mount points, as in the kernel.
+    # A later mount can hide an earlier one, at the same path or above it. The
+    # device tells which is visible; Btrfs subvolumes report another device, so
+    # those fall back to the last of the longest matching paths.
     path = os.path.realpath(path)
-    return max(
-        (mount for mount in mounts if os.path.commonpath([mount[0], path]) == mount[0]),
-        key=lambda mount: len(mount[0]),
-    )
+    matching = [mount for mount in mounts if os.path.commonpath([mount[0], path]) == mount[0]]
+    try:
+        device = os.stat(path).st_dev
+    except OSError:
+        device = None
+    visible = [mount for mount in matching if mount[3] == device]
+    return max(reversed(visible or matching), key=lambda mount: len(mount[0]))
 
 def in_memory(mount):
     # An overlay stores its writes wherever its upper directory lives.
-    _, filesystem, options = mount
+    _, filesystem, options, _ = mount
     if filesystem != 'overlay':
         return filesystem in ('tmpfs', 'ramfs')
     upper = next((option[9:] for option in options if option.startswith('upperdir=')), None)
     return upper is not None and mounted(upper)[1] in ('tmpfs', 'ramfs')
 
+def used_bytes(path, filesystem):
+    if filesystem != 'ramfs':
+        return shutil.disk_usage(path).used
+    # ramfs keeps no counters, so add up its files.
+    device, total = os.stat(path).st_dev, 0
+    for directory, _, names in os.walk(path):
+        for name in names:
+            try:
+                status = os.lstat(os.path.join(directory, name))
+            except OSError:
+                continue
+            total += status.st_size if status.st_dev == device else 0
+    return total
+
 separate = None
 if os.stat(workspace).st_dev != os.stat(root).st_dev:
-    space = shutil.disk_usage(workspace)
     mount = mounted(workspace)
     separate = {
         'filesystem': mount[1],
-        'usedBytes': space.used,
-        'availableBytes': space.free,
+        'usedBytes': used_bytes(workspace, mount[1]),
+        'availableBytes': shutil.disk_usage(workspace).free,
         'inMemory': in_memory(mount),
     }
-# Bind mounts repeat one tmpfs under several paths; count each device once.
+# Bind mounts repeat one filesystem under several paths; count each device once,
+# and skip mounts hidden by a later one.
 memory_files = {}
-for path, filesystem, _ in mounts:
-    if filesystem == 'tmpfs':
+for path, filesystem, _, device in mounts:
+    if filesystem in ('tmpfs', 'ramfs') and device not in memory_files:
         try:
-            device, used = os.stat(path).st_dev, shutil.disk_usage(path).used
+            if os.stat(path).st_dev != device:
+                continue
+            used = used_bytes(path, filesystem)
         except OSError:
             continue
         if used:
-            memory_files.setdefault(device, {'path': path, 'usedBytes': used})
+            memory_files[device] = {'path': path, 'usedBytes': used}
 if kind == 'virtual-machine':
     memory = dict(line.split()[:2] for line in Path('/proc/meminfo').read_text().splitlines())
     limit = int(memory['MemTotal:']) * 1024
@@ -1023,15 +1049,24 @@ DISK_USAGE = (
     "POOL = "
     + repr("/var/lib/incus/storage-pools/" + SHARED_POOL)
     + """
-import json, subprocess, sys, time
+import fcntl, json, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+# One walk per host at a time: several callers must not multiply the disk load.
+lock = open('/run/lock/raft-disk-usage.lock', 'w')
+try:
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.exit('another disk measurement is already running on this host; retry when it finishes')
 deadline = time.monotonic() + BUDGET
 
 def measure(path):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return None
     try:
         report = subprocess.run(['btrfs', 'filesystem', 'du', '-s', '--raw', str(path)], check=True,
-                                capture_output=True, text=True, timeout=max(1, deadline - time.monotonic()))
+                                capture_output=True, text=True, timeout=remaining)
         total, exclusive = report.stdout.splitlines()[-1].split()[:2]
         return int(total), int(exclusive)
     except (subprocess.SubprocessError, ValueError, IndexError):
@@ -1200,9 +1235,9 @@ MEMORY_UNITS = {
 def box_limits(box, host):
     """Return the most CPUs and memory bytes a box may use.
 
-    A shared-CPU box counts as zero CPUs: it yields to boxes with a CPU limit, so
-    it never takes CPU time they need. Native Incus forms are accepted too, and a
-    missing limit means the whole host.
+    A shared-CPU box counts as zero CPUs: it has no limit to add up, only a lower
+    priority. Native Incus forms are accepted too, and a missing limit means the
+    whole host.
     """
     config = box["expanded_config"]
     cpu = config.get("limits.cpu", "")
@@ -1216,8 +1251,10 @@ def box_limits(box, host):
         cpus = sum(int(last or first) - int(first) + 1 for first, _, last in ranges)
     allowance = config.get("limits.cpu.allowance", "")
     if allowance.endswith("%"):
-        # Raft writes this for --cpu shared: a weight under contention, not a cap.
-        cpus = 0
+        # A percentage is a scheduling weight, not a cap. Raft's own weight on every
+        # host CPU is --cpu shared; any other one keeps its CPU count.
+        if allowance == SHARED_ALLOWANCE and cpus >= host["cpus"]:
+            cpus = 0
     elif allowance:
         quota, period = (float(part.strip().removesuffix("ms")) for part in allowance.split("/"))
         cpus = min(cpus, round(quota / period, 2))
@@ -1666,9 +1703,8 @@ def sizing(args, *, vm=False):
         else:
             # The allowance is always written, so resizing a box replaces an old one.
             if cpu == "shared":
-                # Half the default weight: sized boxes win when CPUs are contended.
                 # shared_cpus() supplies limits.cpu, which only the host knows.
-                values.append("limits.cpu.allowance=50%")
+                values.append(f"limits.cpu.allowance={SHARED_ALLOWANCE}")
             elif isinstance(cpu, int):
                 values += [f"limits.cpu={cpu}", "limits.cpu.allowance="]
             else:
