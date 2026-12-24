@@ -27,7 +27,9 @@ Raft may print a daily stderr notice about available releases but never installs
 Versions up to 0.12.1 read only whole CPUs and whole GiB of RAM. Before you install one, undo newer sizes with the current version:
 
 1. Run `raft config`. Replace `cpu` or `memory` defaults such as `0.5`, `shared` or `512MiB` with `raft config set`, or remove them with `raft config unset`.
-2. Run `raft capacity --json` and look in `activeBoxUsage` for boxes whose RAM limit is not whole GiB. Stop each one, then resume it with `--cpu 1 --memory 1GiB` or larger. The older `capacity` fails for a whole host while such a box is active.
+2. Run `raft capacity --json` and look in `activeBoxUsage` for boxes whose RAM limit is not whole GiB. The older `capacity` fails for a whole host while such a box is active. Check `user.raft.disposable` in `raft info BOX` before you act:
+   - `false`: the box is persistent. Stop it, then resume it with `--cpu 1 --memory 1GiB` or larger.
+   - `true`: the box is disposable, and stopping it deletes it with all its files. Download what you need first, or wait until its owner has finished with it.
 3. Install the older version and check that `raft capacity` reads every host.
 
 ## Redeploy matching host code
