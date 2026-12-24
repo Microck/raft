@@ -77,7 +77,7 @@ raft usage "$box"
 
 `capacity` measures the host for one second. `headroom` is the CPU nobody used in that second and the RAM available now, minus a margin: 1 CPU on hosts with more than 2 CPUs, and the larger of 2 GiB or 10% of host RAM. Fit now divides that headroom by each example shape, rounding free CPU to the nearest whole CPU. It is zero when the disk is full. An idle box therefore does not make a host look full, whatever its limits.
 
-Fit now is a snapshot. Running boxes can grow to their limits later, so `limitHeadroom` shows what would remain if every active box used all it is allowed, and a warning appears when the limits exceed the host. Every non-`Stopped` box counts as active. Boxes with shared CPUs have no CPU limit to add up, so `limitHeadroom` leaves them out even though they can compete for that CPU. No count guarantees room for a build's files.
+Fit now is a snapshot. Running boxes can grow to their limits later, so `limitHeadroom` shows the budget left after every active box's limits and the reserve, and a warning appears when the limits exceed the host. Every non-`Stopped` box counts as active. Boxes with shared CPUs have no CPU limit to add up, so `limitHeadroom` leaves them out even though they can compete for that CPU. It also ignores other work on the host, so real room can be smaller. No count guarantees room for a build's files.
 
 | JSON field | Meaning |
 | --- | --- |
@@ -86,7 +86,7 @@ Fit now is a snapshot. Running boxes can grow to their limits later, so `limitHe
 | `host.boxDiskPool` | `null` if disabled; otherwise `totalBytes`, `reservedBytes`, `usedBytes`, `metadataUsedPercent` |
 | `boxes`, `activeBoxes`, `allocated` | Saved/active counts and active CPU/RAM limits |
 | `reserve`, `headroom`, `estimateBasis` | Margin kept for the host, and measured CPU and RAM left above it |
-| `limitHeadroom` | CPU and RAM left if every active box reached its limits |
+| `limitHeadroom` | CPU and RAM budget left after active box limits and the reserve; ignores other work on the host |
 | `activeBoxUsage` | Per active box: `cpus` and `memoryBytes` in use, `cpuLimit` (a number or `"shared"`) and `memoryLimitBytes`. RAM includes file cache. Use is `null` for VMs |
 | `poolUsage` | What holds the shared pool, or `null` when not measured; see [below](#find-what-fills-the-shared-pool) |
 | `host.busyCpus` | CPUs in use on the host, measured over one second |
