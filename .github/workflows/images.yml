@@ -36,7 +36,8 @@ jobs:
           - architecture: arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 90
+    # The amd64 job also builds a VM image. It takes about 80 minutes, and over 90 on a slow runner.
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Prepare disposable native Incus fixture
