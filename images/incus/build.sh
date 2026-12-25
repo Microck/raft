@@ -14,6 +14,16 @@ install -d -m 755 /etc/apt/keyrings
 curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg -o /etc/apt/keyrings/githubcli-archive-keyring.gpg
 chmod 644 /etc/apt/keyrings/githubcli-archive-keyring.gpg
 printf 'deb [arch=%s signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main\n' "$(dpkg --print-architecture)" > /etc/apt/sources.list.d/github-cli.list
+# That source may supply gh and nothing else, in this build and in later guest installs.
+cat > /etc/apt/preferences.d/github-cli <<'PIN'
+Package: *
+Pin: origin cli.github.com
+Pin-Priority: -1
+
+Package: gh
+Pin: origin cli.github.com
+Pin-Priority: 500
+PIN
 apt-get update -qq
 apt-get install -y --no-install-recommends gh
 # Debian renames fd to fdfind; projects and agents expect fd.

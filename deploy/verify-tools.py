@@ -46,7 +46,7 @@ checks = {
  "git-lfs": ["bash", "-ec", "git init -q lfs; cd lfs; git lfs track '*.bin'; echo data > a.bin; git add .; git show :a.bin | grep -q git-lfs; echo raft-tool-ok"],
  "sqlite3": ["sqlite3", ":memory:", "select 'raft-tool-ok'"],
  "imagemagick": ["bash", "-ec", "magick -size 8x8 xc:black proof.png; magick identify proof.png; echo raft-tool-ok"],
- "tmux": ["bash", "-ec", "tmux -L raft-proof new-session -d 'echo raft-tool-ok > tmux-proof; sleep 30'; trap 'tmux -L raft-proof kill-server' EXIT; timeout 10 bash -c 'until [ -s tmux-proof ]; do sleep 0.1; done'; cat tmux-proof"],
+ "tmux": ["bash", "-ec", "tmux -S $PWD/tmux.sock new-session -d 'echo raft-tool-ok > tmux-proof; sleep 30'; trap 'tmux -S $PWD/tmux.sock kill-server' EXIT; timeout 10 bash -c 'until [ -s tmux-proof ]; do sleep 0.1; done'; cat tmux-proof"],
  "hyperfine": ["bash", "-ec", "hyperfine --runs 2 --shell none true; echo raft-tool-ok"],
  "agent-guide": ["python3", "-c", "import tomllib; guide = open('/etc/claude-code/CLAUDE.md').read(); assert guide and tomllib.load(open('/etc/codex/config.toml', 'rb'))['developer_instructions'] == guide; print('raft-tool-ok')"],
  "jq": ["bash", "-ec", "printf '{\"ok\":true}' | jq -e .ok"],
