@@ -8,7 +8,16 @@ case "$(dpkg --print-architecture)" in
 esac
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -y --no-install-recommends apparmor ca-certificates curl git openssh-server rsync jq ripgrep file less sudo locales python3 python3-pip python3-venv pipx build-essential clang cmake ninja-build golang rustc cargo default-jdk maven gradle kotlin scala ruby ruby-bundler php-cli composer erlang-base elixir r-base docker.io docker-cli docker-buildx chromium chromium-sandbox ffmpeg unzip xz-utils tar x11vnc xvfb x11-utils novnc websockify openbox dbus-x11
+apt-get install -y --no-install-recommends apparmor ca-certificates curl git git-lfs openssh-server rsync jq ripgrep fd-find sqlite3 imagemagick tmux hyperfine file less sudo locales python3 python3-pip python3-venv pipx build-essential clang cmake ninja-build golang rustc cargo default-jdk maven gradle kotlin scala ruby ruby-bundler php-cli composer erlang-base elixir r-base docker.io docker-cli docker-buildx chromium chromium-sandbox ffmpeg unzip xz-utils tar x11vnc xvfb x11-utils novnc websockify openbox dbus-x11
+# Debian's gh is years behind, so use GitHub's own package source.
+install -d -m 755 /etc/apt/keyrings
+curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg -o /etc/apt/keyrings/githubcli-archive-keyring.gpg
+chmod 644 /etc/apt/keyrings/githubcli-archive-keyring.gpg
+printf 'deb [arch=%s signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main\n' "$(dpkg --print-architecture)" > /etc/apt/sources.list.d/github-cli.list
+apt-get update -qq
+apt-get install -y --no-install-recommends gh
+# Debian renames fd to fdfind; projects and agents expect fd.
+ln -s /usr/bin/fdfind /usr/local/bin/fd
 # Ubuntu hosts restrict unprofiled user namespaces. Load a guest-local rule
 # for Chromium's exact executable so its sandbox can create its namespaces.
 # Incus's outer confinement and the host-wide restriction remain in force.
@@ -34,6 +43,18 @@ bash /root/raft-install-voxl.sh
 curl -fsSL -A 'OpenAI File Downloader, XaiImageApiFetch/1.0' https://dot.net/v1/dotnet-install.sh -o /tmp/raft-dotnet-install.sh
 bash /tmp/raft-dotnet-install.sh --version 10.0.401 --install-dir /usr/local/share/dotnet
 ln -s /usr/local/share/dotnet/dotnet /usr/local/bin/dotnet
+# Load the box guide into agents installed later. Claude Code reads its managed
+# memory file. Codex has no system-wide AGENTS.md, so its system config gets a copy;
+# a user's own developer_instructions in ~/.codex/config.toml replaces that copy.
+install -m 644 /root/raft-AGENTS.md /opt/raft/AGENTS.md
+mkdir -p /etc/claude-code /etc/codex
+ln -s /opt/raft/AGENTS.md /etc/claude-code/CLAUDE.md
+python3 - <<'GUIDE'
+import json
+from pathlib import Path
+guide = Path("/opt/raft/AGENTS.md").read_text()
+Path("/etc/codex/config.toml").write_text(f"developer_instructions = {json.dumps(guide)}\n")
+GUIDE
 useradd -m -s /bin/bash developer
 install -d -o developer -g developer /workspace/Downloads
 printf 'developer ALL=(ALL) NOPASSWD:ALL\n' > /etc/sudoers.d/raft-developer

@@ -67,7 +67,7 @@ Tests verify Raft behavior, not hosted Boat infrastructure. See [verification](.
 | Portable recovery | ❓ | ✅ | Raft exports/imports whole native instances including snapshots. Boat documents snapshot file downloads; importing a portable whole-instance archive is not established. Raft backup storage is manual; no scheduled off-host uploads |
 | Docker | ✅ | ✅ | Guest daemon with real image builds. Container nesting uses host kernel |
 | Native development images | ✅ | ✅ | Boat: Ubuntu x86_64 machines. Raft: published native Debian ARM64/AMD64 images with pinned fingerprints and clean-archive inspection |
-| Development tools | ✅ | ✅ | 31 real developer-user checks. Debian/Chromium, not identical Ubuntu/Chrome versions; VS Code, Ghostty and GitHub CLI are not bundled; version-manager coverage differs |
+| Development tools | ✅ | ✅ | 39 real developer-user checks. Debian/Chromium, not identical Ubuntu/Chrome versions; VS Code and Ghostty are not bundled; version-manager coverage differs |
 | Private forward | ✅ | ✅ | Foreground authenticated SSH tunnel to controller loopback. Guest service must listen on its managed NIC; no reverse forwarding |
 | Public workspace hosting | ✅ | ❌ | Missing. Deferred; requires a defined ingress and access policy |
 | Desktop | ✅ | ✅ | On-demand Voxl (default) or noVNC; see verification for desktop interaction coverage |
