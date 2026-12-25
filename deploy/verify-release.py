@@ -89,6 +89,7 @@ def verify_npm():
             "package/raft_mcp.py",
             "package/LICENSE",
             "package/deploy/deploy.py",
+            "package/images/incus/AGENTS.md",
             "package/images/incus/build.sh",
             "package/docs/incus.example.json",
             "package/skills/raft-cli/SKILL.md",

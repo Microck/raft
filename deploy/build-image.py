@@ -70,6 +70,7 @@ def build(host, alias, *, image_type="container"):
         for source, guest, mode in [
             ("images/incus/build.sh", "/root/raft-build.sh", "755"),
             ("images/incus/install-voxl.sh", "/root/raft-install-voxl.sh", "755"),
+            ("images/incus/AGENTS.md", "/root/raft-AGENTS.md", "644"),
             ("images/incus/desktop.sh", "/usr/local/bin/raft-desktop", "755"),
             ("images/incus/desktop-novnc.sh", "/usr/local/bin/raft-desktop-novnc", "755"),
             (
@@ -94,7 +95,11 @@ def build(host, alias, *, image_type="container"):
     finally:
         remote(host, f"rm -f -- {staged}/* && rmdir -- {staged}")
     remote(host, prefix + f" exec {builder} -- bash /root/raft-build.sh")
-    remote(host, prefix + f" exec {builder} -- rm /root/raft-build.sh /root/raft-install-voxl.sh")
+    remote(
+        host,
+        prefix
+        + f" exec {builder} -- rm /root/raft-build.sh /root/raft-install-voxl.sh /root/raft-AGENTS.md",
+    )
     remote(host, prefix + f" stop {builder} --timeout 30")
     print(
         remote(

@@ -132,6 +132,7 @@ No host filesystem path is exposed: rsync runs through Incus inside the guest.
 - **Network filtering**: Dedicated bridge `rfbr0` allows DNS, DHCP, and outbound internet. Interface-scoped firewall rules block guest access to host services, cloud metadata, and private address ranges.
 - **Bridge peer isolation**: A native nftables bridge rule blocks all inter-workspace frames on `rfbr0`. IPv6 and link-local peer traffic are blocked.
 - **Private tunnels**: Forwarding listeners bind strictly to controller loopback (`127.0.0.1`). Guest services must listen on `0.0.0.0` or their managed IP, not guest loopback.
+- **Agent guide**: `/opt/raft/AGENTS.md` describes the box to agents running inside it. Claude Code loads it through `/etc/claude-code/CLAUDE.md`, Codex through `developer_instructions` in `/etc/codex/config.toml`, which a user's own setting replaces. Agents that use `raft exec` from outside do not load it.
 - **Image hygiene**: Development images omit coding agents, personal keys, and host credentials. SSH host keys are generated fresh on first boot. Release inspection rejects root and non-root SSH content, guest host keys, and credential-path links or nonregular entries.
 
 ## Storage, snapshots, and cloning

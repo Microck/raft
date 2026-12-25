@@ -94,7 +94,8 @@ stdio only and holds no state. see the [MCP guide](docs/guides/mcp.mdx).
 ## image and workspace control
 
 the image builder starts with Debian 13 and installs language runtimes,
-build tools, Docker, Chromium, FFmpeg and a Voxl desktop with optional noVNC. build your own image
+build tools, GitHub CLI, Docker, Chromium, FFmpeg and a Voxl desktop with optional noVNC.
+a short guide in `/opt/raft/AGENTS.md` tells Claude Code and Codex how the box works. build your own image
 or download an image for your host architecture from
 [versioned releases](https://github.com/Microck/raft/releases). pin its fingerprint
 in your configuration. see

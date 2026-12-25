@@ -35,6 +35,7 @@
     "docs/**/*.md",
     "docs/**/*.mdx",
     "docs/**/*.json",
+    "images/incus/*.md",
     "images/incus/*.sh",
     "images/incus/*.service",
     "skills/raft-cli/SKILL.md",
