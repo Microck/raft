@@ -35,7 +35,7 @@ import raft_mcp
 import raft_output
 import raft_plugins
 
-__version__ = "0.13.0"
+__version__ = "0.14.0"
 
 CONFIG = Path.home() / ".config/raft/incus.json"
 # Controller defaults for new live apart from the location inventory, so location

@@ -26,7 +26,7 @@ Replace `lab` and `second-host` with your isolated locations. These commands cha
 | Check same-host backup/recovery | `python3 deploy/verify-controls.py --source lab --target lab` |
 | Check cross-host full-image recovery | `python3 deploy/verify-controls.py --source lab --target second-host --development-image` |
 
-Recovery uses controller temporary storage by default; pass `--directory PATH` for a directory with enough archive space. `python3 deploy/verify-tools.py "$box"` runs development-tool checks in an existing running test box as `developer`.
+Recovery uses controller temporary storage by default; pass `--directory PATH` for a directory with enough archive space. `python3 deploy/verify-tools.py "$box"` runs development-tool checks in an existing running test box as `developer`. The tool checks, also part of `--extended` and `--development-image`, expect the image built from the same checkout. To check an older pinned image, use the checkout of its release.
 
 Do not use `--restart-incus` unless daemon interruption is approved on a disposable host. `--reboot-host` requires a disposable host and a separate controller. These options belong to `verify-live.py` and affect the whole host, not only test boxes.
 
