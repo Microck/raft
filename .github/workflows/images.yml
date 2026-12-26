@@ -36,18 +36,18 @@ jobs:
           - architecture: arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
-    # The amd64 job also builds a VM image. It takes about 80 minutes, and over 90 on a slow runner.
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Prepare disposable native Incus fixture
+      - run: test "$(dpkg --print-architecture)" = '${{ matrix.architecture }}'
+      - &prepare-incus
+        name: Prepare disposable native Incus fixture
         shell: bash
         run: |
           set -euxo pipefail
           # Free only preinstalled toolchains on this disposable CI VM.
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
           df -h /
-          test "$(dpkg --print-architecture)" = '${{ matrix.architecture }}'
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends btrfs-progs curl gnupg iptables lvm2 openssh-server python3
           bash deploy/install-incus.sh
@@ -90,8 +90,10 @@ jobs:
           sudo systemctl reload-or-restart raft-network.service
           sudo systemctl start raft-expire.timer
       - name: Build native development image
+        run: python3 deploy/build-image.py --location lab
+      - &pin-container
+        name: Pin the lab container image
         run: |
-          python3 deploy/build-image.py --location lab
           python3 - <<'PY'
           import json
           from pathlib import Path
@@ -102,24 +104,8 @@ jobs:
           config=json.loads(path.read_text()); config['lab']['image']=fingerprint
           path.write_text(json.dumps(config))
           PY
-      - name: Build and verify an opt-in VM workspace
-        if: matrix.architecture == 'amd64'
-        run: |
-          test -c /dev/kvm
-          python3 raft.py host vm-image lab
-          python3 deploy/verify-vm.py --location lab
-          # Drop the dedicated VM image and its LVM cache before container capacity checks.
-          fingerprint=$(python3 - <<'PY'
-          import json
-          from pathlib import Path
-          path = Path.home() / ".config/raft/incus.json"
-          config = json.loads(path.read_text())
-          print(config["lab"].pop("vmImage"))
-          path.write_text(json.dumps(config))
-          PY
-          )
-          sudo incus --project raft image delete "$fingerprint"
-      - name: Diagnose a failed native build
+      - &diagnose-incus
+        name: Diagnose a failed native build
         if: failure()
         run: |
           sudo incus --project raft info raft-builder --show-log || true
@@ -168,6 +154,24 @@ jobs:
           retention-days: 7
           compression-level: 0
 
+  vm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: test -c /dev/kvm
+      - *prepare-incus
+      # verify-vm checks that plain raft new still starts a container with a VM pinned.
+      - name: Copy a Debian container for the default workspace check
+        run: |
+          sudo incus --project raft image copy images:debian/13/amd64 local: --target-project raft --alias raft-dev
+      - *pin-container
+      - name: Build and verify an opt-in VM workspace
+        run: |
+          python3 raft.py host vm-image lab
+          python3 deploy/verify-vm.py --location lab
+      - *diagnose-incus
+
   fresh-host:
     needs: image
     runs-on: ubuntu-24.04
@@ -190,7 +194,7 @@ jobs:
         run: python3 deploy/verify-fresh-host.py image-artifacts/raft-dev-amd64.tar.gz
   release:
     if: github.event_name == 'workflow_dispatch' && inputs.release_tag != ''
-    needs: [image, fresh-host]
+    needs: [image, vm, fresh-host]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
