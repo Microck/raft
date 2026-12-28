@@ -469,6 +469,23 @@ pub fn read_box_note(stored: str) -> Option<BoxNote> {
     }
 }
 
+/// Build the JSON object for a box note, matching @std.Json(omit_empty) encoding.
+pub fn box_note_value(note: BoxNote) -> std.json.Value {
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    std.buf.push(mut keys, "purpose")
+    std.buf.push(mut values, std.json.Value.Str { value: note.purpose.clone() })
+    if !note.owner.is_empty() {
+        std.buf.push(mut keys, "owner")
+        std.buf.push(mut values, std.json.Value.Str { value: note.owner.clone() })
+    }
+    if !note.next.is_empty() {
+        std.buf.push(mut keys, "next")
+        std.buf.push(mut values, std.json.Value.Str { value: note.next.clone() })
+    }
+    std.json.Value.Object { keys, values }
+}
+
 pub fn note_problem(location: str, required: Vec<str>, note: Option<BoxNote>, command: str, hint: str) -> Option<str> {
     let missing: Vec<str> = []
     for field in required {
@@ -628,4 +645,15 @@ test "core validation" {
     assert shell_join(["a", "b c"]) == "a 'b c'"
     assert exit_code(.Code { code: 7 }) == 7
     assert exit_code(.Signal { number: 9 }) == 137
+}
+
+test "box note value matches json encoding" {
+    let cases = [
+        BoxNote { purpose: "p", owner: "", next: "" },
+        BoxNote { purpose: "p", owner: "o", next: "" },
+        BoxNote { purpose: "p", owner: "o", next: "n" },
+    ]
+    for note in cases {
+        assert std.json.encode(box_note_value(note)) == std.json.encode(note)
+    }
 }

@@ -874,7 +874,6 @@ pub struct BoxInfo {
     pub limits_cpu_allowance: str = ""
     pub root_pool: str = ""
     pub root_size: str = ""
-    pub raw_json: str = ""
 }
 
 @derive(Copy)
@@ -1165,6 +1164,13 @@ priv fn field_str(v: view std.json.Value, key: str) -> str {
     }
 }
 
+priv fn field_str_view(v: view std.json.Value, key: str) -> view str {
+    match v.get_view(key) {
+        .Some(x) => x.as_str_view() ?? "",
+        .None => "",
+    }
+}
+
 priv fn field_u64(v: view std.json.Value, key: str) -> u64 {
     match v.get_view(key) {
         .Some(x) => x.as_u64() ?? 0,
@@ -1186,12 +1192,11 @@ priv fn field_bool(v: view std.json.Value, key: str) -> bool {
     }
 }
 
-priv fn parse_box(value: std.json.Value) -> BoxInfo {
+priv fn parse_box(value: view std.json.Value) -> BoxInfo {
     let box = BoxInfo {}
     box.name = field_str(value, "name")
     box.status = field_str(value, "status")
     box.kind = field_str(value, "type")
-    box.raw_json = std.json.Value.encode(value)
     if value.get_view("config") is .Some(config) {
         box.raft = field_str(config, "user.raft") == "true"
         box.note_json = field_str(config, "user.raft.note")
@@ -1222,7 +1227,7 @@ pub fn read_box_note(box: BoxInfo) -> Option<raft.core.BoxNote> {
     raft.core.read_box_note(box.note_json)
 }
 
-pub fn instance_raw(location: str, name: str) -> BoxInfo needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
+priv fn instance_value(location: str, name: str) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
     let text = incus(location, ["list", name.clone(), "--fast", "--format", "json"], false)?
     let parsed = try {
         std.json.Value.parse(text)?
@@ -1231,16 +1236,22 @@ pub fn instance_raw(location: str, name: str) -> BoxInfo needs { std.sys.Env, st
     }
     if parsed.is_array() {
         for i in 0..parsed.len() {
-            let item = parsed.at(i) ?? std.json.Value.Null
-            if field_str(item, "name") == name {
-                let box = parse_box(item)
-                if box.raft {
-                    return box
+            if parsed.at_view(i) is .Some(item) {
+                if field_str_view(item, "name") == name {
+                    let box = parse_box(item)
+                    if box.raft {
+                        return item.to_owned()
+                    }
                 }
             }
         }
     }
     fail .Operation { message: "Raft box not found" }
+}
+
+pub fn instance_raw(location: str, name: str) -> BoxInfo needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
+    let item = instance_value(location, name)?
+    parse_box(item)
 }
 
 /// Resolve a Raft box on the host and return its handle.
@@ -1259,10 +1270,11 @@ pub fn inventory_raw(location: str) -> Vec<BoxInfo> needs { std.sys.Env, std.sys
     let boxes: Vec<BoxInfo> = []
     if parsed.is_array() {
         for i in 0..parsed.len() {
-            let item = parsed.at(i) ?? std.json.Value.Null
-            let box = parse_box(item)
-            if box.raft {
-                boxes.push(box)
+            if parsed.at_view(i) is .Some(item) {
+                let box = parse_box(item)
+                if box.raft {
+                    boxes.push(box)
+                }
             }
         }
     }
@@ -1300,24 +1312,25 @@ pub fn host_inventory_raw(location: str) -> (raft.core.HostPolicy, Vec<BoxInfo>)
         if !policy.is_object() {
             fail .Operation { message: "$location: malformed inventory reply" }
         }
-        policy_json = std.json.Value.encode(policy.clone())
+        policy_json = std.json.Value.encode(policy)
     } else {
         fail .Operation { message: "$location: malformed inventory reply" }
     }
     if parsed.get_view("boxes") is .None {
         fail .Operation { message: "$location: malformed inventory reply" }
     }
-    let boxes_value = parsed.get("boxes") ?? std.json.Value.Null
+    let boxes_value = parsed.get_view("boxes") ?? std.json.Value.Null
     if !boxes_value.is_array() {
         fail .Operation { message: "$location: malformed inventory reply" }
     }
     let policy = raft.config.parse_host_policy(location, policy_json)?
     let boxes: Vec<BoxInfo> = []
     for i in 0..boxes_value.len() {
-        let item = boxes_value.at(i) ?? std.json.Value.Null
-        let box = parse_box(item)
-        if box.raft {
-            boxes.push(box)
+        if boxes_value.at_view(i) is .Some(item) {
+            let box = parse_box(item)
+            if box.raft {
+                boxes.push(box)
+            }
         }
     }
     (policy, boxes)
@@ -1366,27 +1379,28 @@ pub fn host_instances(location: str) -> Vec<InstanceRecord> needs { std.sys.Env,
     }
     let records: Vec<InstanceRecord> = []
     for i in 0..parsed.len() {
-        let item = parsed.at(i) ?? std.json.Value.Null
-        if !item.is_object() {
-            fail .Operation { message: "$location: malformed instance list reply" }
+        if parsed.at_view(i) is .Some(item) {
+            if !item.is_object() {
+                fail .Operation { message: "$location: malformed instance list reply" }
+            }
+            let project = field_str(item, "project")
+            let name = field_str(item, "name")
+            let kind = field_str(item, "type")
+            let state = field_str(item, "status")
+            if project.is_empty() || name.is_empty() || kind.is_empty() || state.is_empty() {
+                fail .Operation { message: "Incus returned an instance without its project, name, type or state" }
+            }
+            let raft_marked = field_bool(item, "raft")
+            let box: Option<str> = if raft_marked { Option.Some("${location}:${name}") } else { Option.None }
+            records.push(InstanceRecord {
+                box,
+                location: location.clone(),
+                project,
+                name,
+                kind,
+                state,
+            })
         }
-        let project = field_str(item, "project")
-        let name = field_str(item, "name")
-        let kind = field_str(item, "type")
-        let state = field_str(item, "status")
-        if project.is_empty() || name.is_empty() || kind.is_empty() || state.is_empty() {
-            fail .Operation { message: "Incus returned an instance without its project, name, type or state" }
-        }
-        let raft_marked = field_bool(item, "raft")
-        let box: Option<str> = if raft_marked { Option.Some("${location}:${name}") } else { Option.None }
-        records.push(InstanceRecord {
-            box,
-            location: location.clone(),
-            project,
-            name,
-            kind,
-            state,
-        })
     }
     records
 }
@@ -1718,28 +1732,26 @@ priv fn parse_host_resources(text: str) -> (HostResources, Vec<BoxInfo>) fails {
         }
     }
     if resources_value.get_view("boxUsage") is .Some(usage) {
-        if usage.is_object() {
-            match usage.clone() {
-                .Object { keys, values } => {
-                    for i in 0..std.buf.len(keys) {
-                        let name = std.buf.get(keys, i).clone()
-                        let item = std.buf.get(values, i)
-                        let entry = BoxUsageInfo {}
-                        entry.cpus = field_f64(item, "cpus")
-                        entry.memory_bytes = field_u64(item, "memoryBytes")
-                        resources.box_usage.insert(name, entry)
-                    }
-                }
-                _ => (),
+        if usage is .Object { keys, values } {
+            let key_slice = std.buf.slice(keys, 0, std.buf.len(keys))
+            let value_slice = std.buf.slice(values, 0, std.buf.len(values))
+            for i in 0..key_slice.len() {
+                let name = key_slice[i].clone()
+                let item = value_slice[i]
+                let entry = BoxUsageInfo {}
+                entry.cpus = field_f64(item, "cpus")
+                entry.memory_bytes = field_u64(item, "memoryBytes")
+                resources.box_usage.insert(name, entry)
             }
         }
     }
     let boxes: Vec<BoxInfo> = []
     for i in 0..boxes_value.len() {
-        let item = boxes_value.at(i) ?? std.json.Value.Null
-        let box = parse_box(item)
-        if box.raft {
-            boxes.push(box)
+        if boxes_value.at_view(i) is .Some(item) {
+            let box = parse_box(item)
+            if box.raft {
+                boxes.push(box)
+            }
         }
     }
     (resources, boxes)
@@ -1762,31 +1774,32 @@ pub fn pool_usage(location: str, boxes: Vec<BoxInfo>, budget: u64) -> Vec<PoolUs
     }
     let items: Vec<PoolUsageItem> = []
     for i in 0..parsed.len() {
-        let value = parsed.at(i) ?? std.json.Value.Null
-        let item = PoolUsageItem {}
-        item.kind = field_str(value, "type")
-        if value.get_view("project") is .Some(project) {
-            if !project.is_null() {
-                item.project = .Some(project.as_str() ?? "")
+        if parsed.at_view(i) is .Some(value) {
+            let item = PoolUsageItem {}
+            item.kind = field_str(value, "type")
+            if value.get_view("project") is .Some(project) {
+                if !project.is_null() {
+                    item.project = .Some(project.as_str() ?? "")
+                }
             }
-        }
-        item.name = field_str(value, "name")
-        if value.get_view("exclusiveBytes") is .Some(exclusive) {
-            if !exclusive.is_null() {
-                item.exclusive_bytes = .Some(exclusive.as_u64() ?? 0)
+            item.name = field_str(value, "name")
+            if value.get_view("exclusiveBytes") is .Some(exclusive) {
+                if !exclusive.is_null() {
+                    item.exclusive_bytes = .Some(exclusive.as_u64() ?? 0)
+                }
             }
-        }
-        if value.get_view("totalBytes") is .Some(total) {
-            if !total.is_null() {
-                item.total_bytes = .Some(total.as_u64() ?? 0)
+            if value.get_view("totalBytes") is .Some(total) {
+                if !total.is_null() {
+                    item.total_bytes = .Some(total.as_u64() ?? 0)
+                }
             }
+            let owned = item.project is .Some(project_name) && project_name == raft.core.PROJECT && notes.contains(item.name)
+            if owned {
+                item.box = .Some("${location}:${item.name}")
+                item.note = notes.lookup(item.name) ?? Option.None
+            }
+            items.push(item)
         }
-        let owned = item.project is .Some(project_name) && project_name == raft.core.PROJECT && notes.contains(item.name)
-        if owned {
-            item.box = .Some("${location}:${item.name}")
-            item.note = notes.lookup(item.name) ?? Option.None
-        }
-        items.push(item)
     }
     items.sort_by { (a: PoolUsageItem, b: PoolUsageItem) -> std.Ordering =>
         let a_known = a.exclusive_bytes is .Some(_)
@@ -1906,13 +1919,8 @@ priv fn pool_use_item_from_value(value: view std.json.Value) -> PoolUsageItem {
     item
 }
 
-pub fn print_capacity(out: raft.output.Output, report_json: str) -> () needs { std.sys.Stdio } fails { raft.core.RaftError } {
-    let report = try {
-        std.json.Value.parse(report_json)?
-    } catch {
-        std.json.Bad { .. } => fail .Operation { message: "malformed capacity report" },
-    }
-    let host = report.get("host") ?? std.json.Value.Null
+pub fn print_capacity_value(out: raft.output.Output, report: std.json.Value) -> () needs { std.sys.Stdio } {
+    let host = report.get_view("host") ?? std.json.Value.Null
     let notice = field_str(report, "notice")
     let location = field_str(report, "location")
     let note = field_str(report, "note")
@@ -1920,7 +1928,7 @@ pub fn print_capacity(out: raft.output.Output, report_json: str) -> () needs { s
     let memory_total = field_u64(host, "memoryTotalBytes")
     let memory_available = field_u64(host, "memoryAvailableBytes")
     let busy_cpus = field_f64(host, "busyCpus")
-    let shared = host.get("sharedPool") ?? std.json.Value.Null
+    let shared = host.get_view("sharedPool") ?? std.json.Value.Null
     let shared_free = field_u64(shared, "freeBytes")
     let shared_total = field_u64(shared, "totalBytes")
     let host_disk_free = field_u64(host, "hostDiskFreeBytes")
@@ -1943,19 +1951,19 @@ pub fn print_capacity(out: raft.output.Output, report_json: str) -> () needs { s
         lines.push("Note: ${note}")
     }
     lines.push("Boxes: ${field_u64(report, "boxes")} saved, ${field_u64(report, "activeBoxes")} active")
-    let allocated = report.get("allocated") ?? std.json.Value.Null
-    let reserve = report.get("reserve") ?? std.json.Value.Null
-    let limit_headroom = report.get("limitHeadroom") ?? std.json.Value.Null
-    let headroom = report.get("headroom") ?? std.json.Value.Null
+    let allocated = report.get_view("allocated") ?? std.json.Value.Null
+    let reserve = report.get_view("reserve") ?? std.json.Value.Null
+    let limit_headroom = report.get_view("limitHeadroom") ?? std.json.Value.Null
+    let headroom = report.get_view("headroom") ?? std.json.Value.Null
     lines.push("Configured limits of active boxes: ${fmt_num(field_f64(allocated, "cpus"))} CPUs, ${raft.core.format_one_decimal(field_u64(allocated, "memoryBytes").to_f64() / gib)} GiB; host reserve: ${field_u64(reserve, "cpus")} CPU, ${raft.core.format_one_decimal(field_u64(reserve, "memoryBytes").to_f64() / gib)} GiB; limit-based headroom: ${fmt_num(field_f64(limit_headroom, "cpus"))} CPUs, ${raft.core.format_one_decimal(field_u64(limit_headroom, "memoryBytes").to_f64() / gib)} GiB")
     lines.push("In use now: ${std.text.show(busy_cpus)} of ${cpus} CPUs; live headroom: ${fmt_num(field_f64(headroom, "cpus"))} CPUs, ${raft.core.format_one_decimal(field_u64(headroom, "memoryBytes").to_f64() / gib)} GiB")
     if report.get_view("activeBoxUsage") is .Some(usage) {
         if usage.is_array() {
             for i in 0..usage.len() {
                 let item = usage.at_view(i) ?? std.json.Value.Null
-                let box = field_str(item, "box")
+                let box = field_str_view(item, "box")
                 let limit_value = item.get_view("cpuLimit") ?? std.json.Value.Null
-                let limit_text = if limit_value.as_str() is .Some(text) { text.clone() } else { "${limit_value.as_u64() ?? 0}" }
+                let limit_text = if limit_value.as_str_view() is .Some(text) { text.to_owned() } else { "${limit_value.as_u64() ?? 0}" }
                 let limits = if limit_text == "shared" { "shared CPUs" } else { "limit ${limit_text} CPUs" }
                 let memory_limit = field_u64(item, "memoryLimitBytes")
                 let limits_full = "${limits}, ${raft.core.format_one_decimal(memory_limit.to_f64() / gib)} GiB"
@@ -2015,9 +2023,19 @@ pub fn print_capacity(out: raft.output.Output, report_json: str) -> () needs { s
             }
         }
     }
+    let buffer = std.bytes.Bytes.new()
     for line in lines {
+        if out.json {
+            let encoded = std.enc.base64_str(std.bytes.of_str("${line}\n"), .Standard)
+            buffer.push_str("{\"type\": \"stdout\", \"encoding\": \"base64\", \"data\": \"$encoded\"}\n")
+        } else {
+            buffer.push_str(line)
+            buffer.push_byte('\n')
+        }
+    }
+    if buffer.len() > 0 {
         let _ = try {
-            raft.output.print_line(out, line)?
+            std.sys.Stdio.write_out_or_broken_pipe(buffer.view_of())?
             true
         } catch {
             std.sys.IoError { .. } => false,
@@ -2069,7 +2087,7 @@ priv fn report_append_warning(report: std.json.Value, warning: str) -> std.json.
     }
 }
 
-pub fn host_capacity(location: str, disk: bool) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
+pub fn host_capacity_value(location: str, disk: bool) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
     let text = host_read(location, "${HOST_RESOURCES}${HOST_BOXES}", 30)?
     let (resources, boxes) = try {
         parse_host_resources(text)?
@@ -2105,7 +2123,7 @@ pub fn host_capacity(location: str, disk: bool) -> str needs { std.sys.Env, std.
                     .None => obj.push("box", std.json.Value.Null),
                 }
                 match item.note {
-                    .Some(value) => obj.push("note", std.json.Value.parse(std.json.encode(value)) ?? std.json.Value.Null),
+                    .Some(value) => obj.push("note", raft.core.box_note_value(value)),
                     .None => obj.push("note", std.json.Value.Null),
                 }
                 std.buf.push(mut items, obj.finish())
@@ -2130,11 +2148,7 @@ pub fn host_capacity(location: str, disk: bool) -> str needs { std.sys.Env, std.
     } else {
         report
     }
-    std.json.Value.encode(report)
-}
-
-pub fn capacity(location: str, disk: bool) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
-    host_capacity(location, disk)?
+    report
 }
 
 pub fn doctor(location: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
@@ -2774,8 +2788,8 @@ pub fn usage_json(location: str, name: str, box: BoxInfo) -> str needs { std.sys
 }
 
 pub fn info_json(location: str, name: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
-    let box = instance_raw(location, name)?
-    box.raw_json
+    let item = instance_value(location, name)?
+    std.json.Value.encode(item)
 }
 
 pub fn address(location: str, name: str, wait_seconds: u64) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { raft.core.RaftError } {
@@ -4994,16 +5008,14 @@ test "host capacity and pool usage" {
         let usage = "[{\"type\":\"container\",\"project\":\"raft\",\"name\":\"rf-fixture\",\"exclusiveBytes\":1073741824,\"totalBytes\":2147483648},{\"type\":\"image\",\"project\":null,\"name\":\"abcdef0123456789\",\"exclusiveBytes\":536870912,\"totalBytes\":536870912},{\"type\":\"container\",\"project\":\"other\",\"name\":\"x\",\"exclusiveBytes\":null,\"totalBytes\":null}]"
         let ssh = script_fixture(home, capacity_fixture_body(box, resources, usage))?
         write_config(home, "{\"lab\":{\"ssh\":${raft.output.json_quote(ssh)},\"image\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"note\":\"fast\"}}")?
-        let report_text = host_capacity("lab", false)?
-        let report = std.json.Value.parse(report_text)?
+        let report = host_capacity_value("lab", false)?
         assert field_str(report, "location") == "lab" && field_str(report, "note") == "fast"
         assert field_u64(report, "boxes") == 1 && field_u64(report, "activeBoxes") == 1
         assert (report.get("poolUsage") ?? std.json.Value.Null).is_null()
         let usage_items = report.get("activeBoxUsage") ?? std.json.Value.Null
         let first = usage_items.at(0) ?? std.json.Value.Null
         assert field_str(first, "box") == "lab:rf-fixture" && field_f64(first, "cpus") == 0.25 && field_u64(first, "memoryBytes") == raft.core.GIB
-        let disk_text = host_capacity("lab", true)?
-        let disk_report = std.json.Value.parse(disk_text)?
+        let disk_report = host_capacity_value("lab", true)?
         let pool = disk_report.get("poolUsage") ?? std.json.Value.Null
         assert pool.is_array() && pool.len() == 3
         let pool_first = pool.at(0) ?? std.json.Value.Null
@@ -5027,7 +5039,7 @@ test "host capacity and pool usage" {
         assert selected.len() == 3
 
         let out = raft.output.Output { json: false }
-        print_capacity(out, disk_text)?
+        print_capacity_value(out, disk_report)
         let printed = std.sys.Stdio.Capture.stdout_text()?
         assert printed.starts_with("Advisory estimate only")
         assert printed.contains("lab: 8 CPUs, 16.0 GiB RAM (14.0 GiB available)\n")
@@ -5064,8 +5076,7 @@ esac
         let body = body.replace("$$RESOURCES", resources).replace("$$BOXES", "[]")
         let ssh = script_fixture(home, body)?
         config_with_ssh(home, ssh)?
-        let report_text = host_capacity("lab", false)?
-        let report = std.json.Value.parse(report_text)?
+        let report = host_capacity_value("lab", false)?
         let warnings = report.get("warnings") ?? std.json.Value.Null
         let found = false
         for i in 0..warnings.len() {
@@ -5074,7 +5085,7 @@ esac
         }
         assert found
         let disk_failed = try {
-            let _ = host_capacity("lab", true)?
+            let _ = host_capacity_value("lab", true)?
             false
         } catch {
             raft.core.RaftError.Operation { message } => message == "lab: disk scan failed",
@@ -5086,7 +5097,7 @@ esac
         let malformed_ssh = script_fixture(home, malformed_body)?
         config_with_ssh(home, malformed_ssh)?
         let malformed = try {
-            let _ = host_capacity("lab", false)?
+            let _ = host_capacity_value("lab", false)?
             false
         } catch {
             raft.core.RaftError.Operation { message } => message == "lab: malformed capacity reply",

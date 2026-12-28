@@ -39,6 +39,27 @@ priv fn emit_data_json(out: raft.output.Output, json_text: str) -> () needs { st
     }
 }
 
+priv fn push_data_json(mut buffer: std.bytes.Bytes, out: raft.output.Output, json_text: str) -> () {
+    if out.json {
+        buffer.push_str("{\"type\": \"data\", \"value\": ")
+        buffer.push_str(json_text)
+        buffer.push_str("}\n")
+    } else {
+        buffer.push_str(json_text)
+        buffer.push_byte('\n')
+    }
+}
+
+priv fn flush_buffer(mut buffer: std.bytes.Bytes) -> () needs { std.sys.Stdio } {
+    if buffer.len() == 0 { return }
+    let _ = try {
+        std.sys.Stdio.write_out_or_broken_pipe(buffer.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
 priv fn emit_data<T: std.Json>(out: raft.output.Output, value: T) -> () needs { std.sys.Stdio } {
     let _ = try {
         raft.output.data(out, value)?
@@ -393,6 +414,7 @@ pub fn list(out: raft.output.Output, location: Option<str>, all_projects: bool) 
             }
             if all_projects {
                 let instances = raft.transport.host_instances(name)?
+                let buffer = std.bytes.Bytes.new()
                 for instance in instances {
                     let keys = std.buf.new<str>()
                     std.buf.push(mut keys, "box")
@@ -411,11 +433,13 @@ pub fn list(out: raft.output.Output, location: Option<str>, all_projects: bool) 
                     std.buf.push(mut values, std.json.Value.Str { value: instance.name.clone() })
                     std.buf.push(mut values, std.json.Value.Str { value: instance.kind.clone() })
                     std.buf.push(mut values, std.json.Value.Str { value: instance.state.clone() })
-                    emit_data_json(out, raft.output.py_json(std.json.Value.Object { keys, values }))
+                    push_data_json(mut buffer, out, raft.output.py_json(std.json.Value.Object { keys, values }))
                 }
+                flush_buffer(mut buffer)
                 continue
             }
             let (_, rows) = raft.transport.host_inventory(name)?
+            let buffer = std.bytes.Bytes.new()
             for row in rows {
                 let keys = std.buf.new<str>()
                 std.buf.push(mut keys, "box")
@@ -431,11 +455,12 @@ pub fn list(out: raft.output.Output, location: Option<str>, all_projects: bool) 
                 std.buf.push(mut values, std.json.Value.Str { value: row.delete_at.clone() })
                 std.buf.push(mut values, std.json.Value.Str { value: row.disk.clone() })
                 std.buf.push(mut values, match row.note {
-                    .Some(note) => std.json.Value.parse(std.json.encode(note)) ?? std.json.Value.Null,
+                    .Some(note) => raft.core.box_note_value(note),
                     .None => std.json.Value.Null,
                 })
-                emit_data_json(out, raft.output.py_json(std.json.Value.Object { keys, values }))
+                push_data_json(mut buffer, out, raft.output.py_json(std.json.Value.Object { keys, values }))
             }
+            flush_buffer(mut buffer)
         } catch {
             e => {
                 failed = true
@@ -468,11 +493,11 @@ pub fn capacity(out: raft.output.Output, location: Option<str>, flags: CapacityF
                 }
                 continue
             }
-            let report = raft.transport.host_capacity(name, flags.disk)?
+            let report = raft.transport.host_capacity_value(name, flags.disk)?
             if flags.json || out.json {
-                emit_data_json(out, raft.output.py_json_text(report))
+                emit_data_json(out, raft.output.py_json(report))
             } else {
-                raft.transport.print_capacity(out, report)?
+                raft.transport.print_capacity_value(out, report)
             }
         } catch {
             e => {

@@ -670,6 +670,16 @@ pub struct ToolDef {
     pub open_world: bool = false
 }
 
+/// Per-server tool registry cache: definitions, enabled names and the encoded
+/// `tools/list` result suffix for each protocol mode.
+pub struct ToolCache {
+    pub defs: Vec<ToolDef> = []
+    pub config_key: str = ""
+    pub enabled: Vec<str> = []
+    pub legacy_suffix: Option<str> = .None
+    pub modern_suffix: Option<str> = .None
+}
+
 priv fn sizing_props() -> Vec<(str, std.json.Value)> {
     [
         ("location", schema_one_location()),
@@ -993,8 +1003,8 @@ pub fn is_harness(name: str) -> bool {
     false
 }
 
-priv fn find_tool(name: str) -> Option<ToolDef> {
-    for def in tool_defs() {
+priv fn find_tool(cache: ToolCache, name: str) -> Option<ToolDef> {
+    for def in cache.defs {
         if def.name == name {
             return .Some(def.clone())
         }
@@ -1043,6 +1053,71 @@ priv fn enabled_tools(server: Server) -> Vec<str> {
         }
     }
     names
+}
+
+priv fn server_config_key(server: Server) -> str {
+    let key = if server.read_only { "1" } else { "0" }
+    key.push(if server.confirm_destructive { "1" } else { "0" })
+    key.push("|")
+    key.push(std.text.join(server.tools, ","))
+    key.push("|")
+    key.push(std.text.join(server.exclude_tools, ","))
+    key
+}
+
+priv fn ensure_tools_cache(server: Server, mut cache: ToolCache) -> () {
+    let key = server_config_key(server)
+    if cache.config_key == key { return }
+    if cache.defs.len() == 0 {
+        cache.defs = tool_defs()
+    }
+    cache.config_key = key
+    cache.enabled = enabled_tools(server)
+    cache.legacy_suffix = .None
+    cache.modern_suffix = .None
+}
+
+priv fn tools_list_result(server: Server, cache: ToolCache, modern: bool) -> std.json.Value {
+    let tools: Vec<std.json.Value> = []
+    for def in cache.defs {
+        if tool_enabled(server, def.name) {
+            tools.push(describe(def.clone()))
+        }
+    }
+    let result: RpcResult = .Ok { value: v_obj([("tools", v_list(tools))]) }
+    match finish_result(server, "tools/list", modern, move result) {
+        .Ok { value } => value,
+        .Err { .. } => v_obj([]),
+    }
+}
+
+priv fn tools_list_response(server: Server, mut cache: ToolCache, id: std.json.Value, modern: bool) -> str {
+    ensure_tools_cache(server, mut cache)
+    if modern {
+        if cache.modern_suffix is .None {
+            let result = tools_list_result(server, cache, true)
+            let suffix = ", \"result\": ${py_json(result)}}"
+            cache.modern_suffix = .Some(suffix)
+        }
+    } else {
+        if cache.legacy_suffix is .None {
+            let result = tools_list_result(server, cache, false)
+            let suffix = ", \"result\": ${py_json(result)}}"
+            cache.legacy_suffix = .Some(suffix)
+        }
+    }
+    let out = "{\"jsonrpc\": \"2.0\", \"id\": "
+    out.push(py_json(id))
+    if modern {
+        if cache.modern_suffix is .Some(suffix) {
+            out.push(suffix)
+        }
+    } else {
+        if cache.legacy_suffix is .Some(suffix) {
+            out.push(suffix)
+        }
+    }
+    out
 }
 
 priv fn describe(move def: ToolDef) -> std.json.Value {
@@ -2133,6 +2208,7 @@ priv fn confirm(
 
 priv fn prepare_tool_call(
     server: Server,
+    mut cache: ToolCache,
     secret: Vec<u8>,
     params: std.json.Value,
     meta: std.json.Value,
@@ -2140,17 +2216,17 @@ priv fn prepare_tool_call(
     now_sec: i64,
 ) -> Prepared {
     let _ = now_sec
+    ensure_tools_cache(server, mut cache)
     let name_val = obj_get(params, "name") ?? std.json.Value.Null
     let name = match name_val.as_str() { .Some(s) => s.clone(), .None => "" }
-    let enabled = enabled_tools(server)
-    let known = !name.is_empty() && enabled.contains(name)
+    let known = !name.is_empty() && cache.enabled.contains(name)
     if !known {
         let hidden = if !name.is_empty() && is_tool(name) { " It is disabled on this server." } else { "" }
-        let available = std.text.join(enabled, ", ")
+        let available = std.text.join(cache.enabled, ", ")
         let message = "Unknown tool ${py_repr(name_val)}.$hidden Available: $available. Not offered over MCP: $WITHHELD."
         return .Immediate { result: rpc_err(-32602, message) }
     }
-    let def = match find_tool(name) {
+    let def = match find_tool(cache, name) {
         .Some(d) => d
         .None => return .Immediate { result: rpc_err(-32603, "Internal error: missing tool definition") }
     }
@@ -2419,6 +2495,7 @@ priv fn prepare_task_cancel(server: Server, params: std.json.Value) -> Prepared 
 
 priv fn prepare_request(
     server: Server,
+    mut cache: ToolCache,
     secret: Vec<u8>,
     method: str,
     params: std.json.Value,
@@ -2426,17 +2503,8 @@ priv fn prepare_request(
     modern: bool,
     now_sec: i64,
 ) -> Prepared {
-    if method == "tools/list" {
-        let tools: Vec<std.json.Value> = []
-        for def in tool_defs() {
-            if tool_enabled(server, def.name) {
-                tools.push(describe(def.clone()))
-            }
-        }
-        return .Immediate { result: rpc_ok(v_obj([("tools", v_list(tools))])) }
-    }
     if method == "tools/call" {
-        return prepare_tool_call(server, secret, params, meta, modern, now_sec)
+        return prepare_tool_call(server, mut cache, secret, params, meta, modern, now_sec)
     }
     if method == "resources/list" {
         return .Immediate { result: rpc_ok(v_obj([("resources", v_list(resources_list()))])) }
@@ -2515,17 +2583,18 @@ priv fn prepare_request(
 
 priv fn handle_line(
     server: Server,
+    mut cache: ToolCache,
     command: Vec<str>,
     env: Vec<str>,
     secret: Vec<u8>,
     line: str,
     now_ns: u64,
     mut active: Vec<Active>,
-) -> Option<std.json.Value> needs { std.sys.Process, std.sys.Clock } {
+) -> Option<str> needs { std.sys.Process, std.sys.Clock } {
     let _ = now_ns
     if line.trim().is_empty() { return .None }
     let parsed = try { std.json.Value.parse(line)? } catch {
-        std.json.Bad { .. } => return .Some(error_response(std.json.Value.Null, -32700, "Parse error: invalid JSON", .None))
+        std.json.Bad { .. } => return .Some(py_json(error_response(std.json.Value.Null, -32700, "Parse error: invalid JSON", .None)))
     }
     if !(parsed is .Object { .. }) { return .None }
     let jsonrpc = obj_get_str(parsed, "jsonrpc")
@@ -2533,7 +2602,7 @@ priv fn handle_line(
     if !is_str_eq(jsonrpc, "2.0") || method_opt is .None {
         if obj_has(parsed, "id") && !obj_has(parsed, "result") {
             let id = obj_get(parsed, "id") ?? std.json.Value.Null
-            return .Some(error_response(id, -32600, "Invalid Request", .None))
+            return .Some(py_json(error_response(id, -32600, "Invalid Request", .None)))
         }
         return .None
     }
@@ -2545,10 +2614,9 @@ priv fn handle_line(
         return .None
     }
     let id = obj_get(parsed, "id") ?? std.json.Value.Null
-    let key = py_json(id)
     let params_val = obj_get(parsed, "params") ?? v_obj([])
     if !(params_val is .Object { .. }) {
-        return .Some(error_response(id, -32602, "params must be an object", .None))
+        return .Some(py_json(error_response(id, -32602, "params must be an object", .None)))
     }
     let meta_val = match obj_get(params_val, "_meta") {
         .Some(m) => if m is .Object { .. } { m } else { v_obj([]) }
@@ -2562,7 +2630,7 @@ priv fn handle_line(
                 ("supported", v_str_list([PROTOCOL])),
                 ("requested", requested),
             ])
-            return .Some(error_response(id, -32022, "Unsupported protocol version", .Some(data)))
+            return .Some(py_json(error_response(id, -32022, "Unsupported protocol version", .Some(data))))
         }
         let caps = obj_get(meta_val, "${META}clientCapabilities")
         let caps_ok = match caps {
@@ -2570,17 +2638,21 @@ priv fn handle_line(
             .None => false
         }
         if !caps_ok {
-            return .Some(error_response(id, -32602, "_meta.${META}clientCapabilities is required and must be an object", .None))
+            return .Some(py_json(error_response(id, -32602, "_meta.${META}clientCapabilities is required and must be an object", .None)))
         }
     }
+    if method == "tools/list" {
+        return .Some(tools_list_response(server, mut cache, id, modern))
+    }
     let now_sec = std.sys.Clock.wall().ns / 1_000_000_000
-    let prepared = prepare_request(server, secret, method, params_val, meta_val, modern, now_sec)
+    let prepared = prepare_request(server, mut cache, secret, method, params_val, meta_val, modern, now_sec)
     match prepared {
         .Immediate { result } => {
             let final_result = finish_result(server, method, modern, move result)
-            .Some(rpc_result_to_response(id, final_result))
+            .Some(py_json(rpc_result_to_response(id, final_result)))
         }
         .Spawn { plan } => {
+            let key = py_json(id)
             match spawn_child(command, env, plan.argv, plan.stdin) {
                 .Some(child) => {
                     active.push_linear(Active {
@@ -2599,7 +2671,7 @@ priv fn handle_line(
                     })
                     .None
                 }
-                .None => .Some(error_response(id, -32603, "Internal error: cannot start raft", .None)),
+                .None => .Some(py_json(error_response(id, -32603, "Internal error: cannot start raft", .None))),
             }
         }
     }
@@ -3304,6 +3376,7 @@ pub fn serve(out: raft.output.Output, server: Server) -> u8 needs { std.sys.Env,
     }
     defer std.sys.Fs.close_quiet(move fd)
     let active: Vec<Active> = Vec.new_linear()
+    let cache = ToolCache {}
     let stdin_buf = std.bytes.Bytes.new()
     let eof = false
     let running = true
@@ -3336,8 +3409,8 @@ pub fn serve(out: raft.output.Output, server: Server) -> u8 needs { std.sys.Env,
                     }
                     let now_ns = std.sys.Clock.now()
                     for line in lines {
-                        if handle_line(server, command, env, secret, line, now_ns, mut active) is .Some(response) {
-                            send_line(py_json(response))
+                        if handle_line(server, mut cache, command, env, secret, line, now_ns, mut active) is .Some(response) {
+                            send_line(response)
                         }
                     }
                 }
@@ -3348,8 +3421,8 @@ pub fn serve(out: raft.output.Output, server: Server) -> u8 needs { std.sys.Env,
                         let line = std.text.from_utf8_lossy(stdin_buf.view_of())
                         stdin_buf = std.bytes.Bytes.new()
                         let now_ns = std.sys.Clock.now()
-                        if handle_line(server, command, env, secret, line, now_ns, mut active) is .Some(response) {
-                            send_line(py_json(response))
+                        if handle_line(server, mut cache, command, env, secret, line, now_ns, mut active) is .Some(response) {
+                            send_line(response)
                         }
                     }
                 }
@@ -4815,44 +4888,45 @@ pub fn mcp_command(out: raft.output.Output, args: raft.cli.McpArgs) -> u8 needs 
 test "mcp protocol handshake" {
     provide { std.sys.SystemProcess, std.sys.Clock.Fixed } {
         let server = Server {}
+        let cache = ToolCache {}
         let active: Vec<Active> = Vec.new_linear()
-        let init = match handle_line(server, ["raft"], [], [], "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}", 0, mut active) {
-            .Some(v) => v
+        let init = match handle_line(server, mut cache, ["raft"], [], [], "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}", 0, mut active) {
+            .Some(v) => std.json.Value.parse(v) ?? v_obj([])
             .None => v_obj([])
         }
         let init_result = obj_get(init, "result") ?? v_obj([])
         assert obj_get_str(init_result, "protocolVersion") == .Some("2025-06-18")
         assert obj_get_str(obj_get(init_result, "serverInfo") ?? v_obj([]), "name") == .Some("raft")
-        let fallback = match handle_line(server, ["raft"], [], [], "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"1999-01-01\"}}", 0, mut active) {
-            .Some(v) => v
+        let fallback = match handle_line(server, mut cache, ["raft"], [], [], "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"1999-01-01\"}}", 0, mut active) {
+            .Some(v) => std.json.Value.parse(v) ?? v_obj([])
             .None => v_obj([])
         }
         assert obj_get_str(obj_get(fallback, "result") ?? v_obj([]), "protocolVersion") == .Some("2025-11-25")
-        let ping = match handle_line(server, ["raft"], [], [], "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\",\"params\":{}}", 0, mut active) {
-            .Some(v) => v
+        let ping = match handle_line(server, mut cache, ["raft"], [], [], "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\",\"params\":{}}", 0, mut active) {
+            .Some(v) => std.json.Value.parse(v) ?? v_obj([])
             .None => v_obj([])
         }
         assert obj_get(ping, "result") is .Some(_)
         let meta = "{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}"
-        let discover = match handle_line(server, ["raft"], [], [], "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"server/discover\",\"params\":{\"_meta\":$meta}}", 0, mut active) {
-            .Some(v) => v
+        let discover = match handle_line(server, mut cache, ["raft"], [], [], "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"server/discover\",\"params\":{\"_meta\":$meta}}", 0, mut active) {
+            .Some(v) => std.json.Value.parse(v) ?? v_obj([])
             .None => v_obj([])
         }
         let discover_result = obj_get(discover, "result") ?? v_obj([])
         assert obj_get_str(discover_result, "resultType") == .Some("complete")
         assert obj_get_str(discover_result, "cacheScope") == .Some("public")
-        let legacy_discover = match handle_line(server, ["raft"], [], [], "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"server/discover\",\"params\":{}}", 0, mut active) {
-            .Some(v) => v
+        let legacy_discover = match handle_line(server, mut cache, ["raft"], [], [], "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"server/discover\",\"params\":{}}", 0, mut active) {
+            .Some(v) => std.json.Value.parse(v) ?? v_obj([])
             .None => v_obj([])
         }
         assert obj_get_i64(obj_get(legacy_discover, "error") ?? v_obj([]), "code") == .Some(-32601)
-        let bad_version = match handle_line(server, ["raft"], [], [], "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/list\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"1999-01-01\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}", 0, mut active) {
-            .Some(v) => v
+        let bad_version = match handle_line(server, mut cache, ["raft"], [], [], "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/list\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"1999-01-01\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}", 0, mut active) {
+            .Some(v) => std.json.Value.parse(v) ?? v_obj([])
             .None => v_obj([])
         }
         assert obj_get_i64(obj_get(bad_version, "error") ?? v_obj([]), "code") == .Some(-32022)
-        let parse_error = match handle_line(server, ["raft"], [], [], "not json", 0, mut active) {
-            .Some(v) => v
+        let parse_error = match handle_line(server, mut cache, ["raft"], [], [], "not json", 0, mut active) {
+            .Some(v) => std.json.Value.parse(v) ?? v_obj([])
             .None => v_obj([])
         }
         assert obj_get_i64(obj_get(parse_error, "error") ?? v_obj([]), "code") == .Some(-32700)
@@ -4871,7 +4945,8 @@ test "mcp tool filtering and validation" {
         let excluded = Server { exclude_tools: ["raft_run"] }
         assert !tool_enabled(excluded, "raft_run")
         assert tool_enabled(excluded, "raft_list")
-        let def = match find_tool("raft_exec") {
+        let defs = ToolCache { defs: tool_defs() }
+        let def = match find_tool(defs, "raft_exec") {
             .Some(d) => d
             .None => ToolDef { id: .Locations, name: "", title: "", description: "", properties: v_obj([]), required: [] }
         }
@@ -4886,13 +4961,135 @@ test "mcp tool filtering and validation" {
         let wrong = scope_value(Server { location: .Some("lab") }, v_obj([("box", v_str("other:box-1"))]))
         assert wrong is .Err { .. }
         let active: Vec<Active> = Vec.new_linear()
-        let disabled = match handle_line(Server { read_only: true }, ["raft"], [], [], "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"raft_destroy\",\"arguments\":{\"box\":\"lab:box-1\"}}}", 0, mut active) {
-            .Some(v) => v
+        let cache = ToolCache {}
+        let disabled = match handle_line(Server { read_only: true }, mut cache, ["raft"], [], [], "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"raft_destroy\",\"arguments\":{\"box\":\"lab:box-1\"}}}", 0, mut active) {
+            .Some(v) => std.json.Value.parse(v) ?? v_obj([])
             .None => v_obj([])
         }
         let err = obj_get(disabled, "error") ?? v_obj([])
         assert obj_get_i64(err, "code") == .Some(-32602)
         assert (obj_get_str(err, "message") ?? "").contains("disabled on this server")
+        std.Vec.drain_with(move active, drop_active)
+    }
+}
+
+test "mcp tools list cache matches encoded responses" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Fixed } {
+        let server = Server {}
+        let cache = ToolCache {}
+        let active: Vec<Active> = Vec.new_linear()
+        let ids: Vec<std.json.Value> = [v_u64(7), v_str("req-1"), std.json.Value.Null]
+        let expected_result = ""
+        for id in ids {
+            let line = py_json(v_obj([
+                ("jsonrpc", v_str("2.0")),
+                ("id", id.clone()),
+                ("method", v_str("tools/list")),
+                ("params", v_obj([])),
+            ]))
+            let response = match handle_line(server, mut cache, ["raft"], [], [], line, 0, mut active) {
+                .Some(text) => text
+                .None => ""
+            }
+            let parsed = std.json.Value.parse(response) ?? v_obj([])
+            let result = obj_get(parsed, "result") ?? v_obj([])
+            let tools = obj_get(result, "tools") ?? v_obj([])
+            assert tools.len() == 26
+            let expected = py_json(v_obj([
+                ("jsonrpc", v_str("2.0")),
+                ("id", id.clone()),
+                ("result", result.clone()),
+            ]))
+            assert response == expected
+            let result_text = py_json(result)
+            if expected_result.is_empty() {
+                expected_result = result_text
+            } else {
+                assert result_text == expected_result
+            }
+        }
+        let meta = v_obj([
+            ("io.modelcontextprotocol/protocolVersion", v_str("2026-07-28")),
+            ("io.modelcontextprotocol/clientCapabilities", v_obj([])),
+        ])
+        let modern_line = py_json(v_obj([
+            ("jsonrpc", v_str("2.0")),
+            ("id", v_u64(9)),
+            ("method", v_str("tools/list")),
+            ("params", v_obj([("_meta", meta)])),
+        ]))
+        let modern_response = match handle_line(server, mut cache, ["raft"], [], [], modern_line, 0, mut active) {
+            .Some(text) => text
+            .None => ""
+        }
+        let modern_parsed = std.json.Value.parse(modern_response) ?? v_obj([])
+        let modern_result = obj_get(modern_parsed, "result") ?? v_obj([])
+        assert obj_get_str(modern_result, "resultType") == .Some("complete")
+        assert obj_get_str(modern_result, "cacheScope") == .Some("public")
+        assert obj_get_i64(modern_result, "ttlMs") == .Some(3_600_000)
+        let modern_expected = py_json(v_obj([
+            ("jsonrpc", v_str("2.0")),
+            ("id", v_u64(9)),
+            ("result", modern_result.clone()),
+        ]))
+        assert modern_response == modern_expected
+        let read_only = Server { read_only: true }
+        let ro_response = match handle_line(read_only, mut cache, ["raft"], [], [], "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}", 0, mut active) {
+            .Some(text) => text
+            .None => ""
+        }
+        let ro_parsed = std.json.Value.parse(ro_response) ?? v_obj([])
+        let ro_tools = obj_get(obj_get(ro_parsed, "result") ?? v_obj([]), "tools") ?? v_obj([])
+        assert ro_tools.len() == 10
+        let ro_names: Vec<str> = []
+        for i in 0..ro_tools.len() {
+            let tool = ro_tools.at(i) ?? v_obj([])
+            ro_names.push(obj_get_str(tool, "name") ?? "")
+        }
+        assert ro_names.contains("raft_list") && !ro_names.contains("raft_destroy")
+        let chosen = Server { tools: ["raft_list", "raft_info"] }
+        let chosen_response = match handle_line(chosen, mut cache, ["raft"], [], [], "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}", 0, mut active) {
+            .Some(text) => text
+            .None => ""
+        }
+        let chosen_parsed = std.json.Value.parse(chosen_response) ?? v_obj([])
+        let chosen_tools = obj_get(obj_get(chosen_parsed, "result") ?? v_obj([]), "tools") ?? v_obj([])
+        assert chosen_tools.len() == 2
+        let chosen_names: Vec<str> = []
+        for i in 0..chosen_tools.len() {
+            let tool = chosen_tools.at(i) ?? v_obj([])
+            chosen_names.push(obj_get_str(tool, "name") ?? "")
+        }
+        assert std.text.join(chosen_names, ",") == "raft_list,raft_info"
+        let excluded = Server { exclude_tools: ["raft_run"] }
+        let excluded_response = match handle_line(excluded, mut cache, ["raft"], [], [], "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\",\"params\":{}}", 0, mut active) {
+            .Some(text) => text
+            .None => ""
+        }
+        let excluded_parsed = std.json.Value.parse(excluded_response) ?? v_obj([])
+        let excluded_tools = obj_get(obj_get(excluded_parsed, "result") ?? v_obj([]), "tools") ?? v_obj([])
+        assert excluded_tools.len() == 25
+        let excluded_names: Vec<str> = []
+        for i in 0..excluded_tools.len() {
+            let tool = excluded_tools.at(i) ?? v_obj([])
+            excluded_names.push(obj_get_str(tool, "name") ?? "")
+        }
+        assert excluded_names.contains("raft_list") && !excluded_names.contains("raft_run")
+        let confirm = Server { confirm_destructive: true }
+        let confirm_response = match handle_line(confirm, mut cache, ["raft"], [], [], "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/list\",\"params\":{}}", 0, mut active) {
+            .Some(text) => text
+            .None => ""
+        }
+        let confirm_parsed = std.json.Value.parse(confirm_response) ?? v_obj([])
+        let confirm_tools = obj_get(obj_get(confirm_parsed, "result") ?? v_obj([]), "tools") ?? v_obj([])
+        assert confirm_tools.len() == 26
+        let defs = ToolCache { defs: tool_defs() }
+        let found = match find_tool(defs, "raft_exec") {
+            .Some(d) => d
+            .None => ToolDef { id: .Locations, name: "", title: "", description: "", properties: v_obj([]), required: [] }
+        }
+        assert found.name == "raft_exec" && found.id is .Exec
+        assert find_tool(defs, "raft_missing") is .None
         std.Vec.drain_with(move active, drop_active)
     }
 }
@@ -6176,7 +6373,8 @@ test "mcp toml edge cases" {
 }
 
 test "mcp confirmation state and answers" {
-    let def = match find_tool("raft_destroy") {
+    let defs = ToolCache { defs: tool_defs() }
+    let def = match find_tool(defs, "raft_destroy") {
         .Some(d) => d
         .None => ToolDef { id: .Locations, name: "", title: "", description: "", properties: v_obj([]), required: [] }
     }
@@ -6295,7 +6493,8 @@ test "mcp confirmation spawns child" {
             ("params", params),
         ]))
         let active: Vec<Active> = Vec.new_linear()
-        let immediate = handle_line(Server { confirm_destructive: true }, [script.clone()], ["RAFT_NO_UPDATE_CHECK=1"], secret, line, 0, mut active)
+        let cache = ToolCache {}
+        let immediate = handle_line(Server { confirm_destructive: true }, mut cache, [script.clone()], ["RAFT_NO_UPDATE_CHECK=1"], secret, line, 0, mut active)
         assert immediate is .None
         assert active.len_linear() == 1
         let running = true
@@ -6368,8 +6567,9 @@ test "mcp cancellation kills child" {
         std.sys.Fs.close_quiet(move fd)
         assert wrote
         let active: Vec<Active> = Vec.new_linear()
+        let cache = ToolCache {}
         let line = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"raft_locations\",\"arguments\":{}}}"
-        let immediate = handle_line(Server {}, [script.clone()], ["RAFT_NO_UPDATE_CHECK=1"], [], line, 0, mut active)
+        let immediate = handle_line(Server {}, mut cache, [script.clone()], ["RAFT_NO_UPDATE_CHECK=1"], [], line, 0, mut active)
         assert immediate is .None
         assert active.len_linear() == 1
         cancel_request(mut active, .Some(v_obj([("requestId", v_u64(1))])))
@@ -6609,7 +6809,8 @@ test "mcp completion edge cases" {
 }
 
 test "mcp schema matching" {
-    let list_def = match find_tool("raft_list") {
+    let defs = ToolCache { defs: tool_defs() }
+    let list_def = match find_tool(defs, "raft_list") {
         .Some(d) => d
         .None => ToolDef { id: .Locations, name: "", title: "", description: "", properties: v_obj([]), required: [] }
     }
@@ -6623,7 +6824,7 @@ test "mcp schema matching" {
     assert !matches(loc_schema, v_str("é"))
     assert !matches(loc_schema, v_str("a b"))
     assert !matches(loc_schema, v_str("a:b"))
-    let info_def = match find_tool("raft_info") {
+    let info_def = match find_tool(defs, "raft_info") {
         .Some(d) => d
         .None => ToolDef { id: .Locations, name: "", title: "", description: "", properties: v_obj([]), required: [] }
     }
@@ -6636,7 +6837,7 @@ test "mcp schema matching" {
     assert !matches(box_schema, v_str("-lab:box"))
     assert matches(box_schema, v_str("lab:é"))
     assert matches(box_schema, v_str("lab:box\r"))
-    let snap_def = match find_tool("raft_snapshot") {
+    let snap_def = match find_tool(defs, "raft_snapshot") {
         .Some(d) => d
         .None => ToolDef { id: .Locations, name: "", title: "", description: "", properties: v_obj([]), required: [] }
     }
@@ -6649,7 +6850,7 @@ test "mcp schema matching" {
     assert !matches(snap_schema, v_str("a.b"))
     assert !matches(snap_schema, v_str("a b"))
     assert !matches(snap_schema, v_str("é"))
-    let job_def = match find_tool("raft_job_status") {
+    let job_def = match find_tool(defs, "raft_job_status") {
         .Some(d) => d
         .None => ToolDef { id: .Locations, name: "", title: "", description: "", properties: v_obj([]), required: [] }
     }
@@ -6663,7 +6864,7 @@ test "mcp schema matching" {
     assert matches(job_schema, v_str("x"))
     assert matches(job_schema, v_str("é"))
     assert matches(job_schema, v_str("x-y"))
-    let new_def = match find_tool("raft_new") {
+    let new_def = match find_tool(defs, "raft_new") {
         .Some(d) => d
         .None => ToolDef { id: .Locations, name: "", title: "", description: "", properties: v_obj([]), required: [] }
     }
@@ -6704,7 +6905,7 @@ test "mcp schema matching" {
     assert !matches(from_schema, v_str("lab:box/snap\n"))
     assert !matches(from_schema, v_str("lab:box/a b"))
     assert matches(from_schema, v_str("lab:box/snap_1"))
-    let run_def = match find_tool("raft_run") {
+    let run_def = match find_tool(defs, "raft_run") {
         .Some(d) => d
         .None => ToolDef { id: .Locations, name: "", title: "", description: "", properties: v_obj([]), required: [] }
     }
