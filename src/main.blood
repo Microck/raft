@@ -1,11 +1,62 @@
 /// Raft CLI entry point and command dispatch.
 namespace raft
 
+enum Notice {
+    None
+    Child { child: std.sys.IoChild }
+}
+
 priv fn error_code(e: raft.core.RaftError) -> str {
     match e {
         .Usage { .. } => "usage",
         .Operation { .. } => "operation",
     }
+}
+
+priv fn report_error(out: raft.output.Output, e: raft.core.RaftError) needs { std.sys.Stdio } {
+    let (prog, usage, message) = raft.cli.usage_error_parts(e)
+    if !prog.is_empty() {
+        if out.json {
+            raft.output.error(out, "usage", message)
+        } else {
+            let text = "${usage}${prog}: error: ${message}\n"
+            let _ = try {
+                std.sys.Stdio.write_err_bytes(text)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        }
+    } else {
+        raft.output.error(out, error_code(e), message)
+    }
+}
+
+priv fn complete_dispatch(out: raft.output.Output, words: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    let actual: Vec<str> = []
+    if words.len() > 0 && words[0] == "--" {
+        for i in 1..words.len() {
+            actual.push(words[i].clone())
+        }
+    } else {
+        for word in words {
+            actual.push(word.clone())
+        }
+    }
+    let candidates = raft.cli.complete(actual)
+    let text = ""
+    for i in 0..candidates.len() {
+        if i > 0 { text.push("\n") }
+        text.push(candidates[i].clone())
+    }
+    text.push("\n")
+    let _ = try {
+        raft.output.stdout_text(out, text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    0
 }
 
 pub fn dispatch(out: raft.output.Output, command: raft.cli.Command) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { raft.core.RaftError } {
@@ -37,23 +88,13 @@ pub fn dispatch(out: raft.output.Output, command: raft.cli.Command) -> u8 needs 
             }
             0
         }
-        .Complete { words } => {
-            for candidate in raft.cli.complete(words) {
-                let _ = try {
-                    raft.output.print_line(out, candidate)?
-                    true
-                } catch {
-                    std.sys.IoError { .. } => false,
-                }
-            }
-            0
-        }
+        .Complete { words } => complete_dispatch(out, words),
         .New { args } => raft.lifecycle.new(out, args)?,
         .Run { args } => raft.run.run(out, args)?,
         .Locations => raft.config.locations(out)?,
         .Mcp { args } => raft.mcp.mcp_command(out, args)?,
         .Config { args } => {
-            let location = args.location.clone()
+            let location = args.location
             match args.action {
                 .Show => raft.config.config_report(out, location)?,
                 .Set { key, value } => {
@@ -71,7 +112,7 @@ pub fn dispatch(out: raft.output.Output, command: raft.cli.Command) -> u8 needs 
             0
         }
         .Note { args } => {
-            let target = args.target.clone()
+            let target = args.target
             let text = args.text.clone()
             let _ = raft.config.box_note(args)?
             raft.config.set_note(target, text)?
@@ -111,26 +152,557 @@ pub fn dispatch(out: raft.output.Output, command: raft.cli.Command) -> u8 needs 
     }
 }
 
+priv fn creation_location(location: Option<str>, template: Option<str>) -> (str, raft.core.LocationEntry) needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+    let chosen = location.clone()
+    if template is .Some(text) {
+        let slash = text.find("/") ?? std.u64.MAX
+        if slash == std.u64.MAX || slash + 1 >= text.len() {
+            fail .Operation { message: "Use --from LOCATION:BOX/SNAPSHOT" }
+        }
+        let handle = text[0..slash].clone()
+        let snapshot = text[slash + 1..].clone()
+        if snapshot.is_empty() {
+            fail .Operation { message: "Use --from LOCATION:BOX/SNAPSHOT" }
+        }
+        let source = raft.core.parse_handle(handle)?
+        let source_entry = raft.config.settings(source.location)?
+        if !source_entry.is_plugin() && !raft.core.is_box_name(source.name) {
+            fail .Operation { message: "Use the location-qualified handle returned by new" }
+        }
+        if chosen is .Some(name) && name != source.location {
+            fail .Operation { message: "Snapshot templates must stay on their source location" }
+        }
+        chosen = .Some(source.location.clone())
+    }
+    let resolved = if chosen is .Some(name) {
+        name.clone()
+    } else {
+        let configured = raft.config.configured_defaults()?
+        let entries = raft.config.configuration()?
+        raft.config.default_location(configured, entries)?
+    }
+    let entry = raft.config.settings(resolved)?
+    (resolved, entry)
+}
+
+priv fn new_dispatch(out: raft.output.Output, args: raft.cli.NewArgs, ns: raft.cli.Namespace) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { raft.core.RaftError } {
+    let (location, entry) = creation_location(args.location, args.template)?
+    if entry.is_plugin() {
+        let note_args = raft.cli.NoteArgs { target: "", text: .None, clear: false, purpose: args.purpose.clone(), owner: args.owner.clone(), next: args.next.clone() }
+        let _ = raft.config.box_note(note_args)?
+        let configured = raft.config.configured_defaults()?
+        let args_json = raft.cli.plugin_new_args_json(ns, location, configured)
+        if !entry.note.is_empty() {
+            let _ = try {
+                raft.output.stderr_text(out, "${location} note: ${entry.note}\n")?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        }
+        return raft.plugins.run(location, entry, "new", args_json, args.vm)?
+    }
+    raft.lifecycle.new(out, args)?
+}
+
+priv fn recover_dispatch(out: raft.output.Output, args: raft.cli.RecoverArgs, ns: raft.cli.Namespace) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { raft.core.RaftError } {
+    let (location, entry) = creation_location(.Some(args.location.clone()), .None)?
+    if entry.is_plugin() {
+        let note_args = raft.cli.NoteArgs { target: "", text: .None, clear: false, purpose: args.purpose.clone(), owner: args.owner.clone(), next: args.next.clone() }
+        let _ = raft.config.box_note(note_args)?
+        let args_json = raft.cli.plugin_args_json(ns, location)
+        return raft.plugins.run(location, entry, "recover", args_json, false)?
+    }
+    raft.lifecycle.recover(out, args)?
+}
+
+priv fn policy_dispatch(out: raft.output.Output, args: raft.cli.PolicyArgs, ns: raft.cli.Namespace) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
+    let entry = raft.config.settings(args.location)?
+    if entry.is_plugin() {
+        let args_json = raft.cli.plugin_args_json(ns, args.location)
+        return raft.plugins.run(args.location, entry, "policy", args_json, false)?
+    }
+    raft.config.change_policy(args)?
+    0
+}
+
+priv fn note_dispatch(out: raft.output.Output, args: raft.cli.NoteArgs, ns: raft.cli.Namespace) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
+    let fields = raft.config.box_note(args)?
+    let target = args.target
+    if !target.contains(":") {
+        if fields is .Some(_) {
+            fail .Operation { message: "--purpose, --owner and --next describe boxes; pass a box handle" }
+        }
+        if args.clear == (args.text is .Some(_)) {
+            fail .Operation { message: "Give the location note TEXT or --clear" }
+        }
+        let text: Option<str> = if args.clear { .None } else { args.text.clone() }
+        raft.config.set_note(target, text)?
+        return 0
+    }
+    if args.text is .Some(_) {
+        fail .Operation { message: "Describe boxes with --purpose, --owner and --next" }
+    }
+    if args.clear == (fields is .Some(_)) {
+        fail .Operation { message: "Give --purpose (with optional --owner and --next) or --clear" }
+    }
+    let box = raft.core.parse_handle(target)?
+    let entry = raft.config.settings(box.location)?
+    if entry.is_plugin() {
+        let args_json = raft.cli.plugin_args_json(ns, box.location)
+        return raft.plugins.run(box.location, entry, "note", args_json, false)?
+    }
+    let text: Option<str> = if args.clear { .None } else { args.text.clone() }
+    raft.config.set_note(target, text)?
+    0
+}
+
+priv fn logs_dispatch(out: raft.output.Output, action: str, handle: str, job: str, ns: raft.cli.Namespace) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { raft.core.RaftError } {
+    let box = raft.core.parse_handle(handle)?
+    let entry = raft.config.settings(box.location)?
+    if entry.is_plugin() {
+        let args_json = raft.cli.plugin_args_json(ns, box.location)
+        return raft.plugins.run(box.location, entry, action, args_json, false)?
+    }
+    if action == "logs" { return raft.jobs.logs(out, handle, job)? }
+    if action == "status" { return raft.jobs.status(out, handle, job)? }
+    raft.jobs.cancel(out, handle, job)?
+}
+
+priv fn box_dispatch(out: raft.output.Output, action: str, handle: str, ns: raft.cli.Namespace) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
+    let box = raft.core.parse_handle(handle)?
+    let entry = raft.config.settings(box.location)?
+    if entry.is_plugin() {
+        let args_json = raft.cli.plugin_args_json(ns, box.location)
+        return raft.plugins.run(box.location, entry, action, args_json, false)?
+    }
+    if action == "info" { return raft.lifecycle.info(out, handle)? }
+    if action == "stop" { return raft.lifecycle.stop(out, handle)? }
+    if action == "destroy" { return raft.lifecycle.destroy(out, handle)? }
+    if action == "ssh" { return raft.lifecycle.ssh(out, handle)? }
+    raft.lifecycle.usage(out, handle)?
+}
+
+priv fn resume_dispatch(out: raft.output.Output, args: raft.cli.ResumeArgs, ns: raft.cli.Namespace) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
+    let box = raft.core.parse_handle(args.handle)?
+    let entry = raft.config.settings(box.location)?
+    if entry.is_plugin() {
+        let args_json = raft.cli.plugin_args_json(ns, box.location)
+        return raft.plugins.run(box.location, entry, "resume", args_json, false)?
+    }
+    raft.lifecycle.resume(out, args)?
+}
+
+priv fn extend_dispatch(out: raft.output.Output, handle: str, ttl: u64, ns: raft.cli.Namespace) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
+    let box = raft.core.parse_handle(handle)?
+    let entry = raft.config.settings(box.location)?
+    if entry.is_plugin() {
+        let args_json = raft.cli.plugin_args_json(ns, box.location)
+        return raft.plugins.run(box.location, entry, "extend", args_json, false)?
+    }
+    raft.lifecycle.extend(out, handle, ttl)?
+}
+
+priv fn exec_dispatch(out: raft.output.Output, args: raft.cli.ExecArgs, ns: raft.cli.Namespace) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
+    let box = raft.core.parse_handle(args.handle)?
+    let entry = raft.config.settings(box.location)?
+    if entry.is_plugin() {
+        let args_json = raft.cli.plugin_args_json(ns, box.location)
+        return raft.plugins.run(box.location, entry, "exec", args_json, false)?
+    }
+    raft.lifecycle.exec(out, args)?
+}
+
+priv fn sync_dispatch(out: raft.output.Output, args: raft.cli.SyncArgs, ns: raft.cli.Namespace) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
+    let box = raft.core.parse_handle(args.handle)?
+    let entry = raft.config.settings(box.location)?
+    if entry.is_plugin() {
+        let args_json = raft.cli.plugin_args_json(ns, box.location)
+        return raft.plugins.run(box.location, entry, "sync", args_json, false)?
+    }
+    raft.files.sync(out, args)?
+}
+
+priv fn transfer_dispatch(out: raft.output.Output, action: str, args: raft.cli.TransferArgs, ns: raft.cli.Namespace) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
+    let box = raft.core.parse_handle(args.handle)?
+    let entry = raft.config.settings(box.location)?
+    if entry.is_plugin() {
+        let args_json = raft.cli.plugin_args_json(ns, box.location)
+        return raft.plugins.run(box.location, entry, action, args_json, false)?
+    }
+    if action == "upload" { return raft.files.upload(out, args)? }
+    raft.files.download(out, args)?
+}
+
+priv fn snapshot_dispatch(out: raft.output.Output, action: str, handle: str, name: str, ns: raft.cli.Namespace) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
+    let box = raft.core.parse_handle(handle)?
+    let entry = raft.config.settings(box.location)?
+    if entry.is_plugin() {
+        let args_json = raft.cli.plugin_args_json(ns, box.location)
+        return raft.plugins.run(box.location, entry, action, args_json, false)?
+    }
+    if action == "snapshot" { return raft.lifecycle.snapshot(out, handle, name)? }
+    if action == "snapshot-delete" { return raft.lifecycle.snapshot_delete(out, handle, name)? }
+    raft.lifecycle.restore(out, handle, name)?
+}
+
+priv fn snapshots_dispatch(out: raft.output.Output, handle: str, ns: raft.cli.Namespace) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
+    let box = raft.core.parse_handle(handle)?
+    let entry = raft.config.settings(box.location)?
+    if entry.is_plugin() {
+        let args_json = raft.cli.plugin_args_json(ns, box.location)
+        return raft.plugins.run(box.location, entry, "snapshots", args_json, false)?
+    }
+    raft.lifecycle.snapshots(out, handle)?
+}
+
+priv fn fork_dispatch(out: raft.output.Output, args: raft.cli.ForkArgs, ns: raft.cli.Namespace) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
+    let note_args = raft.cli.NoteArgs { target: "", text: .None, clear: false, purpose: args.purpose.clone(), owner: args.owner.clone(), next: args.next.clone() }
+    let _ = raft.config.box_note(note_args)?
+    let box = raft.core.parse_handle(args.handle)?
+    let entry = raft.config.settings(box.location)?
+    if entry.is_plugin() {
+        let args_json = raft.cli.plugin_args_json(ns, box.location)
+        return raft.plugins.run(box.location, entry, "fork", args_json, false)?
+    }
+    raft.lifecycle.fork(out, args)?
+}
+
+priv fn forward_dispatch(out: raft.output.Output, args: raft.cli.ForwardArgs, ns: raft.cli.Namespace) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
+    let box = raft.core.parse_handle(args.handle)?
+    let entry = raft.config.settings(box.location)?
+    if entry.is_plugin() {
+        let args_json = raft.cli.plugin_args_json(ns, box.location)
+        return raft.plugins.run(box.location, entry, "forward", args_json, false)?
+    }
+    raft.lifecycle.forward(out, args)?
+}
+
+priv fn desktop_dispatch(out: raft.output.Output, args: raft.cli.DesktopArgs, ns: raft.cli.Namespace) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
+    let box = raft.core.parse_handle(args.handle)?
+    let entry = raft.config.settings(box.location)?
+    if entry.is_plugin() {
+        let args_json = raft.cli.plugin_args_json(ns, box.location)
+        return raft.plugins.run(box.location, entry, "desktop", args_json, false)?
+    }
+    raft.lifecycle.desktop(out, args)?
+}
+
+priv fn backup_dispatch(out: raft.output.Output, handle: str, destination: str, ns: raft.cli.Namespace) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
+    let box = raft.core.parse_handle(handle)?
+    let entry = raft.config.settings(box.location)?
+    if entry.is_plugin() {
+        let args_json = raft.cli.plugin_args_json(ns, box.location)
+        return raft.plugins.run(box.location, entry, "backup", args_json, false)?
+    }
+    raft.lifecycle.backup(out, handle, destination)?
+}
+
+/// Dispatch a parsed command, applying JSON-mode guards and plugin routing.
+pub fn dispatch_parsed(out: raft.output.Output, parsed: raft.cli.Parsed) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { raft.core.RaftError } {
+    let command = parsed.command
+    if parsed.json {
+        match command {
+            .Ssh { .. } | .Forward { .. } | .Desktop { .. } => fail .Operation { message: "JSON mode does not support interactive shells or foreground tunnels" },
+            .Mcp { args } => {
+                if args.action is .Serve {
+                    fail .Operation { message: "The MCP server owns stdout; run raft mcp without --json" }
+                }
+            }
+            _ => {}
+        }
+    }
+    match command {
+        .New { args } => new_dispatch(out, args, parsed.ns)?,
+        .Recover { args } => recover_dispatch(out, args, parsed.ns)?,
+        .Policy { args } => policy_dispatch(out, args, parsed.ns)?,
+        .Note { args } => note_dispatch(out, args, parsed.ns)?,
+        .Logs { handle, job } => logs_dispatch(out, "logs", handle, job, parsed.ns)?,
+        .Status { handle, job } => logs_dispatch(out, "status", handle, job, parsed.ns)?,
+        .Cancel { handle, job } => logs_dispatch(out, "cancel", handle, job, parsed.ns)?,
+        .Info { handle } => box_dispatch(out, "info", handle, parsed.ns)?,
+        .Stop { handle } => box_dispatch(out, "stop", handle, parsed.ns)?,
+        .Destroy { handle } => box_dispatch(out, "destroy", handle, parsed.ns)?,
+        .Ssh { handle } => box_dispatch(out, "ssh", handle, parsed.ns)?,
+        .Usage { handle } => box_dispatch(out, "usage", handle, parsed.ns)?,
+        .Resume { args } => resume_dispatch(out, args, parsed.ns)?,
+        .Extend { handle, ttl } => extend_dispatch(out, handle, ttl, parsed.ns)?,
+        .Exec { args } => exec_dispatch(out, args, parsed.ns)?,
+        .Sync { args } => sync_dispatch(out, args, parsed.ns)?,
+        .Upload { args } => transfer_dispatch(out, "upload", args, parsed.ns)?,
+        .Download { args } => transfer_dispatch(out, "download", args, parsed.ns)?,
+        .Snapshot { handle, name } => snapshot_dispatch(out, "snapshot", handle, name, parsed.ns)?,
+        .Snapshots { handle } => snapshots_dispatch(out, handle, parsed.ns)?,
+        .SnapshotDelete { handle, name } => snapshot_dispatch(out, "snapshot-delete", handle, name, parsed.ns)?,
+        .Restore { handle, name } => snapshot_dispatch(out, "restore", handle, name, parsed.ns)?,
+        .Fork { args } => fork_dispatch(out, args, parsed.ns)?,
+        .Forward { args } => forward_dispatch(out, args, parsed.ns)?,
+        .Desktop { args } => desktop_dispatch(out, args, parsed.ns)?,
+        .Backup { handle, destination } => backup_dispatch(out, handle, destination, parsed.ns)?,
+        other => dispatch(out, other)?,
+    }
+}
+
+priv fn update_cache_fresh() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let path = raft.host.update_cache_path()
+    let text = try {
+        raft.host.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+        std.Malformed { .. } => return false,
+    }
+    let checked: Option<f64> = try {
+        let cur = std.json.Cursor.new(text)
+        if cur.kind()? is .Object {
+            // continue
+        } else {
+            return false
+        }
+        let found: Option<f64> = .None
+        while cur.next_field()? is .Some(f) {
+            if f.key_str()? == "checkedAt" {
+                found = .Some(f.value.as_f64()?)
+            } else {
+                let value = f.value
+                value.skip_value()?
+            }
+        }
+        found
+    } catch {
+        std.json.Bad { .. } => return false,
+    }
+    let value = match checked {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let now = std.sys.Clock.wall().ns.to_f64() / 1_000_000_000.0
+    let delta = now - value
+    delta >= 0.0 && delta < 86400.0
+}
+
+priv fn start_update_check() -> Notice needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if update_cache_fresh() { return .None }
+    raft.update.save_update_check()
+    let argv: Vec<str> = [
+        "curl", "-fsSL", "--max-time", "2",
+        "-H", "User-Agent: ${raft.core.USER_AGENT}",
+        "-H", "Accept: application/vnd.github+json",
+        "${raft.core.RELEASES_API}/latest",
+    ]
+    let cmd = std.sys.command(argv[0])
+    for i in 1..argv.len() {
+        std.sys.arg(mut cmd, argv[i])
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: false,
+        reset_sigpipe: false,
+    }
+    let child = try {
+        std.sys.spawn_io(cmd, opts)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    .Child { child }
+}
+
+priv fn finish_update_check(move notice: Notice, out: raft.output.Output, code: u8) needs { std.sys.Process, std.sys.Stdio } {
+    match notice {
+        .None => {}
+        .Child { child } => {
+            if code == 130 {
+                child.abort()
+                return
+            }
+            child.close_stdin()
+            let exit = try {
+                child.wait_within(2_000_000_000)?
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            if exit is .None {
+                child.abort()
+                return
+            }
+            let out_bytes = std.bytes.Bytes.new()
+            let _ = try {
+                while child.read_stdout_some(mut out_bytes)? > 0 {}
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            child.abort()
+            let text = std.bytes.to_str(out_bytes.into_vec()) ?? ""
+            let release = try {
+                raft.update.parse_release(text)?
+            } catch {
+                raft.core.RaftError.Usage { .. } => return,
+                raft.core.RaftError.Operation { .. } => return,
+            }
+            let newer = try {
+                raft.core.parse_version(release.version)?
+            } catch {
+                raft.core.RaftError.Usage { .. } => return,
+                raft.core.RaftError.Operation { .. } => return,
+            }
+            let current = try {
+                raft.core.parse_version(raft.core.VERSION)?
+            } catch {
+                raft.core.RaftError.Usage { .. } => return,
+                raft.core.RaftError.Operation { .. } => return,
+            }
+            if newer > current {
+                let message = raft.update.update_message(release.version)
+                let _ = try {
+                    raft.output.stderr_text(out, "${message}\n")?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+            }
+        }
+    }
+}
+
+priv fn env_disabled() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("RAFT_NO_UPDATE_CHECK") {
+        .Some(v) => !v.is_empty(),
+        .None => false,
+    }
+}
+
+priv fn notice_suppressed(action: str) -> bool {
+    action.is_empty() || action == "completions" || action == "_complete" || action == "mcp" || action == "self-update"
+}
+
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
     let args = std.os.args()
+    let json_mode = raft.cli.root_json_requested(args)
+    let out = raft.output.Output { json: json_mode }
     let parsed = try {
         raft.cli.parse(args)?
     } catch {
         e => {
-            let out = raft.output.Output { json: false }
-            raft.output.error(out, error_code(e), e.message())
+            report_error(out, e)
+            raft.output.finish(out, e.code())
             return e.code()
         }
     }
-    let out = raft.output.Output { json: parsed.json }
+    let action = raft.cli.action_name(parsed.ns)
+    let notice = if json_mode || notice_suppressed(action) || env_disabled() {
+        Notice.None
+    } else {
+        start_update_check()
+    }
     let code = try {
-        dispatch(out, parsed.command)?
+        dispatch_parsed(out, parsed)?
     } catch {
         e => {
-            raft.output.error(out, error_code(e), e.message())
+            report_error(out, e)
             e.code()
         }
     }
+    finish_update_check(notice, out, code)
     raft.output.finish(out, code)
     code
+}
+
+test "usage error formatting" {
+    provide { std.sys.Stdio.Capture } {
+        let out = raft.output.Output { json: false }
+        let err = raft.cli.usage_error("raft new", "usage: raft new\n", "bad")
+        report_error(out, err)
+        assert std.sys.Stdio.Capture.stderr_text()? == "usage: raft new\nraft new: error: bad\n"
+        let out_json = raft.output.Output { json: true }
+        report_error(out_json, err)
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"type\": \"error\", \"code\": \"usage\", \"message\": \"bad\"}\n"
+    }
+}
+
+test "json mode guards" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        let out = raft.output.Output { json: true }
+        let ssh = raft.cli.parse(["--json", "ssh", "box"])?
+        let failed = try {
+            let _ = dispatch_parsed(out, ssh)?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message == "JSON mode does not support interactive shells or foreground tunnels",
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert failed
+        let mcp = raft.cli.parse(["--json", "mcp"])?
+        let mcp_failed = try {
+            let _ = dispatch_parsed(out, mcp)?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message == "The MCP server owns stdout; run raft mcp without --json",
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert mcp_failed
+    }
+}
+
+test "plugin routing passes namespace" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        let dir = std.test.TempDir.new_in("/tmp", "raft-main-")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        std.sys.Env.Test.set("HOME", root)
+        std.sys.Fs.make_dir_all("${root}/.config/raft")?
+        let request_path = "${root}/request.json"
+        let script_path = "${root}/plugin.sh"
+        let script = "#!/bin/sh\nif [ \"$$1\" = \"describe\" ]; then\n  printf '%s\\n' '{\"protocol\":1,\"commands\":[\"new\",\"note\"],\"vm\":true}'\n  exit 0\nfi\nprintf '%s' \"$$RAFT_PLUGIN_REQUEST\" > \"${request_path}\"\nexit 0\n"
+        std.sys.Fs.write(script_path, std.bytes.of_str(script))?
+        std.sys.Fs.write("${root}/.config/raft/incus.json", std.bytes.of_str("{\"cloud\":{\"plugin\":[\"sh\",\"${script_path}\"],\"note\":\"cloud guidance\"}}"))?
+        let out = raft.output.Output { json: false }
+        let parsed = raft.cli.parse(["new", "--location", "cloud", "--ttl", "900", "--cpu", "2.0", "--vm", "--purpose", "p"])?
+        assert dispatch_parsed(out, parsed)? == 0
+        let text = std.sys.Fs.read_text(request_path)?
+        assert text.contains("\"action\": \"new\"")
+        assert text.contains("\"location\": \"cloud\"")
+        assert text.contains("\"ttl\": 900")
+        assert text.contains("\"cpu\": 2")
+        assert text.contains("\"vm\": true")
+        assert text.contains("\"purpose\": \"p\"")
+        assert std.sys.Stdio.Capture.stderr_text()? == "cloud note: cloud guidance\n"
+        let note = raft.cli.parse(["note", "cloud:rf-0123456789abcdef", "--clear"])?
+        assert dispatch_parsed(out, note)? == 0
+        let note_text = std.sys.Fs.read_text(request_path)?
+        assert note_text.contains("\"action\": \"note\"")
+        assert note_text.contains("\"location\": \"cloud\"")
+        assert note_text.contains("\"clear\": true")
+        assert note_text.contains("\"target\": \"cloud:rf-0123456789abcdef\"")
+    }
+}
+
+test "update cache freshness" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Fs.make_dir_all("/home/tester/.cache/raft")?
+        std.sys.Fs.write("/home/tester/.cache/raft/update.json", std.bytes.of_str("{\"checkedAt\": 0}"))?
+        assert update_cache_fresh()
+        std.sys.Fs.write("/home/tester/.cache/raft/update.json", std.bytes.of_str("{\"checkedAt\": -1000}"))?
+        assert update_cache_fresh()
+        std.sys.Fs.write("/home/tester/.cache/raft/update.json", std.bytes.of_str("{\"checkedAt\": -100000}"))?
+        assert !update_cache_fresh()
+        std.sys.Fs.write("/home/tester/.cache/raft/update.json", std.bytes.of_str("{\"checkedAt\": 100000}"))?
+        assert !update_cache_fresh()
+        std.sys.Fs.write("/home/tester/.cache/raft/update.json", std.bytes.of_str("not json"))?
+        assert !update_cache_fresh()
+    }
+}
+
+test "notice suppression" {
+    assert notice_suppressed("") && notice_suppressed("mcp") && notice_suppressed("completions") && notice_suppressed("_complete") && notice_suppressed("self-update")
+    assert !notice_suppressed("locations") && !notice_suppressed("new")
+    provide { std.sys.Env.Test } {
+        assert !env_disabled()
+        std.sys.Env.Test.set("RAFT_NO_UPDATE_CHECK", "1")
+        assert env_disabled()
+        std.sys.Env.Test.set("RAFT_NO_UPDATE_CHECK", "0")
+        assert env_disabled()
+    }
 }

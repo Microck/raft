@@ -6,14 +6,64 @@ pub struct Output {
     pub json: bool = false
 }
 
+priv fn hex4(cp: u32) -> str {
+    let digits = "0123456789abcdef"
+    let out = "\\u"
+    let a = ((cp >> 12) & 15).to_u64()
+    let b = ((cp >> 8) & 15).to_u64()
+    let c = ((cp >> 4) & 15).to_u64()
+    let d = (cp & 15).to_u64()
+    out.push(digits[a..a + 1].clone())
+    out.push(digits[b..b + 1].clone())
+    out.push(digits[c..c + 1].clone())
+    out.push(digits[d..d + 1].clone())
+    out
+}
+
+priv fn push_escaped(cp: u32, mut out: str) {
+    if cp == 34 {
+        out.push("\\\"")
+    } else if cp == 92 {
+        out.push("\\\\")
+    } else if cp == 8 {
+        out.push("\\b")
+    } else if cp == 12 {
+        out.push("\\f")
+    } else if cp == 10 {
+        out.push("\\n")
+    } else if cp == 13 {
+        out.push("\\r")
+    } else if cp == 9 {
+        out.push("\\t")
+    } else if cp < 32 || cp >= 127 {
+        if cp <= 65535 {
+            out.push(hex4(cp))
+        } else {
+            let v = cp - 65536
+            let high = 55296 + (v >> 10)
+            let low = 56320 + (v & 1023)
+            out.push(hex4(high))
+            out.push(hex4(low))
+        }
+    } else {
+        std.text.push_char(mut out, std.text.Char(cp))
+    }
+}
+
+/// Quote a string exactly as Python's json.dumps does (ensure_ascii=True).
 pub fn json_quote(text: str) -> str {
-    std.json.encode(text)
+    let out = "\""
+    for c in text.chars() {
+        push_escaped(c, mut out)
+    }
+    out.push("\"")
+    out
 }
 
 /// Emit one `data` event (JSON mode) or one JSON document line (text mode).
 pub fn data_json(out: Output, json_text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
     if out.json {
-        let line = "{\"type\":\"data\",\"value\":$json_text}\n"
+        let line = "{\"type\": \"data\", \"value\": $json_text}\n"
         let _ = std.sys.Stdio.write_out_or_broken_pipe(line)?
     } else {
         let line = "$json_text\n"
@@ -29,7 +79,7 @@ pub fn data<T: std.Json>(out: Output, value: T) needs { std.sys.Stdio } fails { 
 /// Emit one error event (JSON mode) or `raft: <message>` on stderr (text mode).
 pub fn error(out: Output, code: str, message: str) needs { std.sys.Stdio } {
     if out.json {
-        let line = "{\"type\":\"error\",\"code\":${json_quote(code)},\"message\":${json_quote(message)}}\n"
+        let line = "{\"type\": \"error\", \"code\": ${json_quote(code)}, \"message\": ${json_quote(message)}}\n"
         let _ = try {
             std.sys.Stdio.write_out_or_broken_pipe(line)?
             true
@@ -50,7 +100,7 @@ pub fn error(out: Output, code: str, message: str) needs { std.sys.Stdio } {
 pub fn stdout_bytes(out: Output, bytes: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError } {
     if out.json {
         let encoded = std.enc.base64_str(bytes, .Standard)
-        let line = "{\"type\":\"stdout\",\"encoding\":\"base64\",\"data\":\"$encoded\"}\n"
+        let line = "{\"type\": \"stdout\", \"encoding\": \"base64\", \"data\": \"$encoded\"}\n"
         let _ = std.sys.Stdio.write_out_or_broken_pipe(line)?
     } else {
         let _ = std.sys.Stdio.write_out_or_broken_pipe(bytes)?
@@ -60,7 +110,7 @@ pub fn stdout_bytes(out: Output, bytes: [u8]) needs { std.sys.Stdio } fails { st
 pub fn stderr_bytes(out: Output, bytes: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError } {
     if out.json {
         let encoded = std.enc.base64_str(bytes, .Standard)
-        let line = "{\"type\":\"stderr\",\"encoding\":\"base64\",\"data\":\"$encoded\"}\n"
+        let line = "{\"type\": \"stderr\", \"encoding\": \"base64\", \"data\": \"$encoded\"}\n"
         let _ = std.sys.Stdio.write_out_or_broken_pipe(line)?
     } else {
         std.sys.Stdio.write_err_bytes(bytes)?
@@ -86,7 +136,7 @@ pub fn eprintln(out: Output, text: str) needs { std.sys.Stdio } fails { std.sys.
 /// Emit the final `exit` event in JSON mode.
 pub fn finish(out: Output, code: u8) needs { std.sys.Stdio } {
     if out.json {
-        let line = "{\"type\":\"exit\",\"code\":$code}\n"
+        let line = "{\"type\": \"exit\", \"code\": $code}\n"
         let _ = try {
             std.sys.Stdio.write_out_or_broken_pipe(line)?
             true
@@ -104,7 +154,7 @@ test "json events" {
         stdout_text(out, "hi")?
         stderr_text(out, "err")?
         finish(out, 1)
-        assert std.sys.Stdio.Capture.stdout_text()? == "{\"type\":\"data\",\"value\":{\"a\":1}}\n{\"type\":\"error\",\"code\":\"operation\",\"message\":\"boom\"}\n{\"type\":\"stdout\",\"encoding\":\"base64\",\"data\":\"aGk=\"}\n{\"type\":\"stderr\",\"encoding\":\"base64\",\"data\":\"ZXJy\"}\n{\"type\":\"exit\",\"code\":1}\n"
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"type\": \"data\", \"value\": {\"a\":1}}\n{\"type\": \"error\", \"code\": \"operation\", \"message\": \"boom\"}\n{\"type\": \"stdout\", \"encoding\": \"base64\", \"data\": \"aGk=\"}\n{\"type\": \"stderr\", \"encoding\": \"base64\", \"data\": \"ZXJy\"}\n{\"type\": \"exit\", \"code\": 1}\n"
     }
 }
 
@@ -118,4 +168,8 @@ test "text events" {
         assert std.sys.Stdio.Capture.stdout_text()? == "{\"a\":1}\nhi\n"
         assert std.sys.Stdio.Capture.stderr_text()? == "raft: boom\n"
     }
+}
+
+test "python json quoting" {
+    assert json_quote("héllo\n\"x\"\u{7f}😀") == "\"h\\u00e9llo\\n\\\"x\\\"\\u007f\\ud83d\\ude00\""
 }
