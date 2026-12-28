@@ -175,6 +175,15 @@ test "parse and encode job status" {
     assert !json.contains("command")
 }
 
+test "status json emits null for absent fields" {
+    let record = JobRecord { job: "rfcmd-0123456789abcdef0123456789abcdef", box: "rf-0123456789abcdef", state: "running", boot_id: "boot" }
+    let json = status_json(record)
+    assert json.contains("\"exitCode\":null")
+    assert json.contains("\"startedAt\":null")
+    assert json.contains("\"finishedAt\":null")
+    assert json.contains("\"droppedBytes\":null")
+}
+
 test "terminal record requires finishedAt" {
     let text = "{\"job\":\"rfcmd-0123456789abcdef0123456789abcdef\",\"box\":\"rf-0123456789abcdef\",\"state\":\"completed\",\"bootId\":\"boot\"}"
     let refused = try {
