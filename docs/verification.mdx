@@ -11,7 +11,7 @@ Use `raft doctor --location lab` for a read-only host check, then [create a box 
 
 Live suites create and destroy boxes, run guest processes, transfer files and may change host policies. Use dedicated disposable test infrastructure, not a daily development host. You need configured SSH, pinned native images and enough scratch space for archives. Recovery requires matching source and target CPU architecture.
 
-The feature suite requires an empty Raft host, sets and clears note and retention policies, and tests timer-driven deletion. Recovery tests also set and clear target note policies. Own-disk live checks need an enabled pool with at least 42 GiB unreserved. Backups can delay host expiry checks while exporting.
+The feature suite requires an empty Raft host, sets and clears note and retention policies, and tests timer-driven deletion. It also creates and deletes one empty instance in the `default` Incus project. Recovery tests also set and clear target note policies. Own-disk live checks need an enabled pool with at least 42 GiB unreserved. Backups can delay host expiry checks while exporting.
 
 ## Run the check you need
 

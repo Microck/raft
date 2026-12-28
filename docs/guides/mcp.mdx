@@ -79,7 +79,7 @@ A tool runs `raft --json` with its command and returns what the command reported
 
 Empty fields are left out. Only `exitCode` 0 confirms success. Each output stream keeps its last 64 KiB, and `truncated` marks a cut. `raft_exec` takes the command as an argument array and an optional `stdin` text; it does not run a shell unless the command is one.
 
-Some commands are not tools. `ssh`, `forward` and `desktop` need a terminal or a foreground tunnel. `host`, `policy`, `plugin`, `config set`, `gc`, `prune`, `backup`, `recover` and `self-update` change more than one box and stay with you at the terminal.
+Some commands are not tools. `ssh`, `forward` and `desktop` need a terminal or a foreground tunnel. `host`, `policy`, `plugin`, `config set`, `gc`, `prune`, `backup`, `recover` and `self-update` change more than one box and stay with you at the terminal. So does `list --all-projects`, which names instances outside Raft; `raft_list` shows only Raft's boxes.
 
 ## What the server supports
 

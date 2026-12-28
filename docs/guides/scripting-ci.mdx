@@ -24,6 +24,7 @@ Without global JSON mode, stdout is command-specific:
 | `new`, `fork`, `recover` | One qualified handle |
 | `exec --detach` | One job ID |
 | `list` | JSONL with `box`, `state`, `stopAt`, `deleteAt`, `disk`, `note`; no records for no boxes |
+| `list --all-projects` | JSONL with `box`, `location`, `project`, `name`, `type`, `state` for every Incus instance on one host; no records for none |
 | `locations`, `capacity --json`, `prune` | One JSON object per location or candidate |
 | `info`, `usage`, `config`, `status` | A JSON object; `info` uses native Incus keys |
 | `logs` | Retained combined output |
