@@ -3,6 +3,7 @@ namespace raft.files
 
 pub const GUEST_PROTOCOL: str = "raft-files/1"
 pub const DOWNLOAD_PREFIX: str = ".raft-"
+pub const TREE_PREFIX: str = ".raft-tree-"
 
 /// Counts physical bytes read from a transfer stream, including tar padding.
 @derive(Copy)
@@ -14,107 +15,1782 @@ pub fn TransferReader.record(r: TransferReader, count: u64) -> TransferReader {
     TransferReader { bytes_read: r.bytes_read + count }
 }
 
-/// Reject absolute member names and special files before extraction.
-priv fn safe_member(name: str, kind: str) -> () fails { raft.core.RaftError } {
-    if name.starts_with("/") {
-        fail .Operation { message: "Directory transfers reject absolute paths: $name" }
+@derive(Copy, Eq)
+pub enum MemberKind {
+    File
+    Dir
+    Symlink
+    Hardlink
+    Special
+}
+
+/// One tar member after header parsing or before archive writing.
+pub struct TarMember {
+    pub name: str = ""
+    pub kind: MemberKind = .File
+    pub linkname: str = ""
+    pub mode: u32 = 0o644
+    pub size: u64 = 0
+    pub mtime: i64 = 0
+    pub uid: u64 = 0
+    pub gid: u64 = 0
+    pub uname: str = ""
+    pub gname: str = ""
+}
+
+/// Parsed raw tar header before PAX/GNU overrides are applied.
+priv struct TarHeader {
+    pub name: str = ""
+    pub mode: u32 = 0
+    pub uid: u64 = 0
+    pub gid: u64 = 0
+    pub size: u64 = 0
+    pub mtime: i64 = 0
+    pub typeflag: u8 = 0
+    pub linkname: str = ""
+    pub uname: str = ""
+    pub gname: str = ""
+}
+
+/// Owned archive bytes plus the physical read cursor.
+priv struct TarReader {
+    pub data: Vec<u8> = []
+    pub offset: u64 = 0
+    pub bytes_read: u64 = 0
+}
+
+priv struct DirFixup {
+    pub path: str = ""
+    pub mtime: i64 = 0
+}
+
+/// Guest-side unpack worker. The controller sends a validated PAX/USTAR tar
+/// stream on stdin; the guest buffers it to verify the exact byte count, then
+/// extracts with GNU tar and publishes with a non-replacing rename.
+pub const GUEST_UNPACK_SCRIPT: str = r#"set -eu
+if [ "$1" != "unpack" ]; then echo "Unsupported raft-files operation: $1" >&2; exit 2; fi
+dest=$2
+size=$3
+case "$size" in
+  ''|*[!0-9]*) echo "Unpacking requires --size with the sender's archive byte count" >&2; exit 2;;
+esac
+case "$dest" in
+  /*) ;;
+  *) echo "Guest file path must be absolute" >&2; exit 1;;
+esac
+while [ "$dest" != "/" ] && [ "${dest%/}" != "$dest" ]; do dest=${dest%/}; done
+if [ "$dest" = "/" ]; then
+  echo "Recursive destination already exists: $dest" >&2
+  exit 1
+fi
+parent=$(dirname -- "$dest")
+if [ ! -d "$parent" ]; then
+  echo "Destination parent does not exist: $parent" >&2
+  exit 1
+fi
+if [ -e "$dest" ] || [ -L "$dest" ]; then
+  echo "Recursive destination already exists: $dest" >&2
+  exit 1
+fi
+tmpdir=${TMPDIR:-/tmp}
+archive=$(mktemp "$tmpdir/.raft-archive-XXXXXX") || exit 1
+staged=
+cleanup() {
+  if [ -n "$staged" ]; then rm -rf -- "$staged" 2>/dev/null || :; fi
+  rm -f -- "$archive" 2>/dev/null || :
+}
+trap cleanup EXIT HUP INT TERM
+cat > "$archive"
+bytes=$(wc -c < "$archive" | tr -d ' ')
+if [ "$bytes" -ne "$size" ]; then
+  echo "Directory archive size mismatch; transfer did not complete" >&2
+  exit 1
+fi
+staged=$(mktemp -d "$parent/.raft-tree-XXXXXX") || exit 1
+tar --no-same-owner --same-permissions -xf "$archive" -C "$staged"
+if [ -e "$dest" ] || [ -L "$dest" ]; then
+  echo "Recursive destination already exists: $dest" >&2
+  exit 1
+fi
+if ! mv -n -T -- "$staged" "$dest" 2>/dev/null; then
+  if [ -e "$dest" ] || [ -L "$dest" ]; then
+    echo "Recursive destination already exists: $dest" >&2
+  else
+    echo "Cannot publish $dest" >&2
+  fi
+  exit 1
+fi
+staged=
+exit 0
+"#
+
+/// Guest-side pack worker. GNU tar emits a sorted PAX archive rooted at `.`
+/// with symlinks and hardlinks preserved; special files are rejected before
+/// tar can silently omit sockets.
+pub const GUEST_PACK_SCRIPT: str = r#"set -eu
+if [ "$1" != "pack" ]; then echo "Unsupported raft-files operation: $1" >&2; exit 2; fi
+source=$2
+if [ ! -e "$source" ]; then
+  echo "Recursive transfer source must be a directory" >&2
+  exit 1
+fi
+source=$(readlink -f -- "$source") || exit 1
+if [ ! -d "$source" ]; then
+  echo "Recursive transfer source must be a directory" >&2
+  exit 1
+fi
+special=$(find "$source" -mindepth 1 \( -type p -o -type b -o -type c -o -type s \) -print -quit)
+if [ -n "$special" ]; then
+  rel=${special#"$source"/}
+  echo "Directory transfers reject special files: ./$rel" >&2
+  exit 1
+fi
+exec tar --sort=name --format=posix -cf - -C "$source" .
+"#
+
+// ---------------------------------------------------------------------------
+// Path and filesystem helpers
+// ---------------------------------------------------------------------------
+
+priv fn is_ascii(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) >= 128 { return false }
     }
-    if kind != "file" && kind != "dir" && kind != "symlink" && kind != "hardlink" {
-        fail .Operation { message: "Directory transfers reject special files: $name" }
+    true
+}
+
+priv fn rstrip_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '/' {
+        end -= 1
+    }
+    if end == 0 { return "" }
+    s[0..end].clone()
+}
+
+/// Lexical POSIX normalization: collapse `//`, `.` and `..` components.
+pub fn normpath(path: str) -> str {
+    let absolute = path.starts_with("/")
+    let stack: Vec<str> = []
+    for part in path.split("/") {
+        if part.is_empty() || part == "." {
+            continue
+        }
+        if part == ".." {
+            if stack.len() > 0 && stack[stack.len() - 1] != ".." {
+                let _ = stack.pop() ?? ""
+            } else if !absolute {
+                stack.push("..")
+            }
+            continue
+        }
+        stack.push(part.clone())
+    }
+    let joined = std.text.join(stack, "/")
+    if absolute {
+        if joined.is_empty() { "/" } else { "/${joined}" }
+    } else if joined.is_empty() {
+        "."
+    } else {
+        joined
     }
 }
 
-/// Publish a staged tree without replacing an existing destination.
-priv fn publish(source: str, destination: str) -> () needs { std.sys.Fs } fails { raft.core.RaftError } {
-    let exists = try {
-        std.sys.Fs.exists(destination)?
-    } catch {
-        std.sys.IoError { .. } => fail .Operation { message: "Cannot inspect destination $destination" },
-    }
-    if exists {
-        fail .Operation { message: "Recursive destination already exists: $destination" }
-    }
+pub fn dirname(path: str) -> str {
+    let trimmed = rstrip_slashes(path)
+    if trimmed.is_empty() { return "/" }
+    let at = trimmed.rfind("/") ?? std.u64.MAX
+    if at == std.u64.MAX { return "" }
+    if at == 0 { return "/" }
+    let head = rstrip_slashes(trimmed[0..at].clone())
+    if head.is_empty() { "/" } else { head }
+}
+
+pub fn basename(path: str) -> str {
+    let trimmed = rstrip_slashes(path)
+    if trimmed.is_empty() { return "" }
+    let at = trimmed.rfind("/") ?? std.u64.MAX
+    if at == std.u64.MAX { return trimmed }
+    if at + 1 >= trimmed.len() { return "" }
+    trimmed[at + 1..trimmed.len()].clone()
+}
+
+pub fn join_path(a: str, b: str) -> str {
+    if a.is_empty() { return b.clone() }
+    if b.is_empty() { return a.clone() }
+    if a == "/" { return "/${b}" }
+    if a.ends_with("/") { return "${a}${b}" }
+    "${a}/${b}"
+}
+
+pub fn within(base: str, path: str) -> bool {
+    if base == "/" { return path.starts_with("/") }
+    path == base || path.starts_with("${base}/")
+}
+
+priv fn resolve_allow_missing(path: str) -> str needs { std.sys.Fs } fails { raft.core.RaftError } {
     try {
-        std.sys.Fs.rename(source, destination)?
+        std.sys.Fs.resolve(path)?
     } catch {
-        std.sys.IoError { .. } => fail .Operation { message: "Cannot publish $destination" },
+        std.sys.IoError { .. } => fail .Operation { message: "Cannot resolve $path" },
     }
 }
 
-/// Write a download through a sibling temporary file and atomic replace.
-priv fn download_target(destination: str, data: [u8]) -> () needs { std.sys.Fs } fails { raft.core.RaftError } {
+priv fn lexists(path: str) -> bool needs { std.sys.Fs } fails { raft.core.RaftError } {
     try {
-        std.sys.Fs.write_atomic(destination, data)?
+        std.sys.Fs.exists(path)?
     } catch {
-        std.sys.IoError { .. } => fail .Operation { message: "Cannot write $destination" },
+        std.sys.IoError { .. } => fail .Operation { message: "Cannot inspect $path" },
     }
 }
 
-pub fn pack_directory(source: str, include: Vec<str>) -> () needs { std.sys.Fs } fails { raft.core.RaftError } {
-    let _ = include
-    let exists = try {
-        std.sys.Fs.exists(source)?
+priv fn try_lstat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try {
+        Option.Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+}
+
+priv fn try_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try {
+        Option.Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+}
+
+priv fn fs_lstat(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { raft.core.RaftError } {
+    try {
+        std.sys.Fs.lstat(path)?
+    } catch {
+        std.sys.IoError { .. } => fail .Operation { message: "Cannot inspect $path" },
+    }
+}
+
+priv fn fs_read_link(path: str) -> str needs { std.sys.Fs } fails { raft.core.RaftError } {
+    try {
+        std.sys.Fs.read_link(path)?
+    } catch {
+        std.sys.IoError { .. } => fail .Operation { message: "Cannot read link $path" },
+    }
+}
+
+priv fn fs_list_lossless(dir: str) -> std.os.DirListing needs { std.sys.Fs } fails { raft.core.RaftError } {
+    try {
+        std.sys.Fs.list_lossless(dir)?
+    } catch {
+        std.sys.IoError { .. } => fail .Operation { message: "Cannot list $dir" },
+    }
+}
+
+priv fn fs_make_dir_all(path: str) needs { std.sys.Fs } fails { raft.core.RaftError } {
+    try {
+        std.sys.Fs.make_dir_all(path)?
+    } catch {
+        std.sys.IoError { .. } => fail .Operation { message: "Cannot create directory $path" },
+    }
+}
+
+priv fn fs_create_dir(path: str) needs { std.sys.Fs } fails { raft.core.RaftError } {
+    try {
+        std.sys.Fs.create_dir(path)?
+    } catch {
+        std.sys.IoError { .. } => fail .Operation { message: "Cannot create directory $path" },
+    }
+}
+
+priv fn fs_remove(path: str) needs { std.sys.Fs } fails { raft.core.RaftError } {
+    try {
+        std.sys.Fs.remove(path)?
+    } catch {
+        std.sys.IoError { .. } => fail .Operation { message: "Cannot remove $path" },
+    }
+}
+
+priv fn fs_rename(from: str, to: str) needs { std.sys.Fs } fails { raft.core.RaftError } {
+    try {
+        std.sys.Fs.rename(from, to)?
+    } catch {
+        std.sys.IoError { .. } => fail .Operation { message: "Cannot publish $to" },
+    }
+}
+
+priv fn fs_symlink(target: str, link: str) needs { std.sys.Fs } fails { raft.core.RaftError } {
+    try {
+        std.sys.Fs.symlink(target, link)?
+    } catch {
+        std.sys.IoError { .. } => fail .Operation { message: "Cannot create symlink $link" },
+    }
+}
+
+priv fn fs_link(from: str, to: str) needs { std.sys.Fs } fails { raft.core.RaftError } {
+    try {
+        std.sys.Fs.link_os(std.path.OsPath.from_str(from), std.path.OsPath.from_str(to))?
+    } catch {
+        std.sys.IoError { .. } => fail .Operation { message: "Cannot create hard link $to" },
+    }
+}
+
+priv fn fs_read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { raft.core.RaftError } {
+    try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => fail .Operation { message: "Cannot read $path" },
+    }
+}
+
+priv fn fs_write_all(fd: std.os.Fd, bytes: [u8], path: str) needs { std.sys.Fs } fails { raft.core.RaftError } {
+    try {
+        std.sys.Fs.write_all(fd, bytes)?
+    } catch {
+        std.sys.IoError { .. } => fail .Operation { message: "Cannot write $path" },
+    }
+}
+
+priv fn fs_set_file_mode(fd: std.os.Fd, mode: u32, path: str) needs { std.sys.Fs } fails { raft.core.RaftError } {
+    try {
+        std.sys.set_file_mode(fd, mode)?
+    } catch {
+        std.sys.IoError { .. } => fail .Operation { message: "Cannot set mode on $path" },
+    }
+}
+
+priv fn fs_set_times_fd(fd: std.os.Fd, mtime: i64, path: str) needs { std.sys.Fs } fails { raft.core.RaftError } {
+    let ts = std.time.Timestamp { ns: mtime * 1_000_000_000 }
+    try {
+        std.sys.Fs.set_times_fd(fd, .At { value: ts }, .At { value: ts })?
+    } catch {
+        std.sys.IoError { .. } => fail .Operation { message: "Cannot set times on $path" },
+    }
+}
+
+priv fn fs_set_times(path: str, mtime: i64) needs { std.sys.Fs } fails { raft.core.RaftError } {
+    let ts = std.time.Timestamp { ns: mtime * 1_000_000_000 }
+    try {
+        std.sys.Fs.set_times(path, .At { value: ts }, .At { value: ts })?
+    } catch {
+        std.sys.IoError { .. } => fail .Operation { message: "Cannot set times on $path" },
+    }
+}
+
+priv fn cleanup_tree(path: str) needs { std.sys.Fs } {
+    let present = try {
+        std.sys.Fs.exists(path)?
     } catch {
         std.sys.IoError { .. } => false,
     }
-    if !exists {
+    if present {
+        let _ = try {
+            std.sys.Fs.remove_tree(path)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+}
+
+priv fn cleanup_file(path: str) needs { std.sys.Fs } {
+    let present = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if present {
+        let _ = try {
+            std.sys.Fs.remove(path)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+}
+
+priv fn make_unique_dir(parent: str, prefix: str) -> str needs { std.sys.Fs } fails { raft.core.RaftError } {
+    let (pid, seed) = std.sys.Fs.temp_seed(prefix)
+    let attempt: u64 = 0
+    while attempt < 1000 {
+        let candidate = join_path(parent, "${prefix}${pid}-${seed + attempt}")
+        let created = try {
+            std.sys.Fs.create_dir_mode(candidate, 0o700)?
+            true
+        } catch {
+            std.sys.IoError { kind: .Exists, .. } => false,
+            std.sys.IoError { .. } => fail .Operation { message: "Cannot create staging directory in $parent" },
+        }
+        if created { return candidate }
+        attempt += 1
+    }
+    fail .Operation { message: "Cannot create staging directory in $parent" }
+}
+
+priv fn write_temp_file(parent: str, prefix: str, data: [u8], mode: u32) -> str needs { std.sys.Fs } fails { raft.core.RaftError } {
+    let (pid, seed) = std.sys.Fs.temp_seed(prefix)
+    let attempt: u64 = 0
+    while attempt < 1000 {
+        let candidate = join_path(parent, "${prefix}${pid}-${seed + attempt}")
+        let created = false
+        let ok = try {
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(candidate), .CreateNew, mode)?
+            created = true
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, data)?
+            true
+        } catch {
+            std.sys.IoError { kind: .Exists, .. } => false,
+            std.sys.IoError { .. } => {
+                if created { cleanup_file(candidate) }
+                fail .Operation { message: "Cannot create temporary file in $parent" }
+            },
+        }
+        if ok { return candidate }
+        if created { cleanup_file(candidate) }
+        attempt += 1
+    }
+    fail .Operation { message: "Cannot create temporary file in $parent" }
+}
+
+// ---------------------------------------------------------------------------
+// Safe member filtering (tarfile.data_filter parity)
+// ---------------------------------------------------------------------------
+
+/// Validate and sanitize one archive member before extraction or packing.
+pub fn safe_member(member: TarMember, destination: str) -> TarMember needs { std.sys.Fs } fails { raft.core.RaftError } {
+    if member.name.starts_with("/") {
+        fail .Operation { message: "Directory transfers reject absolute paths: ${member.name}" }
+    }
+    if member.kind is .Special {
+        fail .Operation { message: "Directory transfers reject special files: ${member.name}" }
+    }
+    if member.name.contains("\0") || member.linkname.contains("\0") {
+        fail .Operation { message: "Directory transfers reject NUL paths: ${member.name}" }
+    }
+    let dest_path = resolve_allow_missing(destination)?
+    let name = member.name.clone()
+    let mut_name = name
+    if mut_name.split("/").contains("..") {
+        let normalized = normpath(mut_name)
+        if normalized != mut_name {
+            mut_name = normalized
+        }
+    }
+    let target_path = resolve_allow_missing(join_path(dest_path, mut_name))?
+    if !within(dest_path, target_path) {
+        fail .Operation { message: "${mut_name} would be extracted to '${target_path}', which is outside the destination" }
+    }
+    if (member.kind is .Symlink || member.kind is .Hardlink) && normpath(mut_name) == "." {
+        fail .Operation { message: "${mut_name} would be extracted to '${target_path}', which is outside the destination" }
+    }
+    let mode = member.mode & 0o755
+    let filtered_mode = match member.kind {
+        .File | .Hardlink => {
+            let m = if (mode & 0o100) == 0 { mode & 0o666 } else { mode }
+            m | 0o600
+        }
+        .Dir | .Symlink => 0,
+        .Special => 0,
+    }
+    let linkname = member.linkname.clone()
+    let mut_link = linkname
+    if member.kind is .Symlink || member.kind is .Hardlink {
+        if mut_link.starts_with("/") {
+            fail .Operation { message: "${mut_name} has an absolute link target '${mut_link}'" }
+        }
+        let normalized = normpath(mut_link)
+        if normalized != mut_link {
+            mut_link = normalized
+        }
+        let link_target = if member.kind is .Symlink {
+            let link_dir = dirname(mut_name)
+            let base = if link_dir.is_empty() { dest_path.clone() } else { join_path(dest_path, link_dir) }
+            resolve_allow_missing(join_path(base, mut_link))?
+        } else {
+            resolve_allow_missing(join_path(dest_path, mut_link))?
+        }
+        if !within(dest_path, link_target) {
+            fail .Operation { message: "${mut_name} would link to '${link_target}', which is outside the destination" }
+        }
+    }
+    TarMember {
+        name: mut_name,
+        kind: member.kind,
+        linkname: mut_link,
+        mode: filtered_mode,
+        size: member.size,
+        mtime: member.mtime,
+        uid: 0,
+        gid: 0,
+        uname: "",
+        gname: "",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tar writer
+// ---------------------------------------------------------------------------
+
+priv fn ascii_truncate(s: str, max: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let limit = if s.len() < max { s.len() } else { max }
+    for i in 0..limit {
+        let b = s.byte(i)
+        if b < 128 {
+            out.push_byte(b)
+        } else {
+            out.push_byte('?')
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn put_octal(mut block: Vec<u8>, at: u64, width: u64, value: u64) {
+    let digits = width - 1
+    let v = value
+    let i: u64 = 0
+    while i < digits {
+        let shift = (digits - 1 - i) * 3
+        let digit = ((v >> shift) & 7).to_u8()
+        block[at + i] = '0' + digit
+        i += 1
+    }
+    block[at + digits] = 0
+}
+
+priv fn put_text(mut block: Vec<u8>, at: u64, text: str, max: u64) {
+    let limit = if text.len() < max { text.len() } else { max }
+    for i in 0..limit {
+        block[at + i] = text.byte(i)
+    }
+}
+
+priv fn write_header(mut out: Vec<u8>, name_field: str, link_field: str, mode: u32, size: u64, mtime: i64, typeflag: u8) {
+    let block = std.Vec.zeroed_u8(512)
+    put_text(mut block, 0, name_field, 100)
+    put_octal(mut block, 100, 8, mode.to_u64())
+    put_octal(mut block, 108, 8, 0)
+    put_octal(mut block, 116, 8, 0)
+    put_octal(mut block, 124, 12, size)
+    let mt = if mtime < 0 { 0 } else { mtime.to_u64() }
+    put_octal(mut block, 136, 12, mt)
+    for i in 148..156 {
+        block[i] = ' '
+    }
+    block[156] = typeflag
+    put_text(mut block, 157, link_field, 100)
+    put_text(mut block, 257, "ustar", 5)
+    block[262] = 0
+    block[263] = '0'
+    block[264] = '0'
+    let sum: u64 = 0
+    for i in 0..512 {
+        sum += block[i].to_u64()
+    }
+    let chk = std.Vec.zeroed_u8(8)
+    put_octal(mut chk, 0, 7, sum)
+    chk[6] = 0
+    chk[7] = ' '
+    for i in 0..8 {
+        block[148 + i] = chk[i]
+    }
+    out.push_bytes(block.view_of())
+}
+
+priv fn pax_record(key: str, value: str) -> str {
+    let base = " ${key}=${value}\n"
+    let length = base.len() + 1
+    let mut_len = length
+    while true {
+        let candidate = "${mut_len}${base}"
+        if candidate.len() == mut_len {
+            return candidate
+        }
+        mut_len = candidate.len()
+    }
+    ""
+}
+
+priv fn write_pax_header(mut out: Vec<u8>, records: Vec<(str, str)>) {
+    let data = std.bytes.Bytes.new()
+    for record in records {
+        let text = pax_record(record.0, record.1)
+        data.push_str(text)
+    }
+    let raw = data.view_of()
+    write_header(mut out, "././@PaxHeader", "", 0, raw.len(), 0, 'x')
+    out.push_bytes(raw)
+    let pad = (512 - (raw.len() % 512)) % 512
+    for _ in 0..pad {
+        out.push_byte(0)
+    }
+}
+
+priv fn write_member(mut out: Vec<u8>, member: TarMember, data: [u8]) {
+    let pax: Vec<(str, str)> = []
+    let pax_path = member.name.len() > 100 || !is_ascii(member.name)
+    let pax_link = member.linkname.len() > 100 || !is_ascii(member.linkname)
+    let pax_size = member.size > 0o77777777777
+    if pax_path { pax.push(("path", member.name.clone())) }
+    if pax_link { pax.push(("linkpath", member.linkname.clone())) }
+    if pax_size { pax.push(("size", "${member.size}")) }
+    if pax.len() > 0 {
+        write_pax_header(mut out, pax)
+    }
+    let name_field = if pax_path { ascii_truncate(member.name, 100) } else { member.name.clone() }
+    let link_field = if pax_link { ascii_truncate(member.linkname, 100) } else { member.linkname.clone() }
+    let size_field = if pax_size { 0 } else { member.size }
+    let typeflag = match member.kind {
+        .File => '0'
+        .Dir => '5'
+        .Symlink => '2'
+        .Hardlink => '1'
+        .Special => '6'
+    }
+    write_header(mut out, name_field, link_field, member.mode, size_field, member.mtime, typeflag)
+    if member.kind is .File {
+        out.push_bytes(data)
+        let pad = (512 - (data.len() % 512)) % 512
+        for _ in 0..pad {
+            out.push_byte(0)
+        }
+    }
+}
+
+priv fn normalize_include(value: str) -> str fails { raft.core.RaftError } {
+    if value.starts_with("/") {
+        fail .Operation { message: "Invalid filtered upload path: $value" }
+    }
+    for part in value.split("/") {
+        if part == ".." || part == ".git" {
+            fail .Operation { message: "Invalid filtered upload path: $value" }
+        }
+    }
+    normpath(value)
+}
+
+priv fn add_allowed_parents(mut allowed: Map<str, bool>, path: str) {
+    let current = path.clone()
+    while current != "." && !current.is_empty() {
+        allowed.insert(current.clone(), true)
+        let parent = dirname(current)
+        if parent == current { break }
+        current = parent
+    }
+}
+
+priv fn pack_walk(mut out: Vec<u8>, source_root: str, path: str, name: str, allowed: Option<Map<str, bool>>, mut inodes: Map<str, str>) needs { std.sys.Fs } fails { raft.core.RaftError } {
+    if allowed is .Some(map) {
+        let normalized_name = normpath(name)
+        if !map.contains(normalized_name) {
+            return
+        }
+    }
+    let st = fs_lstat(path)?
+    match st.kind {
+        .Symlink => {
+            let target = fs_read_link(path)?
+            let member = TarMember {
+                name: name.clone(),
+                kind: .Symlink,
+                linkname: target,
+                mode: 0o644,
+                size: 0,
+                mtime: 0,
+            }
+            let _ = safe_member(member, source_root)?
+            write_member(mut out, member, [])
+        }
+        .Dir => {
+            let resolved = resolve_allow_missing(path)?
+            if !within(source_root, resolved) {
+                fail .Operation { message: "Directory transfer escaped source tree: $name" }
+            }
+            let fd = try {
+                std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+            } catch {
+                std.sys.IoError { .. } => fail .Operation { message: "Cannot open $path" },
+            }
+            defer std.sys.Fs.close_quiet(move fd)
+            let fd_st = try {
+                std.sys.Fs.stat_fd(fd)?
+            } catch {
+                std.sys.IoError { .. } => fail .Operation { message: "Cannot inspect $path" },
+            }
+            if !(fd_st.kind is .Dir) || fd_st.inode != st.inode || fd_st.dev != st.dev {
+                fail .Operation { message: "Directory transfer escaped source tree: $name" }
+            }
+            let listing = fs_list_lossless(path)?
+            if listing.invalid.len() > 0 && allowed is .None {
+                fail .Operation { message: "Directory transfers reject non-UTF-8 names: $name" }
+            }
+            let after = fs_lstat(path)?
+            if after.inode != st.inode || after.dev != st.dev || !(after.kind is .Dir) {
+                fail .Operation { message: "Directory transfer escaped source tree: $name" }
+            }
+            let mtime = st.modified.ns / 1_000_000_000
+            let member = TarMember {
+                name: name.clone(),
+                kind: .Dir,
+                mode: (st.mode.to_u32()) & 0o7777,
+                size: 0,
+                mtime,
+            }
+            let _ = safe_member(member, source_root)?
+            write_member(mut out, member, [])
+            let children: Vec<str> = []
+            for entry in listing.entries {
+                if entry.name == "." || entry.name == ".." { continue }
+                children.push(entry.name.clone())
+            }
+            children.sort()
+            for child in children {
+                let child_path = join_path(path, child)
+                let child_name = "${name}/${child}"
+                pack_walk(mut out, source_root, child_path, child_name, allowed, mut inodes)?
+            }
+        }
+        .File => {
+            let resolved = resolve_allow_missing(path)?
+            if !within(source_root, resolved) {
+                fail .Operation { message: "Directory transfer escaped source tree: $name" }
+            }
+            let fd = try {
+                std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+            } catch {
+                std.sys.IoError { .. } => fail .Operation { message: "Cannot open $path" },
+            }
+            defer std.sys.Fs.close_quiet(move fd)
+            let fd_st = try {
+                std.sys.Fs.stat_fd(fd)?
+            } catch {
+                std.sys.IoError { .. } => fail .Operation { message: "Cannot inspect $path" },
+            }
+            if !(fd_st.kind is .File) {
+                fail .Operation { message: "Directory transfers reject special files: $name" }
+            }
+            if fd_st.inode != st.inode || fd_st.dev != st.dev {
+                fail .Operation { message: "Directory transfer escaped source tree: $name" }
+            }
+            let mtime = st.modified.ns / 1_000_000_000
+            let key = "${st.dev}:${st.inode}:${st.inode_hi}"
+            if st.nlink > 1 {
+                match inodes.lookup(key) {
+                    .Some(first) => {
+                        let member = TarMember {
+                            name: name.clone(),
+                            kind: .Hardlink,
+                            linkname: first,
+                            mode: (st.mode.to_u32()) & 0o7777,
+                            size: 0,
+                            mtime,
+                        }
+                        let _ = safe_member(member, source_root)?
+                        write_member(mut out, member, [])
+                        return
+                    }
+                    .None => {}
+                }
+            }
+            let content = std.bytes.Bytes.new()
+            while true {
+                let n = try {
+                    std.sys.Fs.read_some(fd, mut content)?
+                } catch {
+                    std.sys.IoError { .. } => fail .Operation { message: "Cannot read $path" },
+                }
+                if n == 0 { break }
+            }
+            let data = content.view_of()
+            if st.inode != 0 {
+                inodes.insert(key, name.clone())
+            }
+            let member = TarMember {
+                name: name.clone(),
+                kind: .File,
+                mode: (st.mode.to_u32()) & 0o7777,
+                size: data.len(),
+                mtime,
+            }
+            let _ = safe_member(member, source_root)?
+            write_member(mut out, member, data)
+        }
+        .Other => {
+            fail .Operation { message: "Directory transfers reject special files: $name" }
+        }
+    }
+}
+
+/// Pack a directory into an uncompressed PAX/USTAR tar archive.
+pub fn pack_directory(source: str, include: Option<Vec<str>>) -> Vec<u8> needs { std.sys.Fs } fails { raft.core.RaftError } {
+    let resolved = resolve_allow_missing(source)?
+    let st = match try_stat(resolved) {
+        .Some(value) => value,
+        .None => fail .Operation { message: "Recursive transfer source must be a directory" },
+    }
+    if !(st.kind is .Dir) {
         fail .Operation { message: "Recursive transfer source must be a directory" }
     }
-    fail .Operation { message: "recursive packing is not implemented in the Wave 1A spine" }
+    let allowed: Option<Map<str, bool>> = match include {
+        .None => Option.None,
+        .Some(values) => {
+            let map: Map<str, bool> = Map.new()
+            map.insert(".", true)
+            for value in values {
+                let normalized = normalize_include(value)?
+                map.insert(normalized.clone(), true)
+                add_allowed_parents(mut map, normalized)
+            }
+            Option.Some(map)
+        }
+    }
+    let out: Vec<u8> = []
+    let inodes: Map<str, str> = Map.new()
+    pack_walk(mut out, resolved, resolved, ".", allowed, mut inodes)?
+    let zero = std.Vec.zeroed_u8(1024)
+    out.push_bytes(zero.view_of())
+    out
 }
 
-pub fn unpack_directory(destination: str, expected_size: u64) -> () fails { raft.core.RaftError } {
-    let _ = expected_size
-    fail .Operation { message: "recursive unpacking to $destination is not implemented in the Wave 1A spine" }
+// ---------------------------------------------------------------------------
+// Tar reader and extraction
+// ---------------------------------------------------------------------------
+
+priv fn all_zero(block: [u8]) -> bool {
+    for i in 0..block.len() {
+        if block[i] != 0 { return false }
+    }
+    true
 }
 
-pub fn upload(out: raft.output.Output, args: raft.cli.TransferArgs) -> u8 needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+priv fn cstr_field(block: [u8], start: u64, len: u64) -> str fails { raft.core.RaftError } {
+    let end = start
+    while end < start + len && block[end] != 0 {
+        end += 1
+    }
+    try {
+        std.text.from_utf8_slice(block[start..end])?
+    } catch {
+        std.Malformed { .. } => fail .Operation { message: "Directory transfers reject non-UTF-8 names" },
+    }
+}
+
+priv fn parse_tar_number(block: [u8], start: u64, len: u64) -> i64 fails { raft.core.RaftError } {
+    let first = block[start]
+    if (first & 0x80) != 0 {
+        let first7: i64 = if (first & 0x40) != 0 {
+            (first & 0x7f).to_i64() - 128
+        } else {
+            (first & 0x7f).to_i64()
+        }
+        let mut_value = first7
+        for i in 1..len {
+            mut_value = mut_value * 256 + block[start + i].to_i64()
+        }
+        return mut_value
+    }
+    let mut_start = start
+    let end = start + len
+    while mut_start < end && (block[mut_start] == 0 || block[mut_start] == ' ') {
+        mut_start += 1
+    }
+    if mut_start >= end { return 0 }
+    let value: u64 = 0
+    let mut_value = value
+    let mut_i = mut_start
+    while mut_i < end {
+        let b = block[mut_i]
+        if b == 0 || b == ' ' { break }
+        if b < '0' || b > '7' {
+            fail .Operation { message: "Invalid tar numeric field" }
+        }
+        mut_value = mut_value * 8 + (b - '0').to_u64()
+        mut_i += 1
+    }
+    mut_value.to_i64()
+}
+
+priv fn parse_tar_header(block: [u8]) -> TarHeader fails { raft.core.RaftError } {
+    let stored = parse_tar_number(block, 148, 8)?
+    let sum: u64 = 0
+    for i in 0..512 {
+        let b: u64 = if i >= 148 && i < 156 { 32 } else { block[i].to_u64() }
+        sum += b
+    }
+    if sum != stored.to_u64() {
+        fail .Operation { message: "Invalid tar header checksum" }
+    }
+    let name = cstr_field(block, 0, 100)?
+    let mode = parse_tar_number(block, 100, 8)?.to_u64()
+    let uid = parse_tar_number(block, 108, 8)?.to_u64()
+    let gid = parse_tar_number(block, 116, 8)?.to_u64()
+    let size = parse_tar_number(block, 124, 12)?.to_u64()
+    let mtime = parse_tar_number(block, 136, 12)?
+    let typeflag = block[156]
+    let linkname = cstr_field(block, 157, 100)?
+    let uname = cstr_field(block, 265, 32)?
+    let gname = cstr_field(block, 297, 32)?
+    let prefix = cstr_field(block, 345, 155)?
+    let mut_name = name
+    let mut_type = if typeflag == 0 {
+        if mut_name.ends_with("/") { '5' } else { '0' }
+    } else {
+        typeflag
+    }
+    if mut_type == '5' {
+        mut_name = rstrip_slashes(mut_name)
+    }
+    if !prefix.is_empty() && mut_type != 'L' && mut_type != 'K' {
+        mut_name = "${prefix}/${mut_name}"
+    }
+    TarHeader {
+        name: mut_name,
+        mode: (mode & 0o7777).to_u32(),
+        uid,
+        gid,
+        size,
+        mtime,
+        typeflag: mut_type,
+        linkname,
+        uname,
+        gname,
+    }
+}
+
+priv fn parse_pax_records(data: [u8]) -> Vec<(str, str)> fails { raft.core.RaftError } {
+    let records: Vec<(str, str)> = []
+    let pos: u64 = 0
+    while pos < data.len() && data[pos] != 0 {
+        let at = pos
+        while at < data.len() && data[at] != ' ' {
+            at += 1
+        }
+        if at >= data.len() {
+            fail .Operation { message: "Invalid PAX header" }
+        }
+        let length = std.num.parse_u64(std.text.from_utf8_lossy(data[pos..at])) ?? 0
+        if length < 5 || length > data.len() - pos {
+            fail .Operation { message: "Invalid PAX header" }
+        }
+        let end = pos + length
+        if data[end - 1] != '\n' {
+            fail .Operation { message: "Invalid PAX header" }
+        }
+        let body_start = at + 1
+        let body_end = end - 1
+        let eq = body_start
+        while eq < body_end && data[eq] != '=' {
+            eq += 1
+        }
+        if eq >= body_end {
+            fail .Operation { message: "Invalid PAX header" }
+        }
+        let key = try {
+            std.text.from_utf8_slice(data[body_start..eq])?
+        } catch {
+            std.Malformed { .. } => fail .Operation { message: "Directory transfers reject non-UTF-8 names" },
+        }
+        let value = try {
+            std.text.from_utf8_slice(data[eq + 1..body_end])?
+        } catch {
+            std.Malformed { .. } => fail .Operation { message: "Directory transfers reject non-UTF-8 names" },
+        }
+        records.push((key, value))
+        pos = end
+    }
+    records
+}
+
+priv fn apply_pax(member: TarMember, records: Vec<(str, str)>) -> TarMember {
+    let result = TarMember {
+        name: member.name.clone(),
+        kind: member.kind,
+        linkname: member.linkname.clone(),
+        mode: member.mode,
+        size: member.size,
+        mtime: member.mtime,
+        uid: member.uid,
+        gid: member.gid,
+        uname: member.uname.clone(),
+        gname: member.gname.clone(),
+    }
+    for record in records {
+        let key = record.0.clone()
+        let value = record.1.clone()
+        if key == "path" {
+            result.name = rstrip_slashes(value)
+        } else if key == "linkpath" {
+            result.linkname = value
+        } else if key == "size" {
+            result.size = std.num.parse_u64(value) ?? 0
+        } else if key == "mtime" {
+            let dot = value.find(".") ?? std.u64.MAX
+            let whole = if dot == std.u64.MAX { value.clone() } else { value[0..dot].clone() }
+            result.mtime = std.num.parse_i64(whole) ?? 0
+        } else if key == "uid" {
+            result.uid = std.num.parse_u64(value) ?? 0
+        } else if key == "gid" {
+            result.gid = std.num.parse_u64(value) ?? 0
+        } else if key == "uname" {
+            result.uname = value
+        } else if key == "gname" {
+            result.gname = value
+        }
+    }
+    result
+}
+
+priv fn read_extension(move reader: TarReader, size: u64) -> (Vec<u8>, TarReader) fails { raft.core.RaftError } {
+    if size > reader.data.len() - reader.offset {
+        fail .Operation { message: "Directory archive size mismatch; transfer did not complete" }
+    }
+    let padded = ((size + 511) / 512) * 512
+    if padded > reader.data.len() - reader.offset {
+        fail .Operation { message: "Directory archive size mismatch; transfer did not complete" }
+    }
+    let start = reader.offset
+    let end = start + size
+    let raw = std.slice.to_vec(reader.data[start..end])
+    let next = TarReader {
+        data: reader.data,
+        offset: reader.offset + padded,
+        bytes_read: reader.bytes_read + padded,
+    }
+    (raw, next)
+}
+
+priv fn write_extracted_file(path: str, data: [u8], mode: u32, mtime: i64) needs { std.sys.Fs } fails { raft.core.RaftError } {
+    let fd = try {
+        std.sys.Fs.open(path, .Truncate)?
+    } catch {
+        std.sys.IoError { .. } => fail .Operation { message: "Cannot create $path" },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    fs_write_all(fd, data, path)?
+    fs_set_file_mode(fd, mode, path)?
+    fs_set_times_fd(fd, mtime, path)?
+}
+
+priv fn ensure_parent_dirs(path: str) needs { std.sys.Fs } fails { raft.core.RaftError } {
+    let parent = dirname(path)
+    if parent.is_empty() || parent == "." || parent == "/" { return }
+    let st = try_stat(parent)
+    if st is .Some(value) {
+        if value.kind is .Dir { return }
+        fail .Operation { message: "Cannot create directory $parent" }
+    }
+    fs_make_dir_all(parent)?
+}
+
+priv fn extract_member(move reader: TarReader, member: TarMember, staged: str, mut dirs: Vec<DirFixup>) -> TarReader needs { std.sys.Fs } fails { raft.core.RaftError } {
+    let filtered = safe_member(member, staged)?
+    let target_raw = if filtered.name == "." || filtered.name.is_empty() {
+        staged.clone()
+    } else {
+        join_path(staged, filtered.name)
+    }
+    let target = rstrip_slashes(target_raw)
+    match filtered.kind {
+        .File => {
+            ensure_parent_dirs(target)?
+            if filtered.size > reader.data.len() - reader.offset {
+                fail .Operation { message: "Directory archive size mismatch; transfer did not complete" }
+            }
+            let padded = ((filtered.size + 511) / 512) * 512
+            if padded > reader.data.len() - reader.offset {
+                fail .Operation { message: "Directory archive size mismatch; transfer did not complete" }
+            }
+            let start = reader.offset
+            let end = start + filtered.size
+            write_extracted_file(target, reader.data[start..end], filtered.mode, filtered.mtime)?
+            TarReader {
+                data: reader.data,
+                offset: reader.offset + padded,
+                bytes_read: reader.bytes_read + padded,
+            }
+        }
+        .Dir => {
+            ensure_parent_dirs(target)?
+            let existing = try_stat(target)
+            if existing is .Some(value) {
+                if !(value.kind is .Dir) {
+                    fail .Operation { message: "Cannot create directory $target" }
+                }
+            } else {
+                fs_create_dir(target)?
+            }
+            dirs.push(DirFixup { path: target, mtime: filtered.mtime })
+            reader
+        }
+        .Symlink => {
+            ensure_parent_dirs(target)?
+            let existing = try_lstat(target)
+            if existing is .Some(value) {
+                if value.kind is .Dir {
+                    fail .Operation { message: "Cannot replace directory $target" }
+                }
+                fs_remove(target)?
+            }
+            fs_symlink(filtered.linkname, target)?
+            reader
+        }
+        .Hardlink => {
+            ensure_parent_dirs(target)?
+            let link_target = join_path(staged, filtered.linkname)
+            if !lexists(link_target)? {
+                fail .Operation { message: "Hard link target not found: ${filtered.linkname}" }
+            }
+            let real_target = resolve_allow_missing(link_target)?
+            if !within(staged, real_target) {
+                fail .Operation { message: "${filtered.name} would link to '${real_target}', which is outside the destination" }
+            }
+            fs_link(real_target, target)?
+            let fd = try {
+                std.sys.Fs.open(target, .Read)?
+            } catch {
+                std.sys.IoError { .. } => fail .Operation { message: "Cannot open $target" },
+            }
+            defer std.sys.Fs.close_quiet(move fd)
+            fs_set_file_mode(fd, filtered.mode, target)?
+            fs_set_times_fd(fd, filtered.mtime, target)?
+            reader
+        }
+        .Special => {
+            fail .Operation { message: "Directory transfers reject special files: ${filtered.name}" }
+        }
+    }
+}
+
+/// Unpack a tar archive into a new destination directory without replacing it.
+pub fn unpack_directory(data: [u8], destination: str, expected_size: u64) -> () needs { std.sys.Fs } fails { raft.core.RaftError } {
+    let absolute = if destination.starts_with("/") {
+        normpath(destination)
+    } else {
+        let cwd = resolve_allow_missing(".")?
+        normpath(join_path(cwd, destination))
+    }
+    let name = basename(absolute)
+    let parent_raw = dirname(absolute)
+    let parent = resolve_allow_missing(parent_raw)?
+    let parent_st = match try_stat(parent) {
+        .Some(value) => value,
+        .None => fail .Operation { message: "Destination parent does not exist: $parent_raw" },
+    }
+    if !(parent_st.kind is .Dir) {
+        fail .Operation { message: "Destination parent is not a directory: $parent_raw" }
+    }
+    let resolved_dest = if name.is_empty() { parent.clone() } else { join_path(parent, name) }
+    if lexists(resolved_dest)? {
+        fail .Operation { message: "Recursive destination already exists: $resolved_dest" }
+    }
+    if data.len() == 0 {
+        fail .Operation { message: "empty file" }
+    }
+    let staged = make_unique_dir(parent, TREE_PREFIX)?
+    defer cleanup_tree(staged)
+    let reader = TarReader { data: std.slice.to_vec(data), offset: 0, bytes_read: 0 }
+    let mut_reader = reader
+    let global_pax: Vec<(str, str)> = []
+    let pending_pax: Vec<(str, str)> = []
+    let pending_longname: Option<str> = Option.None
+    let pending_longlink: Option<str> = Option.None
+    let dirs: Vec<DirFixup> = []
+    let mut_global = global_pax
+    let mut_pax = pending_pax
+    let mut_longname = pending_longname
+    let mut_longlink = pending_longlink
+    let mut_dirs = dirs
+    while true {
+        if mut_reader.offset >= mut_reader.data.len() {
+            if mut_longname is .Some(_) || mut_longlink is .Some(_) {
+                fail .Operation { message: "empty header" }
+            }
+            break
+        }
+        if mut_reader.data.len() - mut_reader.offset < 512 {
+            fail .Operation { message: "Directory archive size mismatch; transfer did not complete" }
+        }
+        let start = mut_reader.offset
+        let block = std.slice.to_vec(mut_reader.data[start..start + 512])
+        mut_reader.offset += 512
+        mut_reader.bytes_read += 512
+        if all_zero(block.view_of()) {
+            if mut_longname is .Some(_) || mut_longlink is .Some(_) {
+                fail .Operation { message: "empty header" }
+            }
+            break
+        }
+        let header = parse_tar_header(block.view_of())?
+        if header.typeflag == 'x' || header.typeflag == 'g' {
+            let (raw, next) = read_extension(move mut_reader, header.size)?
+            mut_reader = next
+            let records = parse_pax_records(raw.view_of())?
+            if header.typeflag == 'g' {
+                for record in records {
+                    mut_global.push(record.clone())
+                }
+            } else {
+                for record in records {
+                    mut_pax.push(record.clone())
+                }
+            }
+            continue
+        }
+        if header.typeflag == 'L' || header.typeflag == 'K' {
+            let (raw, next) = read_extension(move mut_reader, header.size)?
+            mut_reader = next
+            let end = raw.len()
+            let mut_end = end
+            while mut_end > 0 && raw[mut_end - 1] == 0 {
+                mut_end -= 1
+            }
+            let text = try {
+                std.text.from_utf8_slice(raw[0..mut_end])?
+            } catch {
+                std.Malformed { .. } => fail .Operation { message: "Directory transfers reject non-UTF-8 names" },
+            }
+            if header.typeflag == 'L' {
+                mut_longname = Option.Some(text)
+            } else {
+                mut_longlink = Option.Some(text)
+            }
+            continue
+        }
+        let kind = match header.typeflag {
+            '0' | '7' => MemberKind.File,
+            '5' => MemberKind.Dir,
+            '2' => MemberKind.Symlink,
+            '1' => MemberKind.Hardlink,
+            _ => MemberKind.Special,
+        }
+        let mut_member = TarMember {
+            name: header.name.clone(),
+            kind,
+            linkname: header.linkname.clone(),
+            mode: header.mode,
+            size: header.size,
+            mtime: header.mtime,
+            uid: header.uid,
+            gid: header.gid,
+            uname: header.uname.clone(),
+            gname: header.gname.clone(),
+        }
+        let with_global = apply_pax(mut_member, mut_global)
+        let with_pax = apply_pax(with_global, mut_pax)
+        let with_long = match mut_longname {
+            .Some(value) => {
+                let updated = with_pax
+                updated.name = value
+                updated
+            }
+            .None => with_pax,
+        }
+        let with_link = match mut_longlink {
+            .Some(value) => {
+                let updated = with_long
+                updated.linkname = value
+                updated
+            }
+            .None => with_long,
+        }
+        let mut_member = with_link
+        if mut_member.kind is .Dir {
+            mut_member.name = rstrip_slashes(mut_member.name)
+        }
+        mut_pax = []
+        mut_longname = Option.None
+        mut_longlink = Option.None
+        mut_reader = extract_member(move mut_reader, mut_member, staged, mut mut_dirs)?
+    }
+    let remaining = mut_reader.data.len() - mut_reader.offset
+    mut_reader.bytes_read += remaining
+    mut_reader.offset = mut_reader.data.len()
+    let transfer = TransferReader {}.record(mut_reader.bytes_read)
+    if transfer.bytes_read != expected_size {
+        fail .Operation { message: "Directory archive size mismatch; transfer did not complete" }
+    }
+    let i = mut_dirs.len()
+    while i > 0 {
+        i -= 1
+        let fixup = mut_dirs[i]
+        let st = try_lstat(fixup.path)
+        if st is .Some(value) {
+            if value.kind is .Dir {
+                let _ = try {
+                    fs_set_times(fixup.path, fixup.mtime)?
+                    true
+                } catch {
+                    raft.core.RaftError.Operation { .. } => false,
+                    raft.core.RaftError.Usage { .. } => false,
+                }
+            }
+        }
+    }
+    publish(staged, resolved_dest)?
+}
+
+// ---------------------------------------------------------------------------
+// Atomic publication and download targets
+// ---------------------------------------------------------------------------
+
+/// Publish a staged tree without replacing an existing destination.
+pub fn publish(source: str, destination: str) -> () needs { std.sys.Fs } fails { raft.core.RaftError } {
+    if lexists(destination)? {
+        fail .Operation { message: "Recursive destination already exists: $destination" }
+    }
+    fs_rename(source, destination)?
+}
+
+/// Write a download through a sibling temporary file and atomic replace.
+pub fn download_target(destination: str, data: [u8]) -> () needs { std.sys.Fs } fails { raft.core.RaftError } {
+    let resolved = resolve_allow_missing(destination)?
+    let name = basename(resolved)
+    if name.is_empty() {
+        fail .Operation { message: "Cannot replace directory $resolved" }
+    }
+    let existing = try_lstat(resolved)
+    if existing is .Some(value) {
+        if value.kind is .Dir {
+            fail .Operation { message: "Cannot replace directory $resolved" }
+        }
+    }
+    let parent = dirname(resolved)
+    let tmp = write_temp_file(parent, DOWNLOAD_PREFIX, data, 0o600)?
+    defer cleanup_file(tmp)
+    try {
+        std.sys.Fs.rename(tmp, resolved)?
+    } catch {
+        std.sys.IoError { .. } => fail .Operation { message: "Cannot replace $resolved" },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Process execution and remote transfers
+// ---------------------------------------------------------------------------
+
+priv fn run_process_stream(argv: Vec<str>, input: [u8]) -> raft.core.RunResult needs { std.sys.Process } fails { raft.core.RaftError } {
+    if argv.len() == 0 {
+        return raft.core.RunResult { code: 1 }
+    }
+    let cmd = std.sys.command(argv[0])
+    for i in 1..argv.len() {
+        std.sys.arg(mut cmd, argv[i])
+    }
+    let spawn_opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: false,
+        reset_sigpipe: false,
+    }
+    let child = try {
+        std.sys.spawn_io(cmd, spawn_opts)?
+    } catch {
+        std.sys.IoError { .. } => fail .Operation { message: "Cannot run ${argv[0]}" },
+    }
+    defer child.abort()
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let _ = try {
+        if input.len() > 0 {
+            let at: u64 = 0
+            while at < input.len() {
+                let end = if at + 65536 < input.len() { at + 65536 } else { input.len() }
+                child.write_all(input[at..end])?
+                at = end
+            }
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    child.close_stdin()
+    let io_ok = try {
+        while child.read_stdout_some(mut out)? > 0 {}
+        while child.read_stderr_some(mut err)? > 0 {}
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !io_ok {
+        fail .Operation { message: "Cannot run ${argv[0]}" }
+    }
+    let exit = try {
+        child.wait_within(std.u64.MAX)?
+    } catch {
+        std.sys.IoError { .. } => fail .Operation { message: "Cannot run ${argv[0]}" },
+    }
+    let code = match exit {
+        .Some(e) => raft.core.exit_code(e),
+        .None => 124,
+    }
+    raft.core.RunResult {
+        code,
+        stdout: out.into_vec(),
+        stderr: err.into_vec(),
+        timed_out: exit is .None,
+    }
+}
+
+priv fn run_remote_stream(location: str, argv: Vec<str>, input: [u8], locked: bool) -> raft.core.RunResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
+    let ssh = raft.transport.remote_argv(location, argv, raft.transport.RemoteOptions { tty: false, locked })?
+    run_process_stream(ssh, input)?
+}
+
+priv fn remote_error(result: raft.core.RunResult) -> raft.core.RaftError {
+    let detail = result.stderr_text().trim().clone()
+    .Operation { message: detail }
+}
+
+priv fn upload_file_argv(box: raft.core.BoxHandle, destination: str) -> Vec<str> {
+    ["file", "push", "-", "${box.name}${destination}"]
+}
+
+priv fn download_file_argv(box: raft.core.BoxHandle, source: str) -> Vec<str> {
+    ["file", "pull", "${box.name}${source}", "-"]
+}
+
+priv fn upload_tree_argv(box: raft.core.BoxHandle, destination: str, size: u64) -> Vec<str> {
+    [
+        "exec",
+        box.name.clone(),
+        "--",
+        "sh",
+        "-c",
+        GUEST_UNPACK_SCRIPT,
+        "raft-files",
+        "unpack",
+        destination.clone(),
+        "${size}",
+    ]
+}
+
+priv fn download_tree_argv(box: raft.core.BoxHandle, source: str) -> Vec<str> {
+    [
+        "exec",
+        box.name.clone(),
+        "--",
+        "sh",
+        "-c",
+        GUEST_PACK_SCRIPT,
+        "raft-files",
+        "pack",
+        source.clone(),
+    ]
+}
+
+priv fn upload_file(box: raft.core.BoxHandle, args: raft.cli.TransferArgs) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
+    if !args.destination.starts_with("/") {
+        fail .Operation { message: "Guest file path must be absolute" }
+    }
+    let data = fs_read(args.source)?
+    let argv = upload_file_argv(box, args.destination)
+    let result = run_remote_stream(box.location, argv, data.view_of(), false)?
+    if result.code != 0 {
+        fail remote_error(result)
+    }
+}
+
+priv fn download_file(box: raft.core.BoxHandle, args: raft.cli.TransferArgs) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
+    if !args.source.starts_with("/") {
+        fail .Operation { message: "Guest file path must be absolute" }
+    }
+    let argv = download_file_argv(box, args.source)
+    let result = run_remote_stream(box.location, argv, [], false)?
+    if result.code != 0 {
+        fail remote_error(result)
+    }
+    download_target(args.destination, result.stdout)?
+}
+
+priv fn upload_tree(box: raft.core.BoxHandle, args: raft.cli.TransferArgs) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
+    if !args.destination.starts_with("/") {
+        fail .Operation { message: "Guest file path must be absolute" }
+    }
+    let destination = normpath(args.destination)
+    let archive = pack_directory(args.source, Option.None)?
+    let size = archive.len()
+    let argv = upload_tree_argv(box, destination, size)
+    let result = run_remote_stream(box.location, argv, archive.view_of(), false)?
+    if result.code != 0 {
+        fail remote_error(result)
+    }
+}
+
+priv fn download_tree(box: raft.core.BoxHandle, args: raft.cli.TransferArgs) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
+    if !args.source.starts_with("/") {
+        fail .Operation { message: "Guest file path must be absolute" }
+    }
+    let argv = download_tree_argv(box, args.source)
+    let result = run_remote_stream(box.location, argv, [], false)?
+    if result.code != 0 {
+        fail remote_error(result)
+    }
+    let size = result.stdout.len()
+    unpack_directory(result.stdout, args.destination, size)?
+}
+
+pub fn upload(out: raft.output.Output, args: raft.cli.TransferArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
+    let _ = out
     let box = raft.transport.parse_handle(args.handle)?
     let _ = raft.transport.instance(box.location, box.name)?
     if args.recursive {
-        raft.transport.transfer_tree(args, box.location, box.name, true)?
+        upload_tree(box, args)?
     } else {
-        raft.transport.transfer(args, box.location, box.name, true)?
+        upload_file(box, args)?
     }
     0
 }
 
-pub fn download(out: raft.output.Output, args: raft.cli.TransferArgs) -> u8 needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+pub fn download(out: raft.output.Output, args: raft.cli.TransferArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
+    let _ = out
     let box = raft.transport.parse_handle(args.handle)?
     let _ = raft.transport.instance(box.location, box.name)?
     if args.recursive {
-        raft.transport.transfer_tree(args, box.location, box.name, false)?
+        download_tree(box, args)?
     } else {
-        raft.transport.transfer(args, box.location, box.name, false)?
+        download_file(box, args)?
     }
     0
 }
 
-pub fn sync(out: raft.output.Output, args: raft.cli.SyncArgs) -> u8 needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+// ---------------------------------------------------------------------------
+// Sync
+// ---------------------------------------------------------------------------
+
+priv fn sync_guest_path(value: str) -> str fails { raft.core.RaftError } {
+    let checked = try {
+        raft.run.guest_path(value)?
+    } catch {
+        raft.core.RaftError.Usage { message } => fail .Operation { message },
+        raft.core.RaftError.Operation { message } => fail .Operation { message },
+    }
+    normpath(checked)
+}
+
+priv fn escape_rsync_filter(path: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == '\\' || b == '*' || b == '?' || b == '[' {
+            out.push_byte('\\')
+        }
+        out.push_byte(b)
+    }
+    out.to_str() ?? path.clone()
+}
+
+/// Inputs for building one rsync invocation.
+pub struct SyncPlan {
+    pub location: str = ""
+    pub name: str = ""
+    pub source: str = ""
+    pub destination: str = ""
+    pub selected: Option<Vec<str>> = Option.None
+    pub dry_run: bool = false
+}
+
+/// Build the rsync argv and NUL-separated filter stream for one sync run.
+pub fn sync_plan(req: SyncPlan) -> (Vec<str>, Vec<u8>) needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+    let entry = raft.config.settings(req.location)?
+    if entry.is_plugin() {
+        fail .Operation { message: "${req.location} is a plugin location; this operation requires Incus" }
+    }
+    let filters: Option<Vec<u8>> = match req.selected {
+        .None => Option.None,
+        .Some(paths) => {
+            let allowed: Map<str, bool> = Map.new()
+            for path in paths {
+                allowed.insert(path.clone(), true)
+                let parent = dirname(path)
+                let current = parent
+                while current != "." && !current.is_empty() {
+                    allowed.insert(current.clone(), true)
+                    let next = dirname(current)
+                    if next == current { break }
+                    current = next
+                }
+            }
+            let keys = allowed.keys()
+            keys.sort()
+            let bytes = std.bytes.Bytes.new()
+            for path in keys {
+                let rule = "+ /${escape_rsync_filter(path)}"
+                bytes.push_str(rule)
+                bytes.push_byte(0)
+            }
+            bytes.push_str("- *")
+            bytes.push_byte(0)
+            Option.Some(bytes.into_vec())
+        }
+    }
+    let receiver = raft.core.shell_join(["sudo", "-n", "incus", "--project", raft.core.PROJECT, "exec", req.name.clone(), "--", "rsync"])
+    let command: Vec<str> = [
+        "rsync",
+        "--recursive",
+        "--links",
+        "--safe-links",
+        "--times",
+        "--perms",
+        "--checksum",
+        "--omit-dir-times",
+        "--itemize-changes",
+        "--secluded-args",
+        "--rsync-path",
+        receiver,
+        "-e",
+        "ssh -T -o BatchMode=yes -o ConnectTimeout=10",
+    ]
+    if filters is .Some(_) {
+        command.push("--from0")
+        command.push("--filter=merge -")
+    }
+    if req.dry_run {
+        command.push("--dry-run")
+    }
+    command.push("--")
+    command.push("${req.source}/")
+    command.push("${entry.ssh}:${req.destination}/")
+    let filter_bytes: Vec<u8> = match filters {
+        .Some(value) => value,
+        .None => [],
+    }
+    (command, filter_bytes)
+}
+
+pub fn sync(out: raft.output.Output, args: raft.cli.SyncArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { raft.core.RaftError } {
     let box = raft.transport.parse_handle(args.handle)?
     let _ = raft.transport.instance(box.location, box.name)?
-    raft.transport.sync_source(args, box.location, box.name)?
-    0
+    let rsync_path = match raft.host.which("rsync") {
+        .Some(value) => value,
+        .None => fail .Operation { message: "sync requires rsync on the controller; install rsync first" },
+    }
+    let resolved = resolve_allow_missing(args.source)?
+    let source_st = match try_stat(resolved) {
+        .Some(value) => value,
+        .None => fail .Operation { message: "Sync source must be a directory" },
+    }
+    if !(source_st.kind is .Dir) {
+        fail .Operation { message: "Sync source must be a directory" }
+    }
+    let destination = sync_guest_path(args.destination)?
+    if destination == "/" {
+        fail .Operation { message: "Sync destination must not be the guest root directory" }
+    }
+    let selected: Option<Vec<str>> = if args.all {
+        Option.None
+    } else {
+        Option.Some(raft.run.git_files(resolved)?)
+    }
+    let (command, filters) = sync_plan(SyncPlan { location: box.location.clone(), name: box.name.clone(), source: resolved, destination, selected, dry_run: args.dry_run })?
+    command[0] = rsync_path
+    let result = run_process_stream(command, filters)?
+    let _ = try {
+        raft.output.stdout_bytes(out, result.stdout)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = try {
+        raft.output.stderr_bytes(out, result.stderr)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    result.code
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+priv fn test_temp_dir(prefix: str) -> str needs { std.sys.Fs } fails { raft.core.RaftError } {
+    make_unique_dir("/tmp", prefix)?
+}
+
+test "transfer reader counts physical bytes" {
+    let r = TransferReader {}
+    let r = r.record(512)
+    let r = r.record(1024)
+    assert r.bytes_read == 1536
 }
 
 test "safe member rejects absolute and special paths" {
-    safe_member("./a/b", "file")?
-    let absolute = try {
-        safe_member("/etc/passwd", "file")?
-        false
-    } catch {
-        raft.core.RaftError.Operation { message } => message.contains("absolute paths"),
-        raft.core.RaftError.Usage { .. } => false,
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/tmp/work")?
+        let ok = safe_member(TarMember { name: "./a/b", kind: .File }, "/tmp/work")?
+        assert ok.name == "./a/b"
+        let absolute = try {
+            let _ = safe_member(TarMember { name: "/etc/passwd", kind: .File }, "/tmp/work")?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message == "Directory transfers reject absolute paths: /etc/passwd",
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert absolute
+        let special = try {
+            let _ = safe_member(TarMember { name: "./fifo", kind: .Special }, "/tmp/work")?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message == "Directory transfers reject special files: ./fifo",
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert special
     }
-    assert absolute
-    let special = try {
-        safe_member("./fifo", "fifo")?
-        false
-    } catch {
-        raft.core.RaftError.Operation { message } => message.contains("special files"),
-        raft.core.RaftError.Usage { .. } => false,
+}
+
+test "safe member rejects traversal and escaping links" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/tmp/work")?
+        let traversal = try {
+            let _ = safe_member(TarMember { name: "../escape", kind: .File }, "/tmp/work")?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message.contains("outside the destination"),
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert traversal
+        let symlink = try {
+            let _ = safe_member(TarMember { name: "./link", kind: .Symlink, linkname: "../../escape" }, "/tmp/work")?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message.contains("outside the destination"),
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert symlink
+        let absolute_link = try {
+            let _ = safe_member(TarMember { name: "./link", kind: .Symlink, linkname: "/etc/shadow" }, "/tmp/work")?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message.contains("absolute link target"),
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert absolute_link
+        let hardlink = try {
+            let _ = safe_member(TarMember { name: "./hard", kind: .Hardlink, linkname: "../escape" }, "/tmp/work")?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message.contains("outside the destination"),
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert hardlink
     }
-    assert special
+}
+
+test "safe member normalizes links and sanitizes modes" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/tmp/work")?
+        let link = safe_member(TarMember { name: "./link", kind: .Symlink, linkname: "./a", mode: 0o777 }, "/tmp/work")?
+        assert link.linkname == "a"
+        assert link.mode == 0
+        let hard = safe_member(TarMember { name: "./hard", kind: .Hardlink, linkname: "./a", mode: 0o777 }, "/tmp/work")?
+        assert hard.linkname == "a"
+        assert hard.mode == 0o755
+        let file = safe_member(TarMember { name: "./run", kind: .File, mode: 0o777 }, "/tmp/work")?
+        assert file.mode == 0o755
+        let no_exec = safe_member(TarMember { name: "./data", kind: .File, mode: 0o400 }, "/tmp/work")?
+        assert no_exec.mode == 0o600
+        let dir = safe_member(TarMember { name: "./dir", kind: .Dir, mode: 0o777 }, "/tmp/work")?
+        assert dir.mode == 0
+    }
 }
 
 test "publish refuses existing destination" {
@@ -126,7 +1802,7 @@ test "publish refuses existing destination" {
             publish("/tmp/work/source", "/tmp/work/destination")?
             false
         } catch {
-            raft.core.RaftError.Operation { message } => message.contains("already exists"),
+            raft.core.RaftError.Operation { message } => message == "Recursive destination already exists: /tmp/work/destination",
             raft.core.RaftError.Usage { .. } => false,
         }
         assert refused
@@ -135,10 +1811,603 @@ test "publish refuses existing destination" {
     }
 }
 
-test "download target writes atomically" {
+test "download target writes atomically and refuses directories" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/tmp")?
         download_target("/tmp/out.bin", std.bytes.of_str("payload"))?
         assert std.sys.Fs.read_text("/tmp/out.bin")? == "payload"
+        download_target("/tmp/out.bin", std.bytes.of_str("replacement"))?
+        assert std.sys.Fs.read_text("/tmp/out.bin")? == "replacement"
+    }
+    provide { std.sys.SystemFs } {
+        let dir = test_temp_dir("raft-files-dl-")?
+        defer cleanup_tree(dir)
+        let target = join_path(dir, "artifact")
+        download_target(target, std.bytes.of_str("old"))?
+        download_target(target, std.bytes.of_str("new"))?
+        assert std.sys.Fs.read_text(target)? == "new"
+        let existing = join_path(dir, "existing-directory")
+        std.sys.Fs.create_dir_mode(existing, 0o755)?
+        let refused = try {
+            download_target(existing, std.bytes.of_str("cannot"))?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message.contains("Cannot replace directory"),
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert refused
+        let listing = std.sys.Fs.list_lossless(dir)?
+        for entry in listing.entries {
+            assert !entry.name.starts_with(".raft-")
+        }
     }
 }
+
+test "pack and unpack round trip preserves tree metadata" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let root = test_temp_dir("raft-files-tree-")?
+        defer cleanup_tree(root)
+        let source = join_path(root, "source")
+        std.sys.Fs.create_dir_mode(source, 0o755)?
+        std.sys.Fs.write(join_path(source, "binary"), std.bytes.of_str("payload"))?
+        write_extracted_file(join_path(source, "run"), std.bytes.of_str("#!/bin/sh\n"), 0o755, 0)?
+        std.sys.Fs.symlink("binary", join_path(source, "link"))?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(join_path(source, "binary")), std.path.OsPath.from_str(join_path(source, "hard")))?
+        std.sys.Fs.create_dir_mode(join_path(source, "empty"), 0o755)?
+        let archive = pack_directory(source, Option.None)?
+        assert archive.len() > 1024
+        let destination = join_path(root, "download")
+        unpack_directory(archive, destination, archive.len())?
+        assert std.sys.Fs.read_text(join_path(destination, "binary"))? == "payload"
+        let link_st = std.sys.Fs.lstat(join_path(destination, "link"))?
+        assert link_st.kind is .Symlink
+        assert std.sys.Fs.read_link(join_path(destination, "link"))? == "binary"
+        let binary_st = std.sys.Fs.lstat(join_path(destination, "binary"))?
+        let hard_st = std.sys.Fs.lstat(join_path(destination, "hard"))?
+        assert binary_st.inode == hard_st.inode
+        let run_st = std.sys.Fs.lstat(join_path(destination, "run"))?
+        assert (run_st.mode & 0o777) == 0o755
+        let empty_st = std.sys.Fs.lstat(join_path(destination, "empty"))?
+        assert empty_st.kind is .Dir
+    }
+}
+
+test "pack include filter keeps selected paths and parents" {
+    provide { std.sys.SystemFs } {
+        let root = test_temp_dir("raft-files-filter-")?
+        defer cleanup_tree(root)
+        let source = join_path(root, "source")
+        std.sys.Fs.create_dir_mode(source, 0o755)?
+        std.sys.Fs.make_dir_all(join_path(source, "nested"))?
+        std.sys.Fs.write(join_path(source, "keep"), std.bytes.of_str("keep"))?
+        std.sys.Fs.write(join_path(source, "nested/keep"), std.bytes.of_str("nested"))?
+        std.sys.Fs.write(join_path(source, "drop"), std.bytes.of_str("drop"))?
+        std.sys.Fs.make_dir_all(join_path(source, ".git"))?
+        std.sys.Fs.write(join_path(source, ".git/secret"), std.bytes.of_str("secret"))?
+        let archive = pack_directory(source, Option.Some(["keep", "nested/keep"]))?
+        let destination = join_path(root, "out")
+        unpack_directory(archive, destination, archive.len())?
+        assert std.sys.Fs.exists(join_path(destination, "keep"))?
+        assert std.sys.Fs.exists(join_path(destination, "nested/keep"))?
+        assert !std.sys.Fs.exists(join_path(destination, "drop"))?
+        assert !std.sys.Fs.exists(join_path(destination, ".git"))?
+        for bad in ["../outside", "/absolute", "nested/.git/secret"] {
+            let refused = try {
+                let _ = pack_directory(source, Option.Some([bad.clone()]))?
+                false
+            } catch {
+                raft.core.RaftError.Operation { message } => message == "Invalid filtered upload path: $bad",
+                raft.core.RaftError.Usage { .. } => false,
+            }
+            assert refused
+        }
+    }
+}
+
+test "pack rejects missing source, special files and escaping links" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let root = test_temp_dir("raft-files-reject-")?
+        defer cleanup_tree(root)
+        let missing = try {
+            let _ = pack_directory(join_path(root, "missing"), Option.None)?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message == "Recursive transfer source must be a directory",
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert missing
+        let file_source = join_path(root, "file")
+        std.sys.Fs.write(file_source, std.bytes.of_str("x"))?
+        let not_dir = try {
+            let _ = pack_directory(file_source, Option.None)?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message == "Recursive transfer source must be a directory",
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert not_dir
+        let source = join_path(root, "source")
+        std.sys.Fs.create_dir_mode(source, 0o755)?
+        std.sys.Fs.symlink("../../escape", join_path(source, "unsafe"))?
+        let escaped = try {
+            let _ = pack_directory(source, Option.None)?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message.contains("outside the destination"),
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert escaped
+        std.sys.Fs.remove(join_path(source, "unsafe"))?
+        let fifo = join_path(source, "fifo")
+        let made = try {
+            let cmd = std.sys.command("mkfifo")
+            std.sys.arg(mut cmd, fifo)
+            let out = std.sys.Process.run(cmd)?
+            match out.status { .Code { code } => code == 0, _ => false }
+        } catch {
+            std.sys.IoError { .. } => false,
+            std.sys.Nonzero { .. } => false,
+        }
+        assert made
+        let special = try {
+            let _ = pack_directory(source, Option.None)?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message == "Directory transfers reject special files: ./fifo",
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert special
+    }
+}
+
+test "pack handles long and non-ASCII names with PAX headers" {
+    provide { std.sys.SystemFs } {
+        let root = test_temp_dir("raft-files-pax-")?
+        defer cleanup_tree(root)
+        let source = join_path(root, "source")
+        std.sys.Fs.create_dir_mode(source, 0o755)?
+        let long_name = "a-very-long-directory-name-that-exceeds-one-hundred-bytes-in-total-length-for-pax-header-coverage"
+        std.sys.Fs.make_dir_all(join_path(source, long_name))?
+        std.sys.Fs.write(join_path(source, "${long_name}/file.txt"), std.bytes.of_str("long"))?
+        std.sys.Fs.write(join_path(source, "café.txt"), std.bytes.of_str("unicode"))?
+        let long_target = "${long_name}/file.txt"
+        std.sys.Fs.symlink(long_target, join_path(source, "longlink"))?
+        std.sys.Fs.write(join_path(source, "line\nbreak"), std.bytes.of_str("newline"))?
+        std.sys.Fs.write(join_path(source, "a*b?c[d]"), std.bytes.of_str("glob"))?
+        let archive = pack_directory(source, Option.None)?
+        let destination = join_path(root, "out")
+        unpack_directory(archive, destination, archive.len())?
+        assert std.sys.Fs.read_text(join_path(destination, "${long_name}/file.txt"))? == "long"
+        assert std.sys.Fs.read_text(join_path(destination, "café.txt"))? == "unicode"
+        assert std.sys.Fs.read_link(join_path(destination, "longlink"))? == long_target
+        assert std.sys.Fs.read_text(join_path(destination, "line\nbreak"))? == "newline"
+        assert std.sys.Fs.read_text(join_path(destination, "a*b?c[d]"))? == "glob"
+    }
+}
+
+test "unpack rejects unsafe archives and leaves no staging" {
+    provide { std.sys.SystemFs } {
+        let root = test_temp_dir("raft-files-unsafe-")?
+        defer cleanup_tree(root)
+        let cases: Vec<TarMember> = [
+            TarMember { name: "../escape", kind: .File },
+            TarMember { name: "/absolute", kind: .File },
+            TarMember { name: "./link", kind: .Symlink, linkname: "../../escape" },
+            TarMember { name: "./link", kind: .Symlink, linkname: "/etc/shadow" },
+            TarMember { name: "./hard", kind: .Hardlink, linkname: "../escape" },
+            TarMember { name: "./pipe", kind: .Special },
+        ]
+        for member in cases {
+            let archive: Vec<u8> = []
+            write_member(mut archive, member, [])
+            archive.push_bytes(std.Vec.zeroed_u8(1024).view_of())
+            let destination = join_path(root, "output")
+            let refused = try {
+                unpack_directory(archive, destination, archive.len())?
+                false
+            } catch {
+                raft.core.RaftError.Operation { .. } => true,
+                raft.core.RaftError.Usage { .. } => false,
+            }
+            assert refused
+            assert !std.sys.Fs.exists(destination)?
+            let listing = std.sys.Fs.list_lossless(root)?
+            for entry in listing.entries {
+                assert !entry.name.starts_with(".raft-tree-")
+            }
+        }
+        let chr_archive: Vec<u8> = []
+        write_header(mut chr_archive, "./device", "", 0o644, 0, 0, '3')
+        chr_archive.push_bytes(std.Vec.zeroed_u8(1024).view_of())
+        let chr_refused = try {
+            unpack_directory(chr_archive, join_path(root, "device-out"), chr_archive.len())?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message == "Directory transfers reject special files: ./device",
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert chr_refused
+        let empty_refused = try {
+            unpack_directory([], join_path(root, "empty-out"), 0)?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message == "empty file",
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert empty_refused
+    }
+}
+
+test "unpack normalizes traversal names and reads legacy headers" {
+    provide { std.sys.SystemFs } {
+        let root = test_temp_dir("raft-files-legacy-")?
+        defer cleanup_tree(root)
+        let traversal_archive: Vec<u8> = []
+        write_member(mut traversal_archive, TarMember { name: "a/../b", kind: .File, size: 1 }, std.bytes.of_str("x"))
+        traversal_archive.push_bytes(std.Vec.zeroed_u8(1024).view_of())
+        let traversal_out = join_path(root, "traversal")
+        unpack_directory(traversal_archive, traversal_out, traversal_archive.len())?
+        assert std.sys.Fs.read_text(join_path(traversal_out, "b"))? == "x"
+        assert !std.sys.Fs.exists(join_path(traversal_out, "a"))?
+        let areg_archive: Vec<u8> = []
+        write_header(mut areg_archive, "./legacy", "", 0o644, 1, 0, 0)
+        areg_archive.push_bytes(std.bytes.of_str("y"))
+        areg_archive.push_bytes(std.Vec.zeroed_u8(511).view_of())
+        areg_archive.push_bytes(std.Vec.zeroed_u8(1024).view_of())
+        let areg_out = join_path(root, "areg")
+        unpack_directory(areg_archive, areg_out, areg_archive.len())?
+        assert std.sys.Fs.read_text(join_path(areg_out, "legacy"))? == "y"
+        let long_name = "a-very-long-directory-name-that-exceeds-one-hundred-bytes-in-total-length-for-gnu-longname-coverage"
+        let gnu_archive: Vec<u8> = []
+        let long_data = std.bytes.of_str("${long_name}\0")
+        write_header(mut gnu_archive, "././@LongLink", "", 0, long_data.len(), 0, 'L')
+        gnu_archive.push_bytes(long_data.view_of())
+        let long_pad = (512 - (long_data.len() % 512)) % 512
+        for _ in 0..long_pad { gnu_archive.push_byte(0) }
+        write_header(mut gnu_archive, "./placeholder", "", 0o644, 1, 0, '0')
+        gnu_archive.push_bytes(std.bytes.of_str("z"))
+        gnu_archive.push_bytes(std.Vec.zeroed_u8(511).view_of())
+        gnu_archive.push_bytes(std.Vec.zeroed_u8(1024).view_of())
+        let gnu_out = join_path(root, "gnu")
+        unpack_directory(gnu_archive, gnu_out, gnu_archive.len())?
+        assert std.sys.Fs.read_text(join_path(gnu_out, long_name))? == "z"
+        let long_link_target = "target-${long_name}"
+        let gnu_link_archive: Vec<u8> = []
+        let long_link_data = std.bytes.of_str("${long_link_target}\0")
+        write_header(mut gnu_link_archive, "././@LongLink", "", 0, long_link_data.len(), 0, 'K')
+        gnu_link_archive.push_bytes(long_link_data.view_of())
+        let long_link_pad = (512 - (long_link_data.len() % 512)) % 512
+        for _ in 0..long_link_pad { gnu_link_archive.push_byte(0) }
+        write_header(mut gnu_link_archive, "./longlink", "", 0o777, 0, 0, '2')
+        gnu_link_archive.push_bytes(std.Vec.zeroed_u8(1024).view_of())
+        let gnu_link_out = join_path(root, "gnulink")
+        unpack_directory(gnu_link_archive, gnu_link_out, gnu_link_archive.len())?
+        assert std.sys.Fs.read_link(join_path(gnu_link_out, "longlink"))? == long_link_target
+        let pax_size_archive: Vec<u8> = []
+        write_pax_header(mut pax_size_archive, [("size", "1")])
+        write_header(mut pax_size_archive, "./paxsize", "", 0o644, 0, 0, '0')
+        pax_size_archive.push_bytes(std.bytes.of_str("q"))
+        pax_size_archive.push_bytes(std.Vec.zeroed_u8(511).view_of())
+        pax_size_archive.push_bytes(std.Vec.zeroed_u8(1024).view_of())
+        let pax_size_out = join_path(root, "paxsize")
+        unpack_directory(pax_size_archive, pax_size_out, pax_size_archive.len())?
+        assert std.sys.Fs.read_text(join_path(pax_size_out, "paxsize"))? == "q"
+        let slash_archive: Vec<u8> = []
+        write_header(mut slash_archive, "./slashfile/", "", 0o644, 1, 0, '0')
+        slash_archive.push_bytes(std.bytes.of_str("s"))
+        slash_archive.push_bytes(std.Vec.zeroed_u8(511).view_of())
+        slash_archive.push_bytes(std.Vec.zeroed_u8(1024).view_of())
+        let slash_out = join_path(root, "slash")
+        unpack_directory(slash_archive, slash_out, slash_archive.len())?
+        assert std.sys.Fs.read_text(join_path(slash_out, "slashfile"))? == "s"
+        let replace_archive: Vec<u8> = []
+        write_member(mut replace_archive, TarMember { name: "./x", kind: .Dir }, [])
+        write_member(mut replace_archive, TarMember { name: "./x", kind: .Symlink, linkname: "y" }, [])
+        replace_archive.push_bytes(std.Vec.zeroed_u8(1024).view_of())
+        let replace_refused = try {
+            unpack_directory(replace_archive, join_path(root, "replace"), replace_archive.len())?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message.contains("Cannot replace directory"),
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert replace_refused
+        assert !std.sys.Fs.exists(join_path(root, "replace"))?
+    }
+}
+
+test "unpack rejects truncated archives and existing destinations" {
+    provide { std.sys.SystemFs } {
+        let root = test_temp_dir("raft-files-trunc-")?
+        defer cleanup_tree(root)
+        let source = join_path(root, "source")
+        std.sys.Fs.create_dir_mode(source, 0o755)?
+        std.sys.Fs.write(join_path(source, "first"), std.bytes.of_str("x"))?
+        std.sys.Fs.write(join_path(source, "second"), std.bytes.of_str("y"))?
+        let complete = pack_directory(source, Option.None)?
+        let truncated = complete.slice(0, 1024)
+        let destination = join_path(root, "truncated")
+        let refused = try {
+            unpack_directory(truncated, destination, complete.len())?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message == "Directory archive size mismatch; transfer did not complete",
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert refused
+        assert !std.sys.Fs.exists(destination)?
+        let existing = join_path(root, "existing")
+        std.sys.Fs.create_dir_mode(existing, 0o755)?
+        let refused_existing = try {
+            unpack_directory(complete, existing, complete.len())?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message == "Recursive destination already exists: $existing",
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert refused_existing
+        let listing = std.sys.Fs.list_lossless(root)?
+        for entry in listing.entries {
+            assert !entry.name.starts_with(".raft-tree-")
+        }
+    }
+}
+
+test "unpack rejects destination symlink without following it" {
+    provide { std.sys.SystemFs } {
+        let root = test_temp_dir("raft-files-symlink-")?
+        defer cleanup_tree(root)
+        let outside = join_path(root, "outside")
+        std.sys.Fs.create_dir_mode(outside, 0o755)?
+        let link = join_path(root, "destination")
+        std.sys.Fs.symlink(outside, link)?
+        let archive: Vec<u8> = []
+        archive.push_bytes(std.Vec.zeroed_u8(1024).view_of())
+        let refused = try {
+            unpack_directory(archive, link, 1024)?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message.contains("already exists"),
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert refused
+        assert std.sys.Fs.lstat(link)?.kind is .Symlink
+        let listing = std.sys.Fs.list_lossless(outside)?
+        assert listing.entries.len() == 0
+    }
+}
+
+test "sync plan builds filters and argv" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Fs.make_dir_all("/home/tester/.config/raft")?
+        std.sys.Fs.write("/home/tester/.config/raft/incus.json", std.bytes.of_str("{\"lab\":{\"ssh\":\"lab-host\"}}"))?
+        let selected: Vec<str> = ["space name", "a*b", "a?b", "a[b]", "back\\slash", "line\nbreak", "back\\*star", "nested/file"]
+        let (command, filters) = sync_plan(SyncPlan { location: "lab", name: "rf-0123456789abcdef", source: "/tmp/source", destination: "/workspace/sync target", selected: Option.Some(selected), dry_run: true })?
+        assert command[0] == "rsync"
+        assert command.contains("--recursive")
+        assert command.contains("--links")
+        assert command.contains("--safe-links")
+        assert command.contains("--times")
+        assert command.contains("--perms")
+        assert command.contains("--checksum")
+        assert command.contains("--omit-dir-times")
+        assert command.contains("--itemize-changes")
+        assert command.contains("--secluded-args")
+        assert command.contains("--from0")
+        assert command.contains("--filter=merge -")
+        assert command.contains("--dry-run")
+        assert command[command.len() - 2] == "/tmp/source/"
+        assert command[command.len() - 1] == "lab-host:/workspace/sync target/"
+        let receiver = command[command.index_of("--rsync-path")? + 1]
+        assert receiver == "sudo -n incus --project raft exec rf-0123456789abcdef -- rsync"
+        let ssh_engine = command[command.index_of("-e")? + 1]
+        assert ssh_engine == "ssh -T -o BatchMode=yes -o ConnectTimeout=10"
+        let text = std.text.from_utf8_lossy(filters)
+        assert text.contains("+ /a\\*b\0")
+        assert text.contains("+ /a\\?b\0")
+        assert text.contains("+ /a\\[b]\0")
+        assert text.contains("+ /back\\\\slash\0")
+        assert text.contains("+ /back\\\\\\*star\0")
+        assert text.ends_with("- *\0")
+        let (all_command, all_filters) = sync_plan(SyncPlan { location: "lab", name: "rf-0123456789abcdef", source: "/tmp/source", destination: "/workspace/sync target", selected: Option.None, dry_run: false })?
+        assert !all_command.contains("--from0")
+        assert !all_command.contains("--dry-run")
+        assert all_filters.len() == 0
+        let (empty_command, empty_filters) = sync_plan(SyncPlan { location: "lab", name: "rf-0123456789abcdef", source: "/tmp/source", destination: "/workspace/sync target", selected: Option.Some([]), dry_run: false })?
+        assert empty_command.contains("--from0")
+        assert std.text.from_utf8_lossy(empty_filters) == "- *\0"
+    }
+}
+
+test "sync validation errors" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Env.Test.set("PATH", "/nonexistent")
+        std.sys.Fs.make_dir_all("/home/tester/.config/raft")?
+        std.sys.Fs.write("/home/tester/.config/raft/incus.json", std.bytes.of_str("{\"lab\":{\"ssh\":\"lab-host\"}}"))?
+        let out = raft.output.Output { json: false }
+        let args = raft.cli.SyncArgs { handle: "lab:rf-0123456789abcdef", source: "/tmp/missing", destination: "/workspace/out" }
+        let missing_rsync = try {
+            let _ = sync(out, args)?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message == "sync requires rsync on the controller; install rsync first",
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert missing_rsync
+    }
+}
+
+
+
+
+test "transfer validation errors" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.SystemProcess } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Fs.make_dir_all("/home/tester/.config/raft")?
+        std.sys.Fs.write("/home/tester/.config/raft/incus.json", std.bytes.of_str("{\"lab\":{\"ssh\":\"lab-host\"}}"))?
+        let out = raft.output.Output { json: false }
+        let handle = "lab:rf-0123456789abcdef"
+        let upload_args = raft.cli.TransferArgs { handle: handle.clone(), source: "/tmp/source", destination: "relative", recursive: false }
+        let upload_refused = try {
+            let _ = upload(out, upload_args)?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message == "Guest file path must be absolute",
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert upload_refused
+        let download_args = raft.cli.TransferArgs { handle: handle.clone(), source: "relative", destination: "/tmp/out", recursive: false }
+        let download_refused = try {
+            let _ = download(out, download_args)?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message == "Guest file path must be absolute",
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert download_refused
+        let recursive_upload = raft.cli.TransferArgs { handle: handle.clone(), source: "/tmp/source", destination: "relative", recursive: true }
+        let recursive_upload_refused = try {
+            let _ = upload(out, recursive_upload)?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message == "Guest file path must be absolute",
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert recursive_upload_refused
+        let recursive_download = raft.cli.TransferArgs { handle: handle.clone(), source: "relative", destination: "/tmp/out", recursive: true }
+        let recursive_download_refused = try {
+            let _ = download(out, recursive_download)?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message == "Guest file path must be absolute",
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert recursive_download_refused
+        let missing_source = raft.cli.TransferArgs { handle: handle.clone(), source: "/tmp/missing", destination: "/workspace/out", recursive: false }
+        let missing_refused = try {
+            let _ = upload(out, missing_source)?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message == "Cannot read /tmp/missing",
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert missing_refused
+    }
+}
+
+test "sync runs rsync with filters and forwards output" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        let root = test_temp_dir("raft-files-sync-")?
+        defer cleanup_tree(root)
+        let home = join_path(root, "home")
+        std.sys.Fs.make_dir_all(join_path(home, ".config/raft"))?
+        std.sys.Fs.write(join_path(home, ".config/raft/incus.json"), std.bytes.of_str("{\"lab\":{\"ssh\":\"lab-host\"}}"))?
+        let bin = join_path(root, "bin")
+        std.sys.Fs.create_dir_mode(bin, 0o755)?
+        let args_path = join_path(root, "rsync-args")
+        let stdin_path = join_path(root, "rsync-stdin")
+        let script = "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"${args_path}\"\ncat > \"${stdin_path}\"\nprintf 'rsync-out\\n'\nprintf 'rsync-err\\n' >&2\nexit 0\n"
+        write_extracted_file(join_path(bin, "rsync"), std.bytes.of_str(script), 0o755, 0)?
+        std.sys.Env.Test.set("HOME", home)
+        std.sys.Env.Test.set("PATH", bin)
+        let source = join_path(root, "source")
+        std.sys.Fs.create_dir_mode(source, 0o755)?
+        std.sys.Fs.write(join_path(source, "file"), std.bytes.of_str("first"))?
+        std.sys.Fs.make_dir_all(join_path(source, "nested"))?
+        std.sys.Fs.write(join_path(source, "nested/file"), std.bytes.of_str("nested"))?
+        let git_init = raft.host.run(["git", "-C", source.clone(), "init", "-q"], raft.host.RunOptions.capture())?
+        assert git_init.code == 0
+        let git_add = raft.host.run(["git", "-C", source.clone(), "add", "."], raft.host.RunOptions.capture())?
+        assert git_add.code == 0
+        let out = raft.output.Output { json: false }
+        let args = raft.cli.SyncArgs { handle: "lab:rf-0123456789abcdef", source: source.clone(), destination: "/workspace/sync target", all: false, dry_run: true }
+        let code = sync(out, args)?
+        assert code == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "rsync-out\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == "rsync-err\n"
+        let recorded_args = std.sys.Fs.read_text(args_path)?
+        assert recorded_args.contains("--from0\n")
+        assert recorded_args.contains("--filter=merge -\n")
+        assert recorded_args.contains("--dry-run\n")
+        assert recorded_args.contains("lab-host:/workspace/sync target/\n")
+        let recorded_stdin = std.sys.Fs.read_text(stdin_path)?
+        assert recorded_stdin.contains("+ /file\0")
+        assert recorded_stdin.contains("+ /nested\0")
+        assert recorded_stdin.contains("+ /nested/file\0")
+        assert recorded_stdin.ends_with("- *\0")
+        let all_args = raft.cli.SyncArgs { handle: "lab:rf-0123456789abcdef", source: source.clone(), destination: "/workspace/sync target", all: true, dry_run: false }
+        let all_code = sync(out, all_args)?
+        assert all_code == 0
+        let all_recorded = std.sys.Fs.read_text(args_path)?
+        assert !all_recorded.contains("--from0\n")
+        assert !all_recorded.contains("--dry-run\n")
+        let fail_script = "#!/bin/sh\nprintf 'fail-out\\n'\nprintf 'fail-err\\n' >&2\nexit 7\n"
+        write_extracted_file(join_path(bin, "rsync"), std.bytes.of_str(fail_script), 0o755, 0)?
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let fail_args = raft.cli.SyncArgs { handle: "lab:rf-0123456789abcdef", source: source.clone(), destination: "/workspace/out", all: true, dry_run: false }
+        let fail_code = sync(out, fail_args)?
+        assert fail_code == 7
+        assert std.sys.Stdio.Capture.stdout_text()? == "fail-out\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == "fail-err\n"
+        let root_args = raft.cli.SyncArgs { handle: "lab:rf-0123456789abcdef", source: source.clone(), destination: "/", all: true, dry_run: false }
+        let root_refused = try {
+            let _ = sync(out, root_args)?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message == "Sync destination must not be the guest root directory",
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert root_refused
+        let file_source = join_path(root, "not-a-dir")
+        std.sys.Fs.write(file_source, std.bytes.of_str("x"))?
+        let not_dir_args = raft.cli.SyncArgs { handle: "lab:rf-0123456789abcdef", source: file_source, destination: "/workspace/out", all: true, dry_run: false }
+        let not_dir_refused = try {
+            let _ = sync(out, not_dir_args)?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message == "Sync source must be a directory",
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert not_dir_refused
+        let bad_dest_args = raft.cli.SyncArgs { handle: "lab:rf-0123456789abcdef", source: source.clone(), destination: "relative", all: true, dry_run: false }
+        let bad_dest_refused = try {
+            let _ = sync(out, bad_dest_args)?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message == "Guest paths must be absolute and contain no '..' or NUL",
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert bad_dest_refused
+    }
+}
+
+test "transfer argv uses guest protocol" {
+    let box = raft.core.BoxHandle { location: "lab", name: "rf-0123456789abcdef" }
+    let upload = upload_file_argv(box, "/workspace/file with spaces.bin")
+    assert upload.len() == 4
+    assert upload[0] == "file" && upload[1] == "push" && upload[2] == "-"
+    assert upload[3] == "rf-0123456789abcdef/workspace/file with spaces.bin"
+    let download = download_file_argv(box, "/workspace/file with spaces.bin")
+    assert download.len() == 4
+    assert download[0] == "file" && download[1] == "pull" && download[3] == "-"
+    assert download[2] == "rf-0123456789abcdef/workspace/file with spaces.bin"
+    let unpack = upload_tree_argv(box, "/workspace/tree with spaces", 1234)
+    assert unpack.len() == 10
+    assert unpack[0] == "exec" && unpack[1] == "rf-0123456789abcdef" && unpack[2] == "--"
+    assert unpack[3] == "sh" && unpack[4] == "-c" && unpack[5] == GUEST_UNPACK_SCRIPT
+    assert unpack[6] == "raft-files" && unpack[7] == "unpack"
+    assert unpack[8] == "/workspace/tree with spaces" && unpack[9] == "1234"
+    let pack = download_tree_argv(box, "/workspace/tree with spaces")
+    assert pack.len() == 9
+    assert pack[0] == "exec" && pack[1] == "rf-0123456789abcdef" && pack[2] == "--"
+    assert pack[3] == "sh" && pack[4] == "-c" && pack[5] == GUEST_PACK_SCRIPT
+    assert pack[6] == "raft-files" && pack[7] == "pack" && pack[8] == "/workspace/tree with spaces"
+    assert GUEST_UNPACK_SCRIPT.contains("mv -n -T")
+    assert GUEST_UNPACK_SCRIPT.contains("Directory archive size mismatch; transfer did not complete")
+    assert GUEST_PACK_SCRIPT.contains("tar --sort=name --format=posix")
+    assert GUEST_PACK_SCRIPT.contains("Directory transfers reject special files")
+}
+
