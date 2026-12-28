@@ -1,0 +1,121 @@
+/// JSONL event transport and text output for the Raft CLI.
+namespace raft.output
+
+@derive(Copy)
+pub struct Output {
+    pub json: bool = false
+}
+
+pub fn json_quote(text: str) -> str {
+    std.json.encode(text)
+}
+
+/// Emit one `data` event (JSON mode) or one JSON document line (text mode).
+pub fn data_json(out: Output, json_text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if out.json {
+        let line = "{\"type\":\"data\",\"value\":$json_text}\n"
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(line)?
+    } else {
+        let line = "$json_text\n"
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(line)?
+    }
+}
+
+pub fn data<T: std.Json>(out: Output, value: T) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let text = std.json.encode(value)
+    data_json(out, text)?
+}
+
+/// Emit one error event (JSON mode) or `raft: <message>` on stderr (text mode).
+pub fn error(out: Output, code: str, message: str) needs { std.sys.Stdio } {
+    if out.json {
+        let line = "{\"type\":\"error\",\"code\":${json_quote(code)},\"message\":${json_quote(message)}}\n"
+        let _ = try {
+            std.sys.Stdio.write_out_or_broken_pipe(line)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    } else {
+        let line = "raft: $message\n"
+        let _ = try {
+            std.sys.Stdio.write_err_bytes(line)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+}
+
+pub fn stdout_bytes(out: Output, bytes: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if out.json {
+        let encoded = std.enc.base64_str(bytes, .Standard)
+        let line = "{\"type\":\"stdout\",\"encoding\":\"base64\",\"data\":\"$encoded\"}\n"
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(line)?
+    } else {
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(bytes)?
+    }
+}
+
+pub fn stderr_bytes(out: Output, bytes: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if out.json {
+        let encoded = std.enc.base64_str(bytes, .Standard)
+        let line = "{\"type\":\"stderr\",\"encoding\":\"base64\",\"data\":\"$encoded\"}\n"
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(line)?
+    } else {
+        std.sys.Stdio.write_err_bytes(bytes)?
+    }
+}
+
+pub fn stdout_text(out: Output, text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    stdout_bytes(out, text)?
+}
+
+pub fn stderr_text(out: Output, text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    stderr_bytes(out, text)?
+}
+
+pub fn print_line(out: Output, text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    stdout_text(out, "$text\n")?
+}
+
+pub fn eprintln(out: Output, text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    stderr_text(out, "$text\n")?
+}
+
+/// Emit the final `exit` event in JSON mode.
+pub fn finish(out: Output, code: u8) needs { std.sys.Stdio } {
+    if out.json {
+        let line = "{\"type\":\"exit\",\"code\":$code}\n"
+        let _ = try {
+            std.sys.Stdio.write_out_or_broken_pipe(line)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+}
+
+test "json events" {
+    provide { std.sys.Stdio.Capture } {
+        let out = Output { json: true }
+        data_json(out, "{\"a\":1}")?
+        error(out, "operation", "boom")
+        stdout_text(out, "hi")?
+        stderr_text(out, "err")?
+        finish(out, 1)
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"type\":\"data\",\"value\":{\"a\":1}}\n{\"type\":\"error\",\"code\":\"operation\",\"message\":\"boom\"}\n{\"type\":\"stdout\",\"encoding\":\"base64\",\"data\":\"aGk=\"}\n{\"type\":\"stderr\",\"encoding\":\"base64\",\"data\":\"ZXJy\"}\n{\"type\":\"exit\",\"code\":1}\n"
+    }
+}
+
+test "text events" {
+    provide { std.sys.Stdio.Capture } {
+        let out = Output { json: false }
+        data_json(out, "{\"a\":1}")?
+        error(out, "operation", "boom")
+        print_line(out, "hi")?
+        finish(out, 0)
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"a\":1}\nhi\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == "raft: boom\n"
+    }
+}

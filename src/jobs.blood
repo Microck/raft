@@ -1,0 +1,188 @@
+/// Detached job records, status JSON and logs/cancel command handlers.
+namespace raft.jobs
+
+pub const ROOT: str = "/var/lib/raft-jobs"
+pub const JOBS_SCRIPT: str = "# raft jobs worker script (Wave 2 seam 5)"
+
+pub struct JobRecord {
+    pub job: str = ""
+    pub box: str = ""
+    pub state: str = "starting"
+    pub exit_code: Option<i64> = .None
+    pub started_at: Option<u64> = .None
+    pub finished_at: Option<u64> = .None
+    pub dropped_bytes: Option<u64> = .None
+    pub boot_id: str = ""
+    pub command: Vec<str> = []
+    pub error: Option<str> = .None
+}
+
+/// The JSON object printed by `raft status`, excluding command and bootId.
+@derive(std.Json)
+pub struct JobStatus {
+    pub job: str
+    pub box: str
+    pub state: str
+    @std.Json(rename: "exitCode")
+    pub exit_code: Option<i64> = .None
+    @std.Json(rename: "startedAt")
+    pub started_at: Option<u64> = .None
+    @std.Json(rename: "finishedAt")
+    pub finished_at: Option<u64> = .None
+    @std.Json(rename: "droppedBytes")
+    pub dropped_bytes: Option<u64> = .None
+    pub error: Option<str> = .None
+}
+
+pub fn is_terminal(state: str) -> bool {
+    state == "completed" || state == "cancelled" || state == "interrupted" || state == "failed"
+}
+
+pub fn valid_state(state: str) -> bool {
+    is_terminal(state) || state == "starting" || state == "running"
+}
+
+pub fn parse_record(job: str, text: str) -> JobRecord fails { raft.core.RaftError } {
+    try {
+        parse_record_json(job, text)?
+    } catch {
+        std.json.Bad { .. } => fail .Operation { message: "Invalid job record" },
+        e => fail e,
+    }
+}
+
+priv fn parse_record_json(job: str, text: str) -> JobRecord fails { std.json.Bad, raft.core.RaftError } {
+    let record = JobRecord {}
+    let cur = std.json.Cursor.new(text)
+    if !(cur.kind()? is .Object) {
+        fail .Operation { message: "Invalid job record" }
+    }
+    while cur.next_field()? is .Some(f) {
+        let key = f.key_str()?
+        if key == "job" {
+            record.job = f.value.as_str()?
+        } else if key == "box" {
+            record.box = f.value.as_str()?
+        } else if key == "bootId" {
+            record.boot_id = f.value.as_str()?
+        } else if key == "state" {
+            record.state = f.value.as_str()?
+        } else if key == "exitCode" {
+            if !(f.value.kind()? is .Null) {
+                record.exit_code = .Some(f.value.as_i64()?)
+            }
+        } else if key == "startedAt" {
+            if !(f.value.kind()? is .Null) {
+                record.started_at = .Some(f.value.as_u64()?)
+            }
+        } else if key == "finishedAt" {
+            if !(f.value.kind()? is .Null) {
+                record.finished_at = .Some(f.value.as_u64()?)
+            }
+        } else if key == "droppedBytes" {
+            if !(f.value.kind()? is .Null) {
+                record.dropped_bytes = .Some(f.value.as_u64()?)
+            }
+        } else if key == "error" {
+            record.error = .Some(f.value.as_str()?)
+        } else if key == "command" {
+            let arr = f.value
+            while arr.next_elem()? is .Some(e) {
+                record.command.push(e.as_str()?)
+            }
+        }
+    }
+    if record.job != job || record.box.is_empty() || record.boot_id.is_empty() || !valid_state(record.state) {
+        fail .Operation { message: "Invalid job record" }
+    }
+    if is_terminal(record.state) && record.finished_at is .None {
+        fail .Operation { message: "Invalid job record" }
+    }
+    record
+}
+
+pub fn status_json(record: JobRecord) -> str {
+    std.json.encode(JobStatus {
+        job: record.job.clone(),
+        box: record.box.clone(),
+        state: record.state.clone(),
+        exit_code: record.exit_code,
+        started_at: record.started_at,
+        finished_at: record.finished_at,
+        dropped_bytes: record.dropped_bytes,
+        error: record.error.clone(),
+    })
+}
+
+priv fn job_target(handle: str, job: str) -> raft.core.BoxHandle needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+    let box = raft.transport.parse_handle(handle)?
+    let entry = raft.config.settings(box.location)?
+    if entry.is_plugin() {
+        fail .Operation { message: "${box.location} is a plugin location; this operation requires Incus" }
+    }
+    if !raft.core.is_job_id(job) {
+        fail .Usage { message: "Use the job ID returned by exec --detach" }
+    }
+    box
+}
+
+pub fn logs(out: raft.output.Output, handle: str, job: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { raft.core.RaftError } {
+    let box = job_target(handle, job)?
+    let output = raft.transport.host_read(box.location, JOBS_SCRIPT, 30)?
+    let _ = try {
+        raft.output.stdout_text(out, output)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    0
+}
+
+pub fn status(out: raft.output.Output, handle: str, job: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { raft.core.RaftError } {
+    let box = job_target(handle, job)?
+    let output = raft.transport.host_read(box.location, JOBS_SCRIPT, 30)?
+    let record = parse_record(job, output)?
+    let json = status_json(record)
+    let _ = try {
+        raft.output.data_json(out, json)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    0
+}
+
+pub fn cancel(out: raft.output.Output, handle: str, job: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { raft.core.RaftError } {
+    let box = job_target(handle, job)?
+    let output = raft.transport.host_read(box.location, JOBS_SCRIPT, 30)?
+    let _ = try {
+        raft.output.stdout_text(out, output)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    0
+}
+
+test "parse and encode job status" {
+    let text = "{\"job\":\"rfcmd-0123456789abcdef0123456789abcdef\",\"box\":\"rf-0123456789abcdef\",\"state\":\"completed\",\"exitCode\":0,\"startedAt\":100,\"finishedAt\":105,\"droppedBytes\":0,\"bootId\":\"boot\",\"command\":[\"true\"]}"
+    let record = parse_record("rfcmd-0123456789abcdef0123456789abcdef", text)?
+    assert record.state == "completed"
+    assert record.exit_code is .Some(0)
+    let json = status_json(record)
+    assert json.contains("\"exitCode\":0")
+    assert !json.contains("bootId")
+    assert !json.contains("command")
+}
+
+test "terminal record requires finishedAt" {
+    let text = "{\"job\":\"rfcmd-0123456789abcdef0123456789abcdef\",\"box\":\"rf-0123456789abcdef\",\"state\":\"completed\",\"bootId\":\"boot\"}"
+    let refused = try {
+        let _ = parse_record("rfcmd-0123456789abcdef0123456789abcdef", text)?
+        false
+    } catch {
+        raft.core.RaftError.Operation { message } => message == "Invalid job record",
+        raft.core.RaftError.Usage { .. } => false,
+    }
+    assert refused
+}

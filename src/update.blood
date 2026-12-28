@@ -1,0 +1,502 @@
+/// Self-update: release metadata, checksum verification and channel installs.
+namespace raft.update
+
+pub struct ReleaseAsset {
+    pub name: str = ""
+    pub url: str = ""
+}
+
+pub struct Release {
+    pub tag_name: str = ""
+    pub version: str = ""
+    pub html_url: str = ""
+    pub assets: Vec<ReleaseAsset> = []
+}
+
+pub fn release_version(value: str) -> str fails { raft.core.RaftError } {
+    let _ = raft.core.parse_version(value)?
+    if value.starts_with("v") {
+        value[1..value.len()].clone()
+    } else {
+        value.clone()
+    }
+}
+
+pub fn update_message(latest: str) -> str {
+    "raft $latest is available (you have ${raft.core.VERSION}). Run: raft self-update"
+}
+
+pub fn parse_release(text: str) -> Release fails { raft.core.RaftError } {
+    try {
+        parse_release_json(text)?
+    } catch {
+        std.json.Bad { .. } => fail .Operation { message: "Release metadata is not valid JSON" },
+        e => fail e,
+    }
+}
+
+priv fn parse_release_json(text: str) -> Release fails { std.json.Bad, raft.core.RaftError } {
+    let release = Release {}
+    let cur = std.json.Cursor.new(text)
+    if !(cur.kind()? is .Object) {
+        fail .Operation { message: "Release metadata is not a JSON object" }
+    }
+    while cur.next_field()? is .Some(f) {
+        let key = f.key_str()?
+        if key == "tag_name" {
+            release.tag_name = f.value.as_str()?
+        } else if key == "html_url" {
+            release.html_url = f.value.as_str()?
+        } else if key == "assets" {
+            let arr = f.value
+            while arr.next_elem()? is .Some(e) {
+                let asset = ReleaseAsset {}
+                let fields = e
+                while fields.next_field()? is .Some(af) {
+                    let name = af.key_str()?
+                    if name == "name" {
+                        asset.name = af.value.as_str()?
+                    } else if name == "browser_download_url" {
+                        asset.url = af.value.as_str()?
+                    } else {
+                        let value = af.value
+                        value.skip_value()?
+                    }
+                }
+                release.assets.push(asset)
+            }
+        } else {
+            let value = f.value
+            value.skip_value()?
+        }
+    }
+    if release.tag_name.is_empty() {
+        fail .Operation { message: "Release metadata has no tag_name" }
+    }
+    release.version = release_version(release.tag_name)?
+    release
+}
+
+pub fn fetch_text(url: str, timeout_seconds: u64) -> str needs { std.sys.Process } fails { raft.core.RaftError } {
+    let argv: Vec<str> = [
+        "curl", "-fsSL", "--max-time", "$timeout_seconds",
+        "-H", "User-Agent: ${raft.core.USER_AGENT}",
+        "-H", "Accept: application/vnd.github+json",
+        url.clone(),
+    ]
+    let result = try {
+        raft.host.run(argv, raft.host.RunOptions.capture())?
+    } catch {
+        std.sys.IoError { .. } => fail .Operation { message: "Cannot run curl" },
+    }
+    if result.timed_out {
+        fail .Operation { message: "Release request timed out" }
+    }
+    if result.code != 0 {
+        fail .Operation { message: "Cannot fetch $url: ${result.stderr_text().trim()}" }
+    }
+    result.stdout_text()
+}
+
+pub fn fetch_file(url: str, path: str, timeout_seconds: u64) needs { std.sys.Process } fails { raft.core.RaftError } {
+    let argv: Vec<str> = [
+        "curl", "-fsSL", "--max-time", "$timeout_seconds",
+        "-H", "User-Agent: ${raft.core.USER_AGENT}",
+        "-o", path.clone(),
+        url.clone(),
+    ]
+    let result = try {
+        raft.host.run(argv, raft.host.RunOptions.capture())?
+    } catch {
+        std.sys.IoError { .. } => fail .Operation { message: "Cannot run curl" },
+    }
+    if result.timed_out {
+        fail .Operation { message: "Download timed out" }
+    }
+    if result.code != 0 {
+        fail .Operation { message: "Cannot download $url: ${result.stderr_text().trim()}" }
+    }
+}
+
+pub fn release(api: str, version: Option<str>, timeout_seconds: u64) -> Release needs { std.sys.Process } fails { raft.core.RaftError } {
+    let url = match version {
+        .Some(v) => "${api}/tags/v${v}",
+        .None => "${api}/latest",
+    }
+    let text = try {
+        fetch_text(url, timeout_seconds)?
+    } catch {
+        raft.core.RaftError.Operation { message } => {
+            if version is .Some(v) && message.contains("404") {
+                fail .Operation { message: "No published Raft release v$v" }
+            }
+            fail .Operation { message: message.clone() }
+        }
+        raft.core.RaftError.Usage { message } => fail .Operation { message: message.clone() },
+    }
+    parse_release(text)?
+}
+
+pub fn is_hex64(text: str) -> bool {
+    if text.len() != 64 { return false }
+    for i in 0..64 {
+        let b = text.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn sha256_file(path: str) -> str needs { std.sys.Process } fails { raft.core.RaftError } {
+    let candidates: Vec<Vec<str>> = [
+        ["sha256sum", path.clone()],
+        ["shasum", "-a", "256", path.clone()],
+        ["certutil", "-hashfile", path.clone(), "SHA256"],
+    ]
+    for argv in candidates {
+        let result = try {
+            raft.host.run(argv, raft.host.RunOptions.capture())?
+        } catch {
+            std.sys.IoError { .. } => continue,
+        }
+        if result.code != 0 { continue }
+        for token in result.stdout_text().split_whitespace() {
+            if is_hex64(token) {
+                return token.clone()
+            }
+        }
+    }
+    fail .Operation { message: "No SHA-256 tool found (sha256sum, shasum or certutil)" }
+}
+
+pub fn verified_wheel(metadata: Release, directory: str) -> str needs { std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
+    let name = "raft-${metadata.version}-py3-none-any.whl"
+    let wheel_url = asset_url(metadata, name)
+    let sums_url = asset_url(metadata, "SHA256SUMS")
+    let wheel_url = match wheel_url {
+        .Some(url) => url,
+        .None => fail .Operation { message: "Release ${metadata.tag_name} has no $name; nothing was installed" },
+    }
+    let sums_url = match sums_url {
+        .Some(url) => url,
+        .None => fail .Operation { message: "Release ${metadata.tag_name} has no SHA256SUMS; nothing was installed" },
+    }
+    let wheel_path = std.path.join(directory, name)
+    let sums_path = std.path.join(directory, "SHA256SUMS")
+    fetch_file(wheel_url, wheel_path, 60)?
+    fetch_file(sums_url, sums_path, 60)?
+    let sums = try {
+        std.sys.Fs.read_text(sums_path)?
+    } catch {
+        std.sys.IoError { .. } => fail .Operation { message: "Cannot read SHA256SUMS" },
+        std.Malformed { .. } => fail .Operation { message: "SHA256SUMS is not valid UTF-8" },
+    }
+    let expected: Vec<str> = []
+    for line in sums.split("\n") {
+        let parts = line.split_whitespace()
+        if parts.len() == 2 && parts[1] == name {
+            expected.push(parts[0].clone())
+        }
+    }
+    let digest = sha256_file(wheel_path)?
+    if expected.len() != 1 || expected[0] != digest {
+        fail .Operation { message: "$name does not match the release SHA256SUMS; nothing was installed" }
+    }
+    wheel_path
+}
+
+priv fn asset_url(metadata: Release, name: str) -> Option<str> {
+    for asset in metadata.assets {
+        if asset.name == name {
+            return .Some(asset.url.clone())
+        }
+    }
+    .None
+}
+
+pub fn install_channel(executable: str) -> (str, str) needs { std.sys.Fs } fails { raft.core.RaftError } {
+    let exe = try {
+        std.path.resolve(executable)?
+    } catch {
+        std.sys.IoError { .. } => executable.clone(),
+    }
+    let package = std.path.parent(exe) ?? ""
+    if package.is_empty() {
+        fail .Operation { message: "self-update manages npm global installs and uv tools; $exe is neither. Reinstall with the tool you used, from a release verified against its SHA256SUMS: https://github.com/Microck/raft/releases" }
+    }
+    let git_marker = std.path.join(package, ".git")
+    let has_git = try {
+        std.sys.Fs.exists(git_marker)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if has_git {
+        fail .Operation { message: "raft runs from the source checkout $package; update it with `git fetch --tags && git checkout vX.Y.Z` and `uv sync --locked`" }
+    }
+    let suffix = "/lib/node_modules/@microck/raft"
+    if package.ends_with(suffix) {
+        let prefix = package[0..package.len() - suffix.len()].clone()
+        let bin = std.path.join(prefix, "bin/raft")
+        let resolved: Option<str> = try {
+            Option.Some(std.path.resolve(bin)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None
+        }
+        let js = std.path.join(package, "bin/raft.js")
+        let js_resolved: Option<str> = try {
+            Option.Some(std.path.resolve(js)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None
+        }
+        let matches = match resolved {
+            .Some(path) => path == exe,
+            .None => false,
+        }
+        let matches_js = match js_resolved {
+            .Some(path) => path == exe,
+            .None => false,
+        }
+        if matches || matches_js {
+            return ("npm", prefix)
+        }
+    }
+    let current = exe.clone()
+    while true {
+        let parent = std.path.parent(current) ?? ""
+        if parent.is_empty() || parent == current { break }
+        let base = std.path.file_name(parent) ?? ""
+        if base == "raft" {
+            let receipt = std.path.join(parent, "uv-receipt.toml")
+            let has_receipt = try {
+                std.sys.Fs.exists(receipt)?
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if has_receipt && exe.starts_with("${parent}/") {
+                return ("uv", parent)
+            }
+        }
+        current = parent
+    }
+    fail .Operation { message: "self-update manages npm global installs and uv tools; $exe is neither. Reinstall with the tool you used, from a release verified against its SHA256SUMS: https://github.com/Microck/raft/releases" }
+}
+
+pub fn save_update_check() needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let path = raft.host.update_cache_path()
+    let parent = std.path.parent(path) ?? ""
+    if !parent.is_empty() {
+        let _ = try {
+            std.sys.Fs.make_dir_all(parent)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    let seconds = std.sys.Clock.wall().ns / 1_000_000_000
+    let _ = try {
+        std.sys.Fs.write_atomic(path, std.bytes.of_str("{\"checkedAt\":$seconds}"))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn self_update(out: raft.output.Output, args: raft.cli.SelfUpdateArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { raft.core.RaftError } {
+    let api = raft.core.RELEASES_API
+    if args.check {
+        let metadata = release(api, .None, 30)?
+        save_update_check()
+        if raft.core.parse_version(metadata.version)? > raft.core.parse_version(raft.core.VERSION)? {
+            let _ = try {
+                raft.output.print_line(out, update_message(metadata.version))?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            return raft.core.UPDATE_AVAILABLE
+        }
+        let _ = try {
+            raft.output.print_line(out, "raft ${raft.core.VERSION} is up to date (latest release: ${metadata.version})")?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        return 0
+    }
+    if args.version is .Some(requested) {
+        if raft.core.parse_version(requested)? == raft.core.parse_version(raft.core.VERSION)? {
+            let _ = try {
+                raft.output.print_line(out, "raft ${raft.core.VERSION} is already installed")?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            return 0
+        }
+    }
+    let executable = match std.os.argv0_bytes() {
+        .Some(bytes) => bytes.to_str() ?? "",
+        .None => "",
+    }
+    if executable.is_empty() {
+        fail .Operation { message: "Cannot determine the running raft executable" }
+    }
+    let (channel, root) = install_channel(executable)?
+    let tool = match raft.host.which(channel) {
+        .Some(path) => path,
+        .None => fail .Operation { message: "$channel installed raft but is not on PATH" },
+    }
+    let metadata = release(api, args.version, 30)?
+    let target = metadata.version.clone()
+    if args.version is .None && raft.core.parse_version(target)? <= raft.core.parse_version(raft.core.VERSION)? {
+        let _ = try {
+            raft.output.print_line(out, "raft ${raft.core.VERSION} is up to date (latest release: $target)")?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        return 0
+    }
+    if channel == "npm" {
+        let install_argv: Vec<str> = [tool, "install", "--global", "--prefix", root.clone(), "@microck/raft@${target}"]
+        let result = try {
+            raft.host.run(install_argv, raft.host.RunOptions.capture())?
+        } catch {
+            std.sys.IoError { .. } => fail .Operation { message: "Cannot run npm" },
+        }
+        if result.stderr.len() > 0 {
+            let _ = try {
+                raft.output.stderr_bytes(out, result.stderr)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        }
+        if result.code != 0 {
+            fail .Operation { message: "npm install failed with exit code ${result.code}" }
+        }
+    } else {
+        let dirs = try {
+            raft.host.run([tool.clone(), "tool", "dir"], raft.host.RunOptions.capture())?
+        } catch {
+            std.sys.IoError { .. } => fail .Operation { message: "Cannot run uv" },
+        }
+        if dirs.code != 0 {
+            fail .Operation { message: "uv tool dir failed: ${dirs.stderr_text().trim()}" }
+        }
+        let reported = dirs.stdout_text().trim().clone()
+        let resolved: Option<str> = try {
+            Option.Some(std.path.resolve(reported)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None
+        }
+        let root_parent = std.path.parent(root) ?? ""
+        let same_dir = match resolved {
+            .Some(path) => path == root_parent,
+            .None => false,
+        }
+        if !same_dir {
+            fail .Operation { message: "uv now installs tools in $reported, not $root_parent; set UV_TOOL_DIR to the original directory, then retry" }
+        }
+        let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+        let work = std.path.join(base, "raft-update-${std.sys.Clock.wall().ns}")
+        let _ = try {
+            std.sys.Fs.make_dir_all(work)?
+            true
+        } catch {
+            std.sys.IoError { .. } => fail .Operation { message: "Cannot create $work" },
+        }
+        let wheel = verified_wheel(metadata, work)?
+        let wheel_name = std.path.file_name(wheel) ?? ""
+        let _ = try {
+            raft.output.stderr_text(out, "Verified $wheel_name against the release SHA256SUMS\n")?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let install_argv: Vec<str> = [tool, "tool", "install", "--force", wheel]
+        let result = try {
+            raft.host.run(install_argv, raft.host.RunOptions.capture())?
+        } catch {
+            std.sys.IoError { .. } => fail .Operation { message: "Cannot run uv" },
+        }
+        if result.stderr.len() > 0 {
+            let _ = try {
+                raft.output.stderr_bytes(out, result.stderr)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        }
+        if result.code != 0 {
+            fail .Operation { message: "uv tool install failed with exit code ${result.code}" }
+        }
+        let _ = try {
+            std.sys.Fs.remove_tree(work)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    let executable = std.path.join(root, "bin/raft")
+    let installed = try {
+        raft.host.run([executable, "--version"], raft.host.RunOptions.capture())?
+    } catch {
+        std.sys.IoError { .. } => fail .Operation { message: "Cannot run the installed raft" },
+    }
+    if installed.code != 0 {
+        fail .Operation { message: "$channel installed raft but it failed to run" }
+    }
+    let reported = installed.stdout_text().trim().clone()
+    if reported != target {
+        fail .Operation { message: "$channel installed $reported, not $target" }
+    }
+    let _ = try {
+        raft.output.print_line(out, "raft ${raft.core.VERSION} -> $target")?
+        raft.output.print_line(out, "Release notes: ${metadata.html_url}")?
+        raft.output.print_line(out, "Hosts were not changed. Run `raft doctor`: if a host's worker differs from this CLI, redeploy that host from release ${metadata.tag_name}. `raft host add` now imports ${metadata.tag_name} images by default.")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    0
+}
+
+test "parse release metadata" {
+    let metadata = parse_release("{\"tag_name\":\"v0.14.1\",\"html_url\":\"https://example.test/r\",\"assets\":[{\"name\":\"SHA256SUMS\",\"browser_download_url\":\"https://example.test/sums\"}]}")?
+    assert metadata.version == "0.14.1"
+    assert metadata.assets.len() == 1
+    assert metadata.assets[0].name == "SHA256SUMS"
+}
+
+test "release version strips v" {
+    assert release_version("v1.2.3")? == "1.2.3"
+    assert release_version("1.2.3")? == "1.2.3"
+}
+
+test "install channel detects source checkout" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/src/raft/.git")?
+        std.sys.Fs.write("/src/raft/raft.py", std.bytes.of_str(""))?
+        let refused = try {
+            let _ = install_channel("/src/raft/raft.py")?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message.contains("source checkout"),
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert refused
+    }
+}
+
+test "install channel detects uv tool" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/tools/raft/bin")?
+        std.sys.Fs.write("/tools/raft/uv-receipt.toml", std.bytes.of_str(""))?
+        std.sys.Fs.write("/tools/raft/bin/raft", std.bytes.of_str(""))?
+        let (channel, root) = install_channel("/tools/raft/bin/raft")?
+        assert channel == "uv"
+        assert root == "/tools/raft"
+    }
+}

@@ -1,0 +1,243 @@
+/// Host effect bundle and child-process helpers shared by every Raft module.
+namespace raft.host
+
+/// The host capabilities Raft's modules need. Tests swap in std.sys test layers.
+pub bundle Host = {
+    std.sys.SystemFs,
+    std.sys.SystemProcess,
+    std.sys.SystemEnv,
+    std.sys.SystemStdio,
+    std.sys.Clock.Live,
+}
+
+@derive(Copy, Eq)
+pub enum StdinMode {
+    Null
+    Inherit
+    Pipe
+}
+
+@derive(Copy, Eq)
+pub enum StreamMode {
+    Capture
+    Inherit
+    Null
+    MergeStdout
+}
+
+pub struct RunOptions {
+    pub stdin: StdinMode = .Null
+    pub input: Vec<u8> = []
+    pub stdout: StreamMode = .Capture
+    pub stderr: StreamMode = .Capture
+    pub tty: bool = false
+    pub timeout_ns: u64 = 0
+}
+
+pub fn RunOptions.capture() -> RunOptions {
+    RunOptions {}
+}
+
+pub fn RunOptions.inherit() -> RunOptions {
+    RunOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit }
+}
+
+priv fn RunOptions.with_input(input: Vec<u8>) -> RunOptions {
+    RunOptions { stdin: .Pipe, input: input.clone() }
+}
+
+priv fn stream_mode(mode: StreamMode) -> std.sys.Stream {
+    match mode {
+        .Capture => .Capture,
+        .Inherit => .Inherit,
+        .Null => .Null,
+        .MergeStdout => .MergeStdout,
+    }
+}
+
+/// Run one child process with captured, inherited or merged streams.
+pub fn run(argv: Vec<str>, opts: RunOptions) -> raft.core.RunResult needs { std.sys.Process } fails { std.sys.IoError } {
+    if argv.len() == 0 {
+        return raft.core.RunResult { code: 1 }
+    }
+    let cmd = std.sys.command(argv[0])
+    for i in 1..argv.len() {
+        std.sys.arg(mut cmd, argv[i])
+    }
+    if opts.timeout_ns > 0 {
+        std.sys.timeout(mut cmd, opts.timeout_ns)
+    }
+    let stdin_mode = match opts.stdin {
+        .Null => std.sys.StdinMode.Pipe,
+        .Inherit => std.sys.StdinMode.Inherit,
+        .Pipe => std.sys.StdinMode.Pipe,
+    }
+    let spawn_opts = std.sys.SpawnOptions {
+        stdin: stdin_mode,
+        stdout: stream_mode(opts.stdout),
+        stderr: stream_mode(opts.stderr),
+        own_group: false,
+        reset_sigpipe: false,
+    }
+    let child = std.sys.spawn_io(cmd, spawn_opts)?
+    defer child.abort()
+    if opts.stdin is .Pipe {
+        if opts.input.len() > 0 {
+            child.write_all(opts.input)?
+        }
+        child.close_stdin()
+    } else if opts.stdin is .Null {
+        child.close_stdin()
+    }
+    let exit = child.wait_within(std.u64.MAX)?
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    if opts.stdout is .Capture {
+        while child.read_stdout_some(mut out)? > 0 {}
+    }
+    if opts.stderr is .Capture {
+        while child.read_stderr_some(mut err)? > 0 {}
+    }
+    let code = match exit {
+        .Some(e) => raft.core.exit_code(e),
+        .None => 124,
+    }
+    raft.core.RunResult {
+        code,
+        stdout: out.into_vec(),
+        stderr: err.into_vec(),
+        timed_out: exit is .None,
+    }
+}
+
+/// Run one child process with inherited stdio and return its shell exit status.
+pub fn interactive(argv: Vec<str>) -> u8 needs { std.sys.Process } fails { std.sys.IoError } {
+    if argv.len() == 0 {
+        return 1
+    }
+    let cmd = std.sys.command(argv[0])
+    for i in 1..argv.len() {
+        std.sys.arg(mut cmd, argv[i])
+    }
+    let spawn_opts = std.sys.SpawnOptions {
+        stdin: .Inherit,
+        stdout: .Inherit,
+        stderr: .Inherit,
+        own_group: false,
+        reset_sigpipe: false,
+    }
+    let child = std.sys.spawn_io(cmd, spawn_opts)?
+    let exit = child.wait()?
+    raft.core.exit_code(exit)
+}
+
+/// Build the SSH argv Raft uses for every host connection.
+pub fn ssh_argv(target: str, remote_command: str, tty: bool) -> Vec<str> {
+    let argv: Vec<str> = ["ssh"]
+    if tty {
+        argv.push("-tt")
+    } else {
+        argv.push("-T")
+    }
+    argv.push("-o")
+    argv.push("BatchMode=yes")
+    argv.push("-o")
+    argv.push("ConnectTimeout=10")
+    argv.push(target.clone())
+    argv.push(remote_command.clone())
+    argv
+}
+
+pub fn run_ssh(target: str, remote_command: str, opts: RunOptions) -> raft.core.RunResult needs { std.sys.Process } fails { std.sys.IoError } {
+    let argv = ssh_argv(target, remote_command, opts.tty)
+    run(argv, opts)?
+}
+
+pub fn which(program: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    std.sys.which(program, .BinaryOnly)
+}
+
+pub fn home_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("HOME") {
+        .Some(v) => v,
+        .None => std.sys.Env.var("USERPROFILE") ?? "",
+    }
+}
+
+pub fn config_path() -> str needs { std.sys.Env } {
+    std.path.join(home_dir(), ".config/raft/incus.json")
+}
+
+pub fn defaults_config_path() -> str needs { std.sys.Env } {
+    std.path.join(home_dir(), ".config/raft/config.json")
+}
+
+pub fn update_cache_path() -> str needs { std.sys.Env } {
+    let xdg = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
+    if !xdg.is_empty() {
+        std.path.join(xdg, "raft/update.json")
+    } else {
+        std.path.join(home_dir(), ".cache/raft/update.json")
+    }
+}
+
+pub fn read_text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(path)?
+}
+
+pub fn write_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+pub fn write_atomic(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(path, text)?
+}
+
+pub fn exists(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.exists(path)?
+}
+
+pub fn make_dir_all(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(path)?
+}
+
+pub fn list_dir(path: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.list(path)?
+}
+
+pub fn remove_file(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.remove(path)?
+}
+
+pub fn rename(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.rename(from, to)?
+}
+
+test "shell argv and paths" {
+    let argv = ssh_argv("lab", "true", false)
+    assert argv.len() == 8
+    assert argv[0] == "ssh" && argv[1] == "-T"
+    assert argv[6] == "lab" && argv[7] == "true"
+    let tty = ssh_argv("lab", "true", true)
+    assert tty[1] == "-tt"
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        assert config_path() == "/home/tester/.config/raft/incus.json"
+        assert defaults_config_path() == "/home/tester/.config/raft/config.json"
+        assert update_cache_path() == "/home/tester/.cache/raft/update.json"
+    }
+}
+
+test "run captures output and status" {
+    provide { std.sys.SystemProcess } {
+        let r = run(["sh", "-c", "printf out; printf err >&2; exit 7"], RunOptions.capture())?
+        assert r.code == 7
+        assert r.stdout_text() == "out"
+        assert r.stderr_text() == "err"
+        let piped = run(["cat"], RunOptions.with_input(std.bytes.of_str("hello")))?
+        assert piped.code == 0
+        assert piped.stdout_text() == "hello"
+        let merged = run(["sh", "-c", "printf a; printf b >&2"], RunOptions { stdout: .Capture, stderr: .MergeStdout })?
+        assert merged.stdout_text() == "ab"
+    }
+}

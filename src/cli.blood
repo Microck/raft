@@ -1,0 +1,1709 @@
+/// Argparse-compatible command model and parser for the Raft CLI.
+namespace raft.cli
+
+@derive(Copy, Eq)
+pub enum Shell {
+    Bash
+    Zsh
+    Fish
+}
+
+pub struct NewArgs {
+    pub location: Option<str> = .None
+    pub ttl: Option<u64> = .None
+    pub cpu: Option<str> = .None
+    pub memory: Option<str> = .None
+    pub disk: Option<str> = .None
+    pub allow_low_disk: bool = false
+    pub disposable: Option<bool> = .None
+    pub vm: bool = false
+    pub template: Option<str> = .None
+    pub purpose: Option<str> = .None
+    pub owner: Option<str> = .None
+    pub next: Option<str> = .None
+}
+
+pub struct RunArgs {
+    pub location: Option<str> = .None
+    pub cpu: Option<str> = .None
+    pub memory: Option<str> = .None
+    pub disk: Option<str> = .None
+    pub allow_low_disk: bool = false
+    pub vm: bool = false
+    pub template: Option<str> = .None
+    pub purpose: Option<str> = .None
+    pub owner: Option<str> = .None
+    pub next: Option<str> = .None
+    pub timeout: u64 = 600
+    pub push: Option<str> = .None
+    pub push_all: Option<str> = .None
+    pub cwd: Option<str> = .None
+    pub pull: Vec<(str, str)> = []
+    pub command: Vec<str> = []
+}
+
+pub enum ConfigAction {
+    Show
+    Set { key: str, value: str }
+    Unset { key: str }
+}
+
+pub struct ConfigArgs {
+    pub location: Option<str> = .None
+    pub action: ConfigAction = ConfigAction.Show
+}
+
+pub struct PolicyArgs {
+    pub location: str
+    pub require: Option<str> = .None
+    pub delete_stopped_after: Option<str> = .None
+}
+
+pub struct NoteArgs {
+    pub target: str
+    pub text: Option<str> = .None
+    pub clear: bool = false
+    pub purpose: Option<str> = .None
+    pub owner: Option<str> = .None
+    pub next: Option<str> = .None
+}
+
+pub enum PluginAction {
+    Add { location: str, command: Vec<str> }
+    Info { location: str }
+    Remove { location: str }
+}
+
+pub struct PluginArgs {
+    pub action: PluginAction
+}
+
+pub enum HostAction {
+    Add {
+        location: str,
+        ssh: str,
+        image_release: str,
+        image_archive: Option<str>,
+        build: bool,
+        dry_run: bool,
+        yes: bool,
+        disk_pool: Option<str>,
+    }
+    VmImage { location: str, image_archive: Option<str> }
+}
+
+pub struct HostArgs {
+    pub action: HostAction
+}
+
+pub struct RecoverArgs {
+    pub source: str
+    pub location: str
+    pub purpose: Option<str> = .None
+    pub owner: Option<str> = .None
+    pub next: Option<str> = .None
+}
+
+pub struct SelfUpdateArgs {
+    pub check: bool = false
+    pub version: Option<str> = .None
+}
+
+pub struct ResumeArgs {
+    pub handle: str
+    pub ttl: u64
+    pub cpu: Option<str> = .None
+    pub memory: Option<str> = .None
+    pub allow_low_disk: bool = false
+}
+
+pub struct ForkArgs {
+    pub handle: str
+    pub ttl: u64
+    pub cpu: Option<str> = .None
+    pub memory: Option<str> = .None
+    pub allow_low_disk: bool = false
+    pub disposable: bool = false
+    pub purpose: Option<str> = .None
+    pub owner: Option<str> = .None
+    pub next: Option<str> = .None
+}
+
+pub struct ExecArgs {
+    pub handle: str
+    pub detach: bool = false
+    pub command: Vec<str> = []
+}
+
+pub struct SyncArgs {
+    pub handle: str
+    pub source: str
+    pub destination: str
+    pub all: bool = false
+    pub dry_run: bool = false
+}
+
+pub struct TransferArgs {
+    pub handle: str
+    pub source: str
+    pub destination: str
+    pub recursive: bool = false
+}
+
+pub struct ForwardArgs {
+    pub handle: str
+    pub remote: u16
+    pub local: u16
+}
+
+pub struct DesktopArgs {
+    pub handle: str
+    pub local: u16 = 6080
+    pub backend: str = "voxl"
+}
+
+pub enum McpAction {
+    Serve
+    Install { name: str, dry_run: bool, harnesses: Vec<str> }
+}
+
+pub struct McpArgs {
+    pub location: Option<str> = .None
+    pub read_only: bool = false
+    pub confirm_destructive: bool = false
+    pub tools: Option<str> = .None
+    pub exclude_tools: Option<str> = .None
+    pub action: McpAction = McpAction.Serve
+}
+
+pub enum Command {
+    Help { topic: str }
+    Version
+    Completions { shell: Shell }
+    Complete { words: Vec<str> }
+    New { args: NewArgs }
+    Run { args: RunArgs }
+    Locations
+    Mcp { args: McpArgs }
+    Config { args: ConfigArgs }
+    Policy { args: PolicyArgs }
+    Note { args: NoteArgs }
+    Plugin { args: PluginArgs }
+    Host { args: HostArgs }
+    List { location: Option<str> }
+    Capacity { location: Option<str>, json: bool, disk: bool }
+    Doctor { location: Option<str> }
+    Gc { location: Option<str> }
+    Prune { location: Option<str>, older_than: i64, yes: bool }
+    Recover { args: RecoverArgs }
+    SelfUpdate { args: SelfUpdateArgs }
+    Info { handle: str }
+    Stop { handle: str }
+    Resume { args: ResumeArgs }
+    Extend { handle: str, ttl: u64 }
+    Destroy { handle: str }
+    Ssh { handle: str }
+    Exec { args: ExecArgs }
+    Sync { args: SyncArgs }
+    Upload { args: TransferArgs }
+    Download { args: TransferArgs }
+    Snapshot { handle: str, name: str }
+    Snapshots { handle: str }
+    SnapshotDelete { handle: str, name: str }
+    Restore { handle: str, name: str }
+    Fork { args: ForkArgs }
+    Forward { args: ForwardArgs }
+    Desktop { args: DesktopArgs }
+    Logs { handle: str, job: str }
+    Status { handle: str, job: str }
+    Cancel { handle: str, job: str }
+    Backup { handle: str, destination: str }
+    Usage { handle: str }
+}
+
+pub struct Parsed {
+    pub json: bool
+    pub command: Command
+}
+
+pub const COMMAND_NAMES: [str; 40] = [
+    "completions",
+    "_complete",
+    "new",
+    "run",
+    "locations",
+    "mcp",
+    "config",
+    "policy",
+    "note",
+    "plugin",
+    "host",
+    "list",
+    "capacity",
+    "doctor",
+    "gc",
+    "prune",
+    "recover",
+    "self-update",
+    "info",
+    "stop",
+    "resume",
+    "extend",
+    "destroy",
+    "ssh",
+    "exec",
+    "sync",
+    "upload",
+    "download",
+    "snapshot",
+    "snapshots",
+    "snapshot-delete",
+    "restore",
+    "fork",
+    "forward",
+    "desktop",
+    "logs",
+    "status",
+    "cancel",
+    "backup",
+    "usage",
+]
+
+priv fn flag_name(arg: str) -> str {
+    let eq = arg.find("=") ?? std.u64.MAX
+    if eq == std.u64.MAX { arg.clone() } else { arg[0..eq].clone() }
+}
+
+priv fn take_value(args: Vec<str>, i: u64, arg: str) -> (str, u64) fails { raft.core.RaftError } {
+    let eq = arg.find("=") ?? std.u64.MAX
+    if eq != std.u64.MAX {
+        return (arg[eq + 1..].clone(), i + 1)
+    }
+    if i + 1 >= args.len() {
+        fail .Usage { message: "argument $arg: expected one argument" }
+    }
+    (args[i + 1].clone(), i + 2)
+}
+
+priv fn unexpected(arg: str) -> raft.core.RaftError {
+    .Usage { message: "unrecognized arguments: $arg" }
+}
+
+priv fn require_positional(args: Vec<str>, i: u64, name: str) -> str fails { raft.core.RaftError } {
+    if i >= args.len() {
+        fail .Usage { message: "the following arguments are required: $name" }
+    }
+    args[i].clone()
+}
+
+priv fn parse_shell(value: str) -> Shell fails { raft.core.RaftError } {
+    if value == "bash" { return .Bash }
+    if value == "zsh" { return .Zsh }
+    if value == "fish" { return .Fish }
+    fail .Usage { message: "argument shell: invalid choice: '$value' (choose from 'bash', 'zsh', 'fish')" }
+}
+
+priv fn parse_new(args: Vec<str>) -> Command fails { raft.core.RaftError } {
+    let out = NewArgs {}
+    let saw_disposable = false
+    let saw_persistent = false
+    let saw_vm = false
+    let saw_from = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        let name = flag_name(arg)
+        if name == "-h" || name == "--help" {
+            return .Help { topic: "new" }
+        } else if name == "--location" {
+            let (v, next) = take_value(args, i, arg)?
+            out.location = .Some(v)
+            i = next
+        } else if name == "--ttl" {
+            let (v, next) = take_value(args, i, arg)?
+            out.ttl = .Some(raft.core.parse_ttl(v)?)
+            i = next
+        } else if name == "--cpu" {
+            let (v, next) = take_value(args, i, arg)?
+            out.cpu = .Some(raft.core.parse_cpu(v)?)
+            i = next
+        } else if name == "--memory" {
+            let (v, next) = take_value(args, i, arg)?
+            out.memory = .Some(raft.core.parse_memory(v)?)
+            i = next
+        } else if name == "--disk" {
+            let (v, next) = take_value(args, i, arg)?
+            out.disk = .Some(raft.core.parse_disk(v)?)
+            i = next
+        } else if name == "--allow-low-disk" {
+            out.allow_low_disk = true
+            i += 1
+        } else if name == "--disposable" {
+            if saw_persistent {
+                fail .Usage { message: "argument --disposable: not allowed with argument --persistent" }
+            }
+            saw_disposable = true
+            out.disposable = .Some(true)
+            i += 1
+        } else if name == "--persistent" {
+            if saw_disposable {
+                fail .Usage { message: "argument --persistent: not allowed with argument --disposable" }
+            }
+            saw_persistent = true
+            out.disposable = .Some(false)
+            i += 1
+        } else if name == "--vm" {
+            if saw_from {
+                fail .Usage { message: "argument --vm: not allowed with argument --from" }
+            }
+            saw_vm = true
+            out.vm = true
+            i += 1
+        } else if name == "--from" {
+            if saw_vm {
+                fail .Usage { message: "argument --from: not allowed with argument --vm" }
+            }
+            let (v, next) = take_value(args, i, arg)?
+            saw_from = true
+            out.template = .Some(v)
+            i = next
+        } else if name == "--purpose" {
+            let (v, next) = take_value(args, i, arg)?
+            out.purpose = .Some(v)
+            i = next
+        } else if name == "--owner" {
+            let (v, next) = take_value(args, i, arg)?
+            out.owner = .Some(v)
+            i = next
+        } else if name == "--next" {
+            let (v, next) = take_value(args, i, arg)?
+            out.next = .Some(v)
+            i = next
+        } else {
+            fail unexpected(arg)
+        }
+    }
+    .New { args: out }
+}
+
+priv fn parse_run(args: Vec<str>) -> Command fails { raft.core.RaftError } {
+    let out = RunArgs {}
+    let saw_vm = false
+    let saw_from = false
+    let saw_push = false
+    let saw_push_all = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--" {
+            for j in i + 1..args.len() {
+                out.command.push(args[j].clone())
+            }
+            break
+        }
+        let name = flag_name(arg)
+        if name == "-h" || name == "--help" {
+            return .Help { topic: "run" }
+        } else if name == "--location" {
+            let (v, next) = take_value(args, i, arg)?
+            out.location = .Some(v)
+            i = next
+        } else if name == "--cpu" {
+            let (v, next) = take_value(args, i, arg)?
+            out.cpu = .Some(raft.core.parse_cpu(v)?)
+            i = next
+        } else if name == "--memory" {
+            let (v, next) = take_value(args, i, arg)?
+            out.memory = .Some(raft.core.parse_memory(v)?)
+            i = next
+        } else if name == "--disk" {
+            let (v, next) = take_value(args, i, arg)?
+            out.disk = .Some(raft.core.parse_disk(v)?)
+            i = next
+        } else if name == "--allow-low-disk" {
+            out.allow_low_disk = true
+            i += 1
+        } else if name == "--vm" {
+            if saw_from {
+                fail .Usage { message: "argument --vm: not allowed with argument --from" }
+            }
+            saw_vm = true
+            out.vm = true
+            i += 1
+        } else if name == "--from" {
+            if saw_vm {
+                fail .Usage { message: "argument --from: not allowed with argument --vm" }
+            }
+            let (v, next) = take_value(args, i, arg)?
+            saw_from = true
+            out.template = .Some(v)
+            i = next
+        } else if name == "--purpose" {
+            let (v, next) = take_value(args, i, arg)?
+            out.purpose = .Some(v)
+            i = next
+        } else if name == "--owner" {
+            let (v, next) = take_value(args, i, arg)?
+            out.owner = .Some(v)
+            i = next
+        } else if name == "--next" {
+            let (v, next) = take_value(args, i, arg)?
+            out.next = .Some(v)
+            i = next
+        } else if name == "--timeout" {
+            let (v, next) = take_value(args, i, arg)?
+            let seconds = std.num.parse_u64(v) ?? 0
+            if seconds < 1 || seconds > raft.core.RUN_TIMEOUT_MAX {
+                fail .Usage { message: "Timeout must be 1 second to 30 days minus 120 seconds" }
+            }
+            out.timeout = seconds
+            i = next
+        } else if name == "--push" {
+            if saw_push_all {
+                fail .Usage { message: "argument --push: not allowed with argument --push-all" }
+            }
+            let (v, next) = take_value(args, i, arg)?
+            saw_push = true
+            out.push = .Some(v)
+            i = next
+        } else if name == "--push-all" {
+            if saw_push {
+                fail .Usage { message: "argument --push-all: not allowed with argument --push" }
+            }
+            let (v, next) = take_value(args, i, arg)?
+            saw_push_all = true
+            out.push_all = .Some(v)
+            i = next
+        } else if name == "--cwd" {
+            let (v, next) = take_value(args, i, arg)?
+            out.cwd = .Some(v)
+            i = next
+        } else if name == "--pull" {
+            if i + 2 >= args.len() {
+                fail .Usage { message: "argument --pull: expected 2 arguments" }
+            }
+            out.pull.push((args[i + 1].clone(), args[i + 2].clone()))
+            i += 3
+        } else if arg.starts_with("-") && arg != "-" {
+            fail unexpected(arg)
+        } else {
+            for j in i..args.len() {
+                out.command.push(args[j].clone())
+            }
+            break
+        }
+    }
+    .Run { args: out }
+}
+
+priv fn parse_config(args: Vec<str>) -> Command fails { raft.core.RaftError } {
+    let out = ConfigArgs {}
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        let name = flag_name(arg)
+        if name == "-h" || name == "--help" {
+            return .Help { topic: "config" }
+        } else if name == "--location" {
+            let (v, next) = take_value(args, i, arg)?
+            out.location = .Some(v)
+            i = next
+        } else if arg == "set" {
+            if i + 2 >= args.len() {
+                fail .Usage { message: "the following arguments are required: key, value" }
+            }
+            let key = args[i + 1].clone()
+            let value = args[i + 2].clone()
+            out.action = .Set { key, value }
+            i += 3
+        } else if arg == "unset" {
+            if i + 1 >= args.len() {
+                fail .Usage { message: "the following arguments are required: key" }
+            }
+            let key = args[i + 1].clone()
+            out.action = .Unset { key }
+            i += 2
+        } else {
+            fail unexpected(arg)
+        }
+    }
+    .Config { args: out }
+}
+
+priv fn parse_policy(args: Vec<str>) -> Command fails { raft.core.RaftError } {
+    let location = ""
+    let require: Option<str> = .None
+    let retention: Option<str> = .None
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        let name = flag_name(arg)
+        if name == "-h" || name == "--help" {
+            return .Help { topic: "policy" }
+        } else if name == "--require" {
+            let (v, next) = take_value(args, i, arg)?
+            let _ = raft.core.parse_note_fields(v)?
+            require = .Some(v)
+            i = next
+        } else if name == "--delete-stopped-after" {
+            let (v, next) = take_value(args, i, arg)?
+            let _ = raft.core.parse_retention_hours(v)?
+            retention = .Some(v)
+            i = next
+        } else if arg.starts_with("-") && arg != "-" {
+            fail unexpected(arg)
+        } else if location.is_empty() {
+            location = arg.clone()
+            i += 1
+        } else {
+            fail unexpected(arg)
+        }
+    }
+    if location.is_empty() {
+        fail .Usage { message: "the following arguments are required: location" }
+    }
+    .Policy { args: PolicyArgs { location, require, delete_stopped_after: retention } }
+}
+
+priv fn parse_note(args: Vec<str>) -> Command fails { raft.core.RaftError } {
+    let target = ""
+    let text: Option<str> = .None
+    let clear = false
+    let purpose: Option<str> = .None
+    let owner: Option<str> = .None
+    let next: Option<str> = .None
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        let name = flag_name(arg)
+        if name == "-h" || name == "--help" {
+            return .Help { topic: "note" }
+        } else if name == "--clear" {
+            clear = true
+            i += 1
+        } else if name == "--purpose" {
+            let (v, next_i) = take_value(args, i, arg)?
+            purpose = .Some(v)
+            i = next_i
+        } else if name == "--owner" {
+            let (v, next_i) = take_value(args, i, arg)?
+            owner = .Some(v)
+            i = next_i
+        } else if name == "--next" {
+            let (v, next_i) = take_value(args, i, arg)?
+            next = .Some(v)
+            i = next_i
+        } else if arg.starts_with("-") && arg != "-" {
+            fail unexpected(arg)
+        } else if target.is_empty() {
+            target = arg.clone()
+            i += 1
+        } else if text is .None {
+            text = .Some(arg.clone())
+            i += 1
+        } else {
+            fail unexpected(arg)
+        }
+    }
+    if target.is_empty() {
+        fail .Usage { message: "the following arguments are required: target" }
+    }
+    .Note { args: NoteArgs { target, text, clear, purpose, owner, next } }
+}
+
+priv fn parse_plugin(args: Vec<str>) -> Command fails { raft.core.RaftError } {
+    if args.len() == 0 {
+        fail .Usage { message: "the following arguments are required: plugin_action" }
+    }
+    let action = args[0]
+    if action == "-h" || action == "--help" {
+        return .Help { topic: "plugin" }
+    }
+    if action == "add" {
+        if args.len() < 2 {
+            fail .Usage { message: "the following arguments are required: location" }
+        }
+        let location = args[1].clone()
+        let command: Vec<str> = []
+        let start: u64 = if args.len() > 2 && args[2] == "--" { 3 } else { 2 }
+        for j in start..args.len() {
+            command.push(args[j].clone())
+        }
+        return .Plugin { args: PluginArgs { action: .Add { location, command } } }
+    }
+    if action == "info" || action == "remove" {
+        if args.len() < 2 {
+            fail .Usage { message: "the following arguments are required: location" }
+        }
+        let location = args[1].clone()
+        if action == "info" {
+            return .Plugin { args: PluginArgs { action: .Info { location } } }
+        }
+        return .Plugin { args: PluginArgs { action: .Remove { location } } }
+    }
+    fail .Usage { message: "argument plugin_action: invalid choice: '$action' (choose from 'add', 'info', 'remove')" }
+}
+
+priv fn parse_host(args: Vec<str>) -> Command fails { raft.core.RaftError } {
+    if args.len() == 0 {
+        fail .Usage { message: "the following arguments are required: host_action" }
+    }
+    let action = args[0]
+    if action == "-h" || action == "--help" {
+        return .Help { topic: "host" }
+    }
+    if action == "add" {
+        let location = ""
+        let ssh = ""
+        let image_release = "v${raft.core.VERSION}"
+        let image_archive: Option<str> = .None
+        let build = false
+        let dry_run = false
+        let yes = false
+        let disk_pool: Option<str> = .None
+        let saw_release = false
+        let saw_archive = false
+        let saw_build = false
+        let i: u64 = 1
+        while i < args.len() {
+            let arg = args[i]
+            let name = flag_name(arg)
+            if name == "-h" || name == "--help" {
+                return .Help { topic: "host add" }
+            } else if name == "--ssh" {
+                let (v, next) = take_value(args, i, arg)?
+                ssh = v
+                i = next
+            } else if name == "--image-release" {
+                if saw_archive || saw_build {
+                    fail .Usage { message: "argument --image-release: not allowed with another image source" }
+                }
+                let (v, next) = take_value(args, i, arg)?
+                saw_release = true
+                image_release = v
+                i = next
+            } else if name == "--image-archive" {
+                if saw_release || saw_build {
+                    fail .Usage { message: "argument --image-archive: not allowed with another image source" }
+                }
+                let (v, next) = take_value(args, i, arg)?
+                saw_archive = true
+                image_archive = .Some(v)
+                i = next
+            } else if name == "--build" {
+                if saw_release || saw_archive {
+                    fail .Usage { message: "argument --build: not allowed with another image source" }
+                }
+                saw_build = true
+                build = true
+                i += 1
+            } else if name == "--dry-run" {
+                dry_run = true
+                i += 1
+            } else if name == "--yes" {
+                yes = true
+                i += 1
+            } else if name == "--disk-pool" {
+                let (v, next) = take_value(args, i, arg)?
+                disk_pool = .Some(raft.core.parse_gib(v)?)
+                i = next
+            } else if arg.starts_with("-") && arg != "-" {
+                fail unexpected(arg)
+            } else if location.is_empty() {
+                location = arg.clone()
+                i += 1
+            } else {
+                fail unexpected(arg)
+            }
+        }
+        if location.is_empty() {
+            fail .Usage { message: "the following arguments are required: location" }
+        }
+        if ssh.is_empty() {
+            fail .Usage { message: "the following arguments are required: --ssh" }
+        }
+        return .Host { args: HostArgs { action: .Add { location, ssh, image_release, image_archive, build, dry_run, yes, disk_pool } } }
+    }
+    if action == "vm-image" {
+        let location = ""
+        let image_archive: Option<str> = .None
+        let i: u64 = 1
+        while i < args.len() {
+            let arg = args[i]
+            let name = flag_name(arg)
+            if name == "-h" || name == "--help" {
+                return .Help { topic: "host vm-image" }
+            } else if name == "--image-archive" {
+                let (v, next) = take_value(args, i, arg)?
+                image_archive = .Some(v)
+                i = next
+            } else if arg.starts_with("-") && arg != "-" {
+                fail unexpected(arg)
+            } else if location.is_empty() {
+                location = arg.clone()
+                i += 1
+            } else {
+                fail unexpected(arg)
+            }
+        }
+        if location.is_empty() {
+            fail .Usage { message: "the following arguments are required: location" }
+        }
+        return .Host { args: HostArgs { action: .VmImage { location, image_archive } } }
+    }
+    fail .Usage { message: "argument host_action: invalid choice: '$action' (choose from 'add', 'vm-image')" }
+}
+
+priv fn parse_mcp(args: Vec<str>) -> Command fails { raft.core.RaftError } {
+    let out = McpArgs {}
+    let harnesses: Vec<str> = []
+    let install = false
+    let name = "raft"
+    let dry_run = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        let flag = flag_name(arg)
+        if flag == "-h" || flag == "--help" {
+            return .Help { topic: "mcp" }
+        } else if flag == "--location" {
+            let (v, next) = take_value(args, i, arg)?
+            out.location = .Some(v)
+            i = next
+        } else if flag == "--read-only" {
+            out.read_only = true
+            i += 1
+        } else if flag == "--confirm-destructive" {
+            out.confirm_destructive = true
+            i += 1
+        } else if flag == "--tools" {
+            if out.exclude_tools is .Some(_) {
+                fail .Usage { message: "argument --tools: not allowed with argument --exclude-tools" }
+            }
+            let (v, next) = take_value(args, i, arg)?
+            out.tools = .Some(v)
+            i = next
+        } else if flag == "--exclude-tools" {
+            if out.tools is .Some(_) {
+                fail .Usage { message: "argument --exclude-tools: not allowed with argument --tools" }
+            }
+            let (v, next) = take_value(args, i, arg)?
+            out.exclude_tools = .Some(v)
+            i = next
+        } else if flag == "--name" {
+            let (v, next) = take_value(args, i, arg)?
+            name = v
+            i = next
+        } else if flag == "--dry-run" {
+            dry_run = true
+            i += 1
+        } else if arg == "install" && !install {
+            install = true
+            i += 1
+        } else if arg.starts_with("-") && arg != "-" {
+            fail unexpected(arg)
+        } else {
+            harnesses.push(arg.clone())
+            i += 1
+        }
+    }
+    if install {
+        if harnesses.len() == 0 {
+            fail .Usage { message: "the following arguments are required: harness" }
+        }
+        out.action = .Install { name, dry_run, harnesses }
+    } else if harnesses.len() > 0 {
+        fail unexpected(harnesses[0])
+    }
+    .Mcp { args: out }
+}
+
+priv fn parse_recover(args: Vec<str>) -> Command fails { raft.core.RaftError } {
+    let source = ""
+    let location: Option<str> = .None
+    let purpose: Option<str> = .None
+    let owner: Option<str> = .None
+    let next: Option<str> = .None
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        let name = flag_name(arg)
+        if name == "-h" || name == "--help" {
+            return .Help { topic: "recover" }
+        } else if name == "--location" {
+            let (v, next_i) = take_value(args, i, arg)?
+            location = .Some(v)
+            i = next_i
+        } else if name == "--purpose" {
+            let (v, next_i) = take_value(args, i, arg)?
+            purpose = .Some(v)
+            i = next_i
+        } else if name == "--owner" {
+            let (v, next_i) = take_value(args, i, arg)?
+            owner = .Some(v)
+            i = next_i
+        } else if name == "--next" {
+            let (v, next_i) = take_value(args, i, arg)?
+            next = .Some(v)
+            i = next_i
+        } else if arg.starts_with("-") && arg != "-" {
+            fail unexpected(arg)
+        } else if source.is_empty() {
+            source = arg.clone()
+            i += 1
+        } else {
+            fail unexpected(arg)
+        }
+    }
+    if source.is_empty() {
+        fail .Usage { message: "the following arguments are required: source" }
+    }
+    if location is .None {
+        fail .Usage { message: "the following arguments are required: --location" }
+    }
+    .Recover { args: RecoverArgs { source, location: location ?? "", purpose, owner, next } }
+}
+
+priv fn parse_self_update(args: Vec<str>) -> Command fails { raft.core.RaftError } {
+    let check = false
+    let version: Option<str> = .None
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        let name = flag_name(arg)
+        if name == "-h" || name == "--help" {
+            return .Help { topic: "self-update" }
+        } else if name == "--check" {
+            if version is .Some(_) {
+                fail .Usage { message: "argument --check: not allowed with argument --version" }
+            }
+            check = true
+            i += 1
+        } else if name == "--version" {
+            if check {
+                fail .Usage { message: "argument --version: not allowed with argument --check" }
+            }
+            let (v, next) = take_value(args, i, arg)?
+            let parsed = raft.core.parse_version(v)?
+            version = .Some(parsed.text())
+            i = next
+        } else {
+            fail unexpected(arg)
+        }
+    }
+    .SelfUpdate { args: SelfUpdateArgs { check, version } }
+}
+
+priv fn parse_resume(args: Vec<str>) -> Command fails { raft.core.RaftError } {
+    let handle = ""
+    let ttl: Option<u64> = .None
+    let cpu: Option<str> = .None
+    let memory: Option<str> = .None
+    let allow_low_disk = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        let name = flag_name(arg)
+        if name == "-h" || name == "--help" {
+            return .Help { topic: "resume" }
+        } else if name == "--ttl" {
+            let (v, next) = take_value(args, i, arg)?
+            ttl = .Some(raft.core.parse_ttl(v)?)
+            i = next
+        } else if name == "--cpu" {
+            let (v, next) = take_value(args, i, arg)?
+            cpu = .Some(raft.core.parse_cpu(v)?)
+            i = next
+        } else if name == "--memory" {
+            let (v, next) = take_value(args, i, arg)?
+            memory = .Some(raft.core.parse_memory(v)?)
+            i = next
+        } else if name == "--allow-low-disk" {
+            allow_low_disk = true
+            i += 1
+        } else if arg.starts_with("-") && arg != "-" {
+            fail unexpected(arg)
+        } else if handle.is_empty() {
+            handle = arg.clone()
+            i += 1
+        } else {
+            fail unexpected(arg)
+        }
+    }
+    if handle.is_empty() {
+        fail .Usage { message: "the following arguments are required: box" }
+    }
+    if ttl is .None {
+        fail .Usage { message: "the following arguments are required: --ttl" }
+    }
+    .Resume { args: ResumeArgs { handle, ttl: ttl ?? 0, cpu, memory, allow_low_disk } }
+}
+
+priv fn parse_fork(args: Vec<str>) -> Command fails { raft.core.RaftError } {
+    let handle = ""
+    let ttl: Option<u64> = .None
+    let cpu: Option<str> = .None
+    let memory: Option<str> = .None
+    let allow_low_disk = false
+    let disposable = false
+    let purpose: Option<str> = .None
+    let owner: Option<str> = .None
+    let next: Option<str> = .None
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        let name = flag_name(arg)
+        if name == "-h" || name == "--help" {
+            return .Help { topic: "fork" }
+        } else if name == "--ttl" {
+            let (v, next_i) = take_value(args, i, arg)?
+            ttl = .Some(raft.core.parse_ttl(v)?)
+            i = next_i
+        } else if name == "--cpu" {
+            let (v, next_i) = take_value(args, i, arg)?
+            cpu = .Some(raft.core.parse_cpu(v)?)
+            i = next_i
+        } else if name == "--memory" {
+            let (v, next_i) = take_value(args, i, arg)?
+            memory = .Some(raft.core.parse_memory(v)?)
+            i = next_i
+        } else if name == "--allow-low-disk" {
+            allow_low_disk = true
+            i += 1
+        } else if name == "--disposable" {
+            disposable = true
+            i += 1
+        } else if name == "--purpose" {
+            let (v, next_i) = take_value(args, i, arg)?
+            purpose = .Some(v)
+            i = next_i
+        } else if name == "--owner" {
+            let (v, next_i) = take_value(args, i, arg)?
+            owner = .Some(v)
+            i = next_i
+        } else if name == "--next" {
+            let (v, next_i) = take_value(args, i, arg)?
+            next = .Some(v)
+            i = next_i
+        } else if arg.starts_with("-") && arg != "-" {
+            fail unexpected(arg)
+        } else if handle.is_empty() {
+            handle = arg.clone()
+            i += 1
+        } else {
+            fail unexpected(arg)
+        }
+    }
+    if handle.is_empty() {
+        fail .Usage { message: "the following arguments are required: box" }
+    }
+    if ttl is .None {
+        fail .Usage { message: "the following arguments are required: --ttl" }
+    }
+    .Fork { args: ForkArgs { handle, ttl: ttl ?? 0, cpu, memory, allow_low_disk, disposable, purpose, owner, next } }
+}
+
+priv fn parse_exec(args: Vec<str>) -> Command fails { raft.core.RaftError } {
+    let handle = ""
+    let detach = false
+    let command: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--" {
+            for j in i + 1..args.len() {
+                command.push(args[j].clone())
+            }
+            break
+        }
+        if arg == "-h" || arg == "--help" {
+            return .Help { topic: "exec" }
+        }
+        if arg == "--detach" && handle.is_empty() {
+            detach = true
+            i += 1
+            continue
+        }
+        if arg.starts_with("-") && arg != "-" && handle.is_empty() {
+            fail unexpected(arg)
+        }
+        if handle.is_empty() {
+            handle = arg.clone()
+            i += 1
+            continue
+        }
+        for j in i..args.len() {
+            command.push(args[j].clone())
+        }
+        break
+    }
+    if handle.is_empty() {
+        fail .Usage { message: "the following arguments are required: box" }
+    }
+    .Exec { args: ExecArgs { handle, detach, command } }
+}
+
+priv fn parse_sync(args: Vec<str>) -> Command fails { raft.core.RaftError } {
+    let handle = ""
+    let source = ""
+    let destination = ""
+    let all = false
+    let dry_run = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        let name = flag_name(arg)
+        if name == "-h" || name == "--help" {
+            return .Help { topic: "sync" }
+        } else if name == "--all" {
+            all = true
+            i += 1
+        } else if name == "--dry-run" {
+            dry_run = true
+            i += 1
+        } else if arg.starts_with("-") && arg != "-" {
+            fail unexpected(arg)
+        } else if handle.is_empty() {
+            handle = arg.clone()
+            i += 1
+        } else if source.is_empty() {
+            source = arg.clone()
+            i += 1
+        } else if destination.is_empty() {
+            destination = arg.clone()
+            i += 1
+        } else {
+            fail unexpected(arg)
+        }
+    }
+    if handle.is_empty() || source.is_empty() || destination.is_empty() {
+        fail .Usage { message: "the following arguments are required: box, source, destination" }
+    }
+    .Sync { args: SyncArgs { handle, source, destination, all, dry_run } }
+}
+
+priv fn parse_transfer(args: Vec<str>, upload: bool) -> Command fails { raft.core.RaftError } {
+    let handle = ""
+    let source = ""
+    let destination = ""
+    let recursive = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        let name = flag_name(arg)
+        if name == "-h" || name == "--help" {
+            return .Help { topic: if upload { "upload" } else { "download" } }
+        } else if name == "--recursive" {
+            recursive = true
+            i += 1
+        } else if arg.starts_with("-") && arg != "-" {
+            fail unexpected(arg)
+        } else if handle.is_empty() {
+            handle = arg.clone()
+            i += 1
+        } else if source.is_empty() {
+            source = arg.clone()
+            i += 1
+        } else if destination.is_empty() {
+            destination = arg.clone()
+            i += 1
+        } else {
+            fail unexpected(arg)
+        }
+    }
+    if handle.is_empty() || source.is_empty() || destination.is_empty() {
+        fail .Usage { message: "the following arguments are required: box, source, destination" }
+    }
+    let args_out = TransferArgs { handle, source, destination, recursive }
+    if upload {
+        .Upload { args: args_out }
+    } else {
+        .Download { args: args_out }
+    }
+}
+
+priv fn parse_box_only(args: Vec<str>, topic: str) -> (str, Vec<str>) fails { raft.core.RaftError } {
+    let handle = ""
+    let rest: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "-h" || arg == "--help" {
+            fail .Usage { message: "help:$topic" }
+        }
+        if handle.is_empty() {
+            if arg.starts_with("-") && arg != "-" {
+                fail unexpected(arg)
+            }
+            handle = arg.clone()
+        } else {
+            rest.push(arg.clone())
+        }
+        i += 1
+    }
+    if handle.is_empty() {
+        fail .Usage { message: "the following arguments are required: box" }
+    }
+    (handle, rest)
+}
+
+priv fn parse_simple(args: Vec<str>, command: str) -> Command fails { raft.core.RaftError } {
+    if command == "locations" {
+        if args.len() > 0 {
+            if args[0] == "-h" || args[0] == "--help" {
+                return .Help { topic: "locations" }
+            }
+            fail unexpected(args[0])
+        }
+        return .Locations
+    }
+    if command == "list" || command == "doctor" || command == "gc" {
+        let location: Option<str> = .None
+        let i: u64 = 0
+        while i < args.len() {
+            let arg = args[i]
+            let name = flag_name(arg)
+            if name == "-h" || name == "--help" {
+                return .Help { topic: command.clone() }
+            } else if name == "--location" {
+                let (v, next) = take_value(args, i, arg)?
+                location = .Some(v)
+                i = next
+            } else {
+                fail unexpected(arg)
+            }
+        }
+        if command == "list" {
+            return .List { location }
+        }
+        if command == "doctor" {
+            return .Doctor { location }
+        }
+        return .Gc { location }
+    }
+    if command == "capacity" {
+        let location: Option<str> = .None
+        let json = false
+        let disk = false
+        let i: u64 = 0
+        while i < args.len() {
+            let arg = args[i]
+            let name = flag_name(arg)
+            if name == "-h" || name == "--help" {
+                return .Help { topic: "capacity" }
+            } else if name == "--location" {
+                let (v, next) = take_value(args, i, arg)?
+                location = .Some(v)
+                i = next
+            } else if name == "--json" {
+                json = true
+                i += 1
+            } else if name == "--disk" {
+                disk = true
+                i += 1
+            } else {
+                fail unexpected(arg)
+            }
+        }
+        return .Capacity { location, json, disk }
+    }
+    if command == "prune" {
+        let location: Option<str> = .None
+        let older_than: Option<i64> = .None
+        let yes = false
+        let i: u64 = 0
+        while i < args.len() {
+            let arg = args[i]
+            let name = flag_name(arg)
+            if name == "-h" || name == "--help" {
+                return .Help { topic: "prune" }
+            } else if name == "--location" {
+                let (v, next) = take_value(args, i, arg)?
+                location = .Some(v)
+                i = next
+            } else if name == "--older-than" {
+                let (v, next) = take_value(args, i, arg)?
+                let days = std.num.parse_i64(v) ?? 0
+                older_than = .Some(days)
+                i = next
+            } else if name == "--yes" {
+                yes = true
+                i += 1
+            } else {
+                fail unexpected(arg)
+            }
+        }
+        if older_than is .None {
+            fail .Usage { message: "the following arguments are required: --older-than" }
+        }
+        return .Prune { location, older_than: older_than ?? 0, yes }
+    }
+    if command == "completions" {
+        if args.len() == 0 {
+            fail .Usage { message: "the following arguments are required: shell" }
+        }
+        if args[0] == "-h" || args[0] == "--help" {
+            return .Help { topic: "completions" }
+        }
+        return .Completions { shell: parse_shell(args[0])? }
+    }
+    if command == "_complete" {
+        let words: Vec<str> = []
+        let start: u64 = if args.len() > 0 && args[0] == "--" { 1 } else { 0 }
+        for j in start..args.len() {
+            words.push(args[j].clone())
+        }
+        return .Complete { words }
+    }
+    if command == "info" || command == "stop" || command == "destroy" || command == "ssh" || command == "snapshots" || command == "usage" {
+        let (handle, rest) = parse_box_only(args, command)?
+        if rest.len() > 0 {
+            fail unexpected(rest[0])
+        }
+        if command == "info" { return .Info { handle } }
+        if command == "stop" { return .Stop { handle } }
+        if command == "destroy" { return .Destroy { handle } }
+        if command == "ssh" { return .Ssh { handle } }
+        if command == "snapshots" { return .Snapshots { handle } }
+        return .Usage { handle }
+    }
+    if command == "extend" {
+        let handle = ""
+        let ttl: Option<u64> = .None
+        let i: u64 = 0
+        while i < args.len() {
+            let arg = args[i]
+            let name = flag_name(arg)
+            if name == "-h" || name == "--help" {
+                return .Help { topic: "extend" }
+            } else if name == "--ttl" {
+                let (v, next) = take_value(args, i, arg)?
+                ttl = .Some(raft.core.parse_ttl(v)?)
+                i = next
+            } else if arg.starts_with("-") && arg != "-" {
+                fail unexpected(arg)
+            } else if handle.is_empty() {
+                handle = arg.clone()
+                i += 1
+            } else {
+                fail unexpected(arg)
+            }
+        }
+        if handle.is_empty() {
+            fail .Usage { message: "the following arguments are required: box" }
+        }
+        if ttl is .None {
+            fail .Usage { message: "the following arguments are required: --ttl" }
+        }
+        return .Extend { handle, ttl: ttl ?? 0 }
+    }
+    if command == "snapshot" || command == "snapshot-delete" || command == "restore" {
+        let handle = ""
+        let name = ""
+        let i: u64 = 0
+        while i < args.len() {
+            let arg = args[i]
+            if arg == "-h" || arg == "--help" {
+                return .Help { topic: command.clone() }
+            }
+            if arg.starts_with("-") && arg != "-" {
+                fail unexpected(arg)
+            }
+            if handle.is_empty() {
+                handle = arg.clone()
+            } else if name.is_empty() {
+                name = arg.clone()
+            } else {
+                fail unexpected(arg)
+            }
+            i += 1
+        }
+        if handle.is_empty() || name.is_empty() {
+            fail .Usage { message: "the following arguments are required: box, name" }
+        }
+        if command == "snapshot" { return .Snapshot { handle, name } }
+        if command == "snapshot-delete" { return .SnapshotDelete { handle, name } }
+        return .Restore { handle, name }
+    }
+    if command == "forward" {
+        let handle = ""
+        let remote: Option<u16> = .None
+        let local: Option<u16> = .None
+        let i: u64 = 0
+        while i < args.len() {
+            let arg = args[i]
+            let name = flag_name(arg)
+            if name == "-h" || name == "--help" {
+                return .Help { topic: "forward" }
+            } else if name == "--remote" {
+                let (v, next) = take_value(args, i, arg)?
+                remote = .Some((std.num.parse_u64(v) ?? 0).to_u16())
+                i = next
+            } else if name == "--local" {
+                let (v, next) = take_value(args, i, arg)?
+                local = .Some((std.num.parse_u64(v) ?? 0).to_u16())
+                i = next
+            } else if arg.starts_with("-") && arg != "-" {
+                fail unexpected(arg)
+            } else if handle.is_empty() {
+                handle = arg.clone()
+                i += 1
+            } else {
+                fail unexpected(arg)
+            }
+        }
+        if handle.is_empty() {
+            fail .Usage { message: "the following arguments are required: box" }
+        }
+        if remote is .None || local is .None {
+            fail .Usage { message: "the following arguments are required: --remote, --local" }
+        }
+        return .Forward { args: ForwardArgs { handle, remote: remote ?? 0, local: local ?? 0 } }
+    }
+    if command == "desktop" {
+        let handle = ""
+        let local: u16 = 6080
+        let backend = "voxl"
+        let i: u64 = 0
+        while i < args.len() {
+            let arg = args[i]
+            let name = flag_name(arg)
+            if name == "-h" || name == "--help" {
+                return .Help { topic: "desktop" }
+            } else if name == "--local" {
+                let (v, next) = take_value(args, i, arg)?
+                local = (std.num.parse_u64(v) ?? 0).to_u16()
+                i = next
+            } else if name == "--backend" {
+                let (v, next) = take_value(args, i, arg)?
+                if v != "voxl" && v != "novnc" {
+                    fail .Usage { message: "argument --backend: invalid choice: '$v' (choose from 'voxl', 'novnc')" }
+                }
+                backend = v
+                i = next
+            } else if arg.starts_with("-") && arg != "-" {
+                fail unexpected(arg)
+            } else if handle.is_empty() {
+                handle = arg.clone()
+                i += 1
+            } else {
+                fail unexpected(arg)
+            }
+        }
+        if handle.is_empty() {
+            fail .Usage { message: "the following arguments are required: box" }
+        }
+        return .Desktop { args: DesktopArgs { handle, local, backend } }
+    }
+    if command == "logs" || command == "status" || command == "cancel" {
+        let handle = ""
+        let job = ""
+        let i: u64 = 0
+        while i < args.len() {
+            let arg = args[i]
+            if arg == "-h" || arg == "--help" {
+                return .Help { topic: command.clone() }
+            }
+            if arg.starts_with("-") && arg != "-" {
+                fail unexpected(arg)
+            }
+            if handle.is_empty() {
+                handle = arg.clone()
+            } else if job.is_empty() {
+                job = arg.clone()
+            } else {
+                fail unexpected(arg)
+            }
+            i += 1
+        }
+        if handle.is_empty() || job.is_empty() {
+            fail .Usage { message: "the following arguments are required: box, job" }
+        }
+        if command == "logs" { return .Logs { handle, job } }
+        if command == "status" { return .Status { handle, job } }
+        return .Cancel { handle, job }
+    }
+    if command == "backup" {
+        let handle = ""
+        let destination = ""
+        let i: u64 = 0
+        while i < args.len() {
+            let arg = args[i]
+            if arg == "-h" || arg == "--help" {
+                return .Help { topic: "backup" }
+            }
+            if arg.starts_with("-") && arg != "-" {
+                fail unexpected(arg)
+            }
+            if handle.is_empty() {
+                handle = arg.clone()
+            } else if destination.is_empty() {
+                destination = arg.clone()
+            } else {
+                fail unexpected(arg)
+            }
+            i += 1
+        }
+        if handle.is_empty() || destination.is_empty() {
+            fail .Usage { message: "the following arguments are required: box, destination" }
+        }
+        return .Backup { handle, destination }
+    }
+    fail .Usage { message: "unknown command: $command" }
+}
+
+/// Parse argv (without the program name) into root flags and one command.
+pub fn parse(args: Vec<str>) -> Parsed fails { raft.core.RaftError } {
+    let json = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--json" {
+            json = true
+            i += 1
+        } else if arg == "--version" {
+            return Parsed { json, command: .Version }
+        } else if arg == "-h" || arg == "--help" {
+            return Parsed { json, command: .Help { topic: "" } }
+        } else if arg.starts_with("-") && arg != "-" {
+            fail unexpected(arg)
+        } else {
+            break
+        }
+    }
+    if i >= args.len() {
+        fail .Usage { message: "the following arguments are required: action" }
+    }
+    let name = args[i]
+    let rest: Vec<str> = []
+    for j in i + 1..args.len() {
+        rest.push(args[j].clone())
+    }
+    let command = if name == "new" {
+        parse_new(rest)?
+    } else if name == "run" {
+        parse_run(rest)?
+    } else if name == "config" {
+        parse_config(rest)?
+    } else if name == "policy" {
+        parse_policy(rest)?
+    } else if name == "note" {
+        parse_note(rest)?
+    } else if name == "plugin" {
+        parse_plugin(rest)?
+    } else if name == "host" {
+        parse_host(rest)?
+    } else if name == "mcp" {
+        parse_mcp(rest)?
+    } else if name == "recover" {
+        parse_recover(rest)?
+    } else if name == "self-update" {
+        parse_self_update(rest)?
+    } else if name == "resume" {
+        parse_resume(rest)?
+    } else if name == "fork" {
+        parse_fork(rest)?
+    } else if name == "exec" {
+        parse_exec(rest)?
+    } else if name == "sync" {
+        parse_sync(rest)?
+    } else if name == "upload" {
+        parse_transfer(rest, true)?
+    } else if name == "download" {
+        parse_transfer(rest, false)?
+    } else if name == "locations" || name == "list" || name == "capacity" || name == "doctor" || name == "gc" || name == "prune" || name == "completions" || name == "_complete" || name == "info" || name == "stop" || name == "destroy" || name == "ssh" || name == "snapshots" || name == "usage" || name == "extend" || name == "snapshot" || name == "snapshot-delete" || name == "restore" || name == "forward" || name == "desktop" || name == "logs" || name == "status" || name == "cancel" || name == "backup" {
+        parse_simple(rest, name)?
+    } else {
+        fail .Usage { message: "argument action: invalid choice: '$name' (choose from 'completions', '_complete', 'new', 'run', 'locations', 'mcp', 'config', 'policy', 'note', 'plugin', 'host', 'list', 'capacity', 'doctor', 'gc', 'prune', 'recover', 'self-update', 'info', 'stop', 'resume', 'extend', 'destroy', 'ssh', 'exec', 'sync', 'upload', 'download', 'snapshot', 'snapshots', 'snapshot-delete', 'restore', 'fork', 'forward', 'desktop', 'logs', 'status', 'cancel', 'backup', 'usage')" }
+    }
+    Parsed { json, command }
+}
+
+pub fn version_text() -> str {
+    raft.core.VERSION
+}
+
+pub fn help_text(topic: str) -> str {
+    if topic == "" {
+        return ROOT_HELP
+    }
+    if topic == "new" {
+        return NEW_HELP
+    }
+    "usage: raft $topic [-h]\n"
+}
+
+pub const ROOT_HELP: str = """
+usage: raft [-h] [--json] [--version]
+             {completions,_complete,new,run,locations,mcp,config,policy,note,plugin,host,list,capacity,doctor,gc,prune,recover,self-update,info,stop,resume,extend,destroy,ssh,exec,sync,upload,download,snapshot,snapshots,snapshot-delete,restore,fork,forward,desktop,logs,status,cancel,backup,usage}
+             ...
+
+Self-hosted persistent Linux workspaces powered by Incus.
+
+options:
+  -h, --help            show this help message and exit
+  --json                Emit JSONL data, byte-stream, error and exit events;
+                        use before the command
+  --version             show program's version number and exit
+"""
+
+pub const NEW_HELP: str = """
+usage: raft new [-h] [--location LOCATION] [--ttl TTL] [--cpu CPU]
+               [--memory MEMORY] [--disk SIZE] [--allow-low-disk]
+               [--disposable | --persistent]
+               [--vm | --from LOCATION:BOX/SNAPSHOT] [--purpose PURPOSE]
+               [--owner OWNER] [--next NEXT]
+
+Create from the pinned image or a same-host named snapshot. Prints the handle
+before guest services are necessarily ready. Inspect config for defaults and
+required notes, and capacity for host resources. Disposable boxes are deleted
+on stop or expiry; persistent disks remain subject to host retention.
+
+options:
+  -h, --help            show this help message and exit
+  --location LOCATION
+  --ttl TTL             Lifetime in seconds, 60 to 2592000 (default: config,
+                        else 600)
+  --cpu CPU             CPU limit: whole, a fraction such as 0.5, or shared to
+                        use idle host CPUs at low priority (default: config,
+                        else 1; with --from, the snapshot's)
+  --memory MEMORY       RAM limit, e.g. 16GiB or 512MiB (default: config, else
+                        2GiB; with --from, the snapshot's)
+  --disk SIZE           Give the box its own disk of SIZE, e.g. 20GiB, that it
+                        cannot grow past, or shared for the shared pool
+                        (default: config, else shared; with --from, the
+                        snapshot's disk)
+  --allow-low-disk      Start the box even with less than 5 GiB free in the
+                        shared pool or on its host disk
+  --disposable          Delete on stop or expiry (default: config, else
+                        persistent)
+  --persistent          Keep the disk on stop or expiry, despite a disposable
+                        default
+  --vm                  Boot a virtual machine from the location's pinned VM
+                        image
+  --from LOCATION:BOX/SNAPSHOT
+                        Copy a named snapshot on its source host, including
+                        filesystem secrets
+  --purpose PURPOSE     Box note: what the box is for, e.g. 'Integration tests
+                        for PR 42'
+  --owner OWNER         Box note: who uses the box, e.g. 'codex session in
+                        ~/work/app'
+  --next NEXT           Box note: what happens next, e.g. 'Destroy after the
+                        tests pass'
+"""
+
+pub fn completions(shell: Shell) -> str {
+    match shell {
+        .Bash => BASH_COMPLETION,
+        .Zsh => ZSH_COMPLETION,
+        .Fish => FISH_COMPLETION,
+    }
+}
+
+pub const BASH_COMPLETION: str = """
+_raft_complete() {
+  local IFS=$$'\\n'
+  COMPREPLY=( $$(raft _complete -- "$${COMP_WORDS[@]:1:COMP_CWORD}") )
+}
+complete -F _raft_complete raft
+"""
+
+pub const ZSH_COMPLETION: str = """
+#compdef raft
+_raft_complete() {
+  local -a matches
+  matches=("$${(@f)$$(raft _complete -- "$${words[@]:1:$$((CURRENT-1))}")}")
+  compadd -- "$${matches[@]}"
+}
+compdef _raft_complete raft
+"""
+
+pub const FISH_COMPLETION: str = """
+function __raft_complete
+  set -l tokens (commandline -opc)
+  set -e tokens[1]
+  raft _complete -- $$tokens (commandline -ct)
+end
+complete -c raft -f -a '(__raft_complete)'
+"""
+
+/// Complete the last word from the command catalog without reading configuration.
+pub fn complete(words: Vec<str>) -> Vec<str> {
+    let prefix = if words.len() > 0 { words[words.len() - 1] } else { "" }
+    let values: Vec<str> = []
+    for name in COMMAND_NAMES {
+        if name.starts_with(prefix) && !name.starts_with("_") {
+            values.push(name.clone())
+        }
+    }
+    values.sort()
+    values
+}
+
+test "parse root flags and commands" {
+    let v = parse(["--version"])?
+    assert v.command is .Version
+    let h = parse(["--help"])?
+    assert h.command is .Help { topic: "" }
+    let n = parse(["new", "--ttl", "600", "--cpu", "0.5", "--memory", "512MiB", "--disk", "20GiB", "--purpose", "p"])?
+    if n.command is .New { args } {
+        assert args.ttl is .Some(600)
+        assert args.cpu is .Some("0.5")
+        assert args.memory is .Some("512MiB")
+        assert args.disk is .Some("20GiB")
+    } else {
+        assert false
+    }
+    let e = parse(["exec", "lab:rf-0123456789abcdef", "--", "bash", "-lc", "true"])?
+    if e.command is .Exec { args } {
+        assert args.detach == false
+        assert args.command.len() == 3
+    } else {
+        assert false
+    }
+    let j = parse(["--json", "locations"])?
+    assert j.json && j.command is .Locations
+    let c = parse(["completions", "bash"])?
+    if c.command is .Completions { shell } {
+        assert shell is .Bash
+    } else {
+        assert false
+    }
+    let m = parse(["mcp", "install", "claude-code", "--dry-run"])?
+    if m.command is .Mcp { args } {
+        if args.action is .Install { name, dry_run, harnesses } {
+            assert name == "raft" && dry_run && harnesses.len() == 1
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+test "parse usage errors" {
+    let bad = try {
+        let _ = parse(["frobnicate"])?
+        false
+    } catch {
+        raft.core.RaftError.Usage { .. } => true,
+        raft.core.RaftError.Operation { .. } => false,
+    }
+    assert bad
+    let missing = try {
+        let _ = parse(["new", "--ttl", "5"])?
+        false
+    } catch {
+        raft.core.RaftError.Usage { .. } => true,
+        raft.core.RaftError.Operation { .. } => false,
+    }
+    assert missing
+    let conflict = try {
+        let _ = parse(["new", "--disposable", "--persistent"])?
+        false
+    } catch {
+        raft.core.RaftError.Usage { .. } => true,
+        raft.core.RaftError.Operation { .. } => false,
+    }
+    assert conflict
+}

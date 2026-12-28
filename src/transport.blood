@@ -1,0 +1,281 @@
+/// SSH/Incus transport: argv builders, remote execution and host probes.
+namespace raft.transport
+
+pub const INCUS_LOCK: str = "/run/lock/raft-incus.lock"
+
+@derive(Copy)
+pub struct RemoteOptions {
+    pub tty: bool = false
+    pub locked: bool = false
+}
+
+@derive(Copy)
+pub struct CreateOptions {
+    pub expires_on_init: bool = false
+    pub rollback: bool = false
+}
+
+pub struct DiskReservation {
+    pub location: str
+    pub disk: str
+    pub source: str = ""
+    pub origin: str = ""
+    pub vm: bool = false
+}
+
+pub fn remote_argv(location: str, argv: Vec<str>, opts: RemoteOptions) -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+    let entry = raft.config.settings(location)?
+    if entry.is_plugin() {
+        fail .Operation { message: "$location is a plugin location; this operation requires Incus" }
+    }
+    let command: Vec<str> = ["sudo", "-n"]
+    if opts.locked {
+        command.push("flock")
+        command.push(INCUS_LOCK.clone())
+    }
+    command.push("incus")
+    command.push("--project")
+    command.push(raft.core.PROJECT.clone())
+    for arg in argv {
+        command.push(arg.clone())
+    }
+    raft.host.ssh_argv(entry.ssh, raft.core.shell_join(command), opts.tty)
+}
+
+pub fn remote(location: str, argv: Vec<str>, opts: raft.host.RunOptions, locked: bool) -> raft.core.RunResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
+    let ssh = remote_argv(location, argv, RemoteOptions { tty: opts.tty, locked })?
+    try {
+        raft.host.run(ssh, opts)?
+    } catch {
+        std.sys.IoError { .. } => fail .Operation { message: "Cannot run ssh" },
+    }
+}
+
+pub fn incus(location: str, argv: Vec<str>, locked: bool) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
+    let result = remote(location, argv, raft.host.RunOptions.capture(), locked)?
+    if result.code != 0 {
+        fail .Operation { message: result.stderr_text().trim().clone() }
+    }
+    result.stdout_text()
+}
+
+priv fn transaction_argv(location: str, script: str, arguments: Vec<str>) -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+    let entry = raft.config.settings(location)?
+    if entry.is_plugin() {
+        fail .Operation { message: "$location is a plugin location; this operation requires Incus" }
+    }
+    let command: Vec<str> = ["sudo", "-n", "flock", INCUS_LOCK, "sh", "-c", "set -eu\n${script}", "raft"]
+    for arg in arguments {
+        command.push(arg.clone())
+    }
+    let ssh: Vec<str> = ["ssh", "-n", "-T", "-o", "BatchMode=yes", entry.ssh]
+    ssh.push(raft.core.shell_join(command))
+    ssh
+}
+
+pub fn transaction(location: str, script: str, arguments: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
+    let ssh = transaction_argv(location, script, arguments)?
+    let result = try {
+        raft.host.run(ssh, raft.host.RunOptions.capture())?
+    } catch {
+        std.sys.IoError { .. } => fail .Operation { message: "Cannot run ssh" },
+    }
+    if result.code != 0 {
+        fail .Operation { message: result.stderr_text().trim().clone() }
+    }
+    result.stdout_text()
+}
+
+pub fn host_read_argv(location: str, script: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+    let entry = raft.config.settings(location)?
+    if entry.is_plugin() {
+        fail .Operation { message: "$location is a plugin location; this operation requires Incus" }
+    }
+    let command: Vec<str> = ["sudo", "-n", "python3", "-c", script.clone()]
+    ["ssh", "-n", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", entry.ssh, raft.core.shell_join(command)]
+}
+
+pub fn host_read(location: str, script: str, timeout_seconds: u64) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
+    let ssh = host_read_argv(location, script)?
+    let opts = raft.host.RunOptions { timeout_ns: timeout_seconds * 1_000_000_000 }
+    let result = try {
+        raft.host.run(ssh, opts)?
+    } catch {
+        std.sys.IoError { .. } => fail .Operation { message: "$location: host inspection failed" },
+    }
+    if result.timed_out {
+        fail .Operation { message: "$location: host inspection timed out after $timeout_seconds seconds" }
+    }
+    if result.code != 0 {
+        let detail = result.stderr_text().trim().clone()
+        let message = if detail.is_empty() { "host probe failed" } else { detail }
+        fail .Operation { message: "$location: $message" }
+    }
+    if result.stdout_text().trim().is_empty() {
+        fail .Operation { message: "$location: host probe returned no output" }
+    }
+    result.stdout_text()
+}
+
+pub fn parse_handle(value: str) -> raft.core.BoxHandle fails { raft.core.RaftError } {
+    raft.core.parse_handle(value)?
+}
+
+pub fn instance(location: str, name: str) -> raft.core.BoxHandle needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+    let _ = raft.config.settings(location)?
+    if !raft.core.is_box_name(name) {
+        fail .Usage { message: "Invalid box name: $name" }
+    }
+    raft.core.BoxHandle { location: location.clone(), name: name.clone() }
+}
+
+pub fn execute(location: str, name: str, argv: Vec<str>, opts: raft.host.RunOptions) -> raft.core.RunResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
+    let command: Vec<str> = ["exec", name.clone(), "--"]
+    for arg in argv {
+        command.push(arg.clone())
+    }
+    remote(location, command, opts, false)?
+}
+
+pub fn host_inventory(location: str) -> (raft.core.HostPolicy, Vec<raft.core.BoxRow>) needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+    let _ = raft.config.settings(location)?
+    fail .Operation { message: "host inventory is not implemented in the Wave 1A spine" }
+}
+
+pub fn inventory(location: str) -> Vec<raft.core.BoxRow> needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+    let (_, boxes) = host_inventory(location)?
+    boxes
+}
+
+pub fn host_capacity(location: str, disk: bool) -> str needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+    let _ = raft.config.settings(location)?
+    fail .Operation { message: "host capacity is not implemented in the Wave 1A spine" }
+}
+
+pub fn doctor(location: str) -> str needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+    let _ = raft.config.settings(location)?
+    fail .Operation { message: "doctor is not implemented in the Wave 1A spine" }
+}
+
+pub fn capacity(location: str, disk: bool) -> str needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+    host_capacity(location, disk)?
+}
+
+pub fn reserve(location: str, pool: str, added: u64, origin: str) -> () needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+    let _ = raft.config.settings(location)?
+    fail .Operation { message: "storage reservation is not implemented in the Wave 1A spine" }
+}
+
+pub fn reserve_box_disk(req: DiskReservation) -> () needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+    let _ = raft.config.settings(req.location)?
+    fail .Operation { message: "box disk reservation is not implemented in the Wave 1A spine" }
+}
+
+pub fn admission(location: str, script: str, arguments: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
+    transaction(location, script, arguments)?
+}
+
+pub fn create_box(location: str, name: str, setup: str, arguments: Vec<str>, opts: CreateOptions) -> () needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+    let _ = opts.expires_on_init
+    let _ = opts.rollback
+    let _ = instance(location, name)?
+    fail .Operation { message: "box creation is not implemented in the Wave 1A spine" }
+}
+
+pub fn new(args: raft.cli.NewArgs, run_id: Option<str>) -> raft.core.BoxHandle fails { raft.core.RaftError } {
+    let _ = args
+    let _ = run_id
+    fail .Operation { message: "new is not implemented in the Wave 1A spine" }
+}
+
+pub fn address(location: str, name: str, wait_seconds: u64) -> str needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+    let _ = instance(location, name)?
+    fail .Operation { message: "address lookup is not implemented in the Wave 1A spine" }
+}
+
+pub fn forward(location: str, name: str, port: u16, local_port: u16) -> u8 needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+    let _ = instance(location, name)?
+    fail .Operation { message: "port forwarding is not implemented in the Wave 1A spine" }
+}
+
+pub fn sync_source(args: raft.cli.SyncArgs, location: str, name: str) -> () needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+    let _ = instance(location, name)?
+    fail .Operation { message: "sync is not implemented in the Wave 1A spine" }
+}
+
+pub fn transfer(args: raft.cli.TransferArgs, location: str, name: str, upload: bool) -> () needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+    let _ = instance(location, name)?
+    fail .Operation { message: "file transfer is not implemented in the Wave 1A spine" }
+}
+
+pub fn transfer_tree(args: raft.cli.TransferArgs, location: str, name: str, upload: bool) -> () needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+    let _ = instance(location, name)?
+    fail .Operation { message: "recursive transfer is not implemented in the Wave 1A spine" }
+}
+
+pub fn backup(args: raft.cli.TransferArgs, location: str, name: str) -> () needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+    let _ = instance(location, name)?
+    fail .Operation { message: "backup is not implemented in the Wave 1A spine" }
+}
+
+pub fn recover(args: raft.cli.RecoverArgs) -> raft.core.BoxHandle needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+    let _ = raft.config.settings(args.location)?
+    fail .Operation { message: "recover is not implemented in the Wave 1A spine" }
+}
+
+pub fn host_add(args: raft.cli.HostArgs) -> u8 fails { raft.core.RaftError } {
+    let _ = args
+    fail .Operation { message: "host add is not implemented in the Wave 1A spine" }
+}
+
+pub fn host_vm_image(args: raft.cli.HostArgs) -> u8 fails { raft.core.RaftError } {
+    let _ = args
+    fail .Operation { message: "host vm-image is not implemented in the Wave 1A spine" }
+}
+
+pub fn smoke_test(location: str) -> () needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+    let _ = raft.config.settings(location)?
+    fail .Operation { message: "smoke test is not implemented in the Wave 1A spine" }
+}
+
+test "remote argv uses sudo incus and lock" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Fs.make_dir_all("/home/tester/.config/raft")?
+        std.sys.Fs.write("/home/tester/.config/raft/incus.json", std.bytes.of_str("{\"lab\":{\"ssh\":\"lab-host\"}}"))?
+        let argv = remote_argv("lab", ["list", "--format", "json"], RemoteOptions { tty: false, locked: true })?
+        assert argv.len() == 8
+        assert argv[0] == "ssh" && argv[1] == "-T"
+        assert argv[6] == "lab-host"
+        assert argv[7] == "sudo -n flock /run/lock/raft-incus.lock incus --project raft list --format json"
+    }
+}
+
+test "transaction argv has no connect timeout" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Fs.make_dir_all("/home/tester/.config/raft")?
+        std.sys.Fs.write("/home/tester/.config/raft/incus.json", std.bytes.of_str("{\"lab\":{\"ssh\":\"lab-host\"}}"))?
+        let argv = transaction_argv("lab", "incus delete --force \"$1\"", ["rf-0123456789abcdef"])?
+        assert argv.len() == 7
+        assert argv[1] == "-n" && argv[2] == "-T"
+        assert argv[5] == "lab-host"
+        assert argv[6].starts_with("sudo -n flock /run/lock/raft-incus.lock sh -c 'set -eu")
+    }
+}
+
+test "plugin location refuses incus commands" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Fs.make_dir_all("/home/tester/.config/raft")?
+        std.sys.Fs.write("/home/tester/.config/raft/incus.json", std.bytes.of_str("{\"cloud\":{\"plugin\":[\"raft-cloud\"]}}"))?
+        let refused = try {
+            let _ = remote_argv("cloud", ["list"], RemoteOptions {})?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message.contains("plugin location"),
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert refused
+    }
+}

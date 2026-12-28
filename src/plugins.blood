@@ -1,0 +1,227 @@
+/// Executable location plugin protocol 1: validation, describe handshake and run.
+namespace raft.plugins
+
+pub const COMMANDS: [str; 32] = [
+    "new", "run", "recover", "list", "capacity", "doctor", "gc", "prune",
+    "policy", "note", "info", "stop", "resume", "extend", "destroy", "ssh",
+    "exec", "upload", "download", "snapshot", "snapshots", "snapshot-delete",
+    "restore", "fork", "forward", "desktop", "logs", "status", "cancel",
+    "backup", "usage", "sync",
+]
+
+pub struct PluginManifest {
+    pub protocol: u64 = 1
+    pub commands: Vec<str> = []
+    pub vm: bool = false
+    pub raw: str = ""
+}
+
+pub fn is_command(action: str) -> bool {
+    for name in COMMANDS {
+        if name == action { return true }
+    }
+    false
+}
+
+pub fn validate(entry: raft.core.LocationEntry) -> () fails { raft.core.RaftError } {
+    if entry.plugin.len() == 0 {
+        fail .Operation { message: "Plugin command must be a nonempty array of nonempty strings" }
+    }
+    for part in entry.plugin {
+        if part.is_empty() || part.contains("\0") {
+            fail .Operation { message: "Plugin command must be a nonempty array of nonempty strings" }
+        }
+    }
+    if !entry.ssh.is_empty() {
+        fail .Operation { message: "A location cannot configure both ssh and plugin" }
+    }
+    let cur = std.json.Cursor.new(entry.options_json)
+    let object = try {
+        cur.kind()? is .Object
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !object {
+        fail .Operation { message: "Plugin options must be a JSON object" }
+    }
+}
+
+pub fn request_json(location: str, entry: raft.core.LocationEntry, args_json: str) -> str {
+    "{\"protocol\":${raft.core.PLUGIN_PROTOCOL},\"location\":${raft.output.json_quote(location)},\"options\":${entry.options_json},\"args\":${args_json}}"
+}
+
+pub fn plugin_argv(entry: raft.core.LocationEntry, request: str, action: str) -> Vec<str> {
+    let argv: Vec<str> = ["env", "RAFT_PLUGIN_REQUEST=${request}"]
+    for part in entry.plugin {
+        argv.push(part.clone())
+    }
+    argv.push(action.clone())
+    argv
+}
+
+pub fn parse_manifest(location: str, text: str) -> PluginManifest fails { raft.core.RaftError } {
+    try {
+        parse_manifest_json(location, text)?
+    } catch {
+        std.json.Bad { .. } => fail .Operation { message: "Plugin $location describe must return one JSON object" },
+        e => fail e,
+    }
+}
+
+priv fn parse_manifest_json(location: str, text: str) -> PluginManifest fails { std.json.Bad, raft.core.RaftError } {
+    let manifest = PluginManifest { raw: text.clone() }
+    let cur = std.json.Cursor.new(text)
+    if !(cur.kind()? is .Object) {
+        fail .Operation { message: "Plugin $location describe must return one JSON object" }
+    }
+    let protocol_ok = false
+    while cur.next_field()? is .Some(f) {
+        let key = f.key_str()?
+        if key == "protocol" {
+            if f.value.kind()? is .Number {
+                manifest.protocol = f.value.as_u64()?
+                protocol_ok = true
+            }
+        } else if key == "commands" {
+            if f.value.kind()? is .Array {
+                let arr = f.value
+                while arr.next_elem()? is .Some(e) {
+                    manifest.commands.push(e.as_str()?)
+                }
+            }
+        } else if key == "vm" {
+            if f.value.kind()? is .Bool {
+                manifest.vm = f.value.as_bool()?
+            } else {
+                fail .Operation { message: "Plugin $location vm capability must be a boolean" }
+            }
+        } else {
+            let value = f.value
+            value.skip_value()?
+        }
+    }
+    if !protocol_ok || manifest.protocol != raft.core.PLUGIN_PROTOCOL {
+        fail .Operation { message: "Plugin $location must implement protocol ${raft.core.PLUGIN_PROTOCOL}" }
+    }
+    if manifest.commands.len() == 0 {
+        fail .Operation { message: "Plugin $location commands must be a nonempty list of Raft actions" }
+    }
+    for i in 0..manifest.commands.len() {
+        let action = manifest.commands[i]
+        if !is_command(action) {
+            fail .Operation { message: "Plugin $location commands must be a nonempty list of Raft actions" }
+        }
+        for j in 0..i {
+            if manifest.commands[j] == action {
+                fail .Operation { message: "Plugin $location commands must be a nonempty list of Raft actions" }
+            }
+        }
+    }
+    manifest
+}
+
+pub fn describe(location: str, entry: raft.core.LocationEntry) -> PluginManifest needs { std.sys.Process } fails { raft.core.RaftError } {
+    validate(entry)?
+    let request = request_json(location, entry, "{}")
+    let argv = plugin_argv(entry, request, "describe")
+    let opts = raft.host.RunOptions { timeout_ns: 10_000_000_000 }
+    let result = try {
+        raft.host.run(argv, opts)?
+    } catch {
+        std.sys.IoError { .. } => fail .Operation { message: "Plugin $location describe failed: cannot run plugin" },
+    }
+    if result.timed_out {
+        fail .Operation { message: "Plugin $location describe timed out after 10 seconds" }
+    }
+    if result.code != 0 {
+        fail .Operation { message: "Plugin $location describe failed: ${result.stderr_text().trim()}" }
+    }
+    parse_manifest(location, result.stdout_text())?
+}
+
+pub fn run(location: str, entry: raft.core.LocationEntry, action: str, args_json: str, wants_vm: bool) -> u8 needs { std.sys.Process } fails { raft.core.RaftError } {
+    let manifest = describe(location, entry)?
+    let supported = false
+    for i in 0..manifest.commands.len() {
+        if manifest.commands[i] == action { supported = true }
+    }
+    if !supported {
+        fail .Operation { message: "Plugin $location does not support $action" }
+    }
+    if wants_vm && !manifest.vm {
+        fail .Operation { message: "Plugin $location does not support --vm" }
+    }
+    let request = request_json(location, entry, args_json)
+    let argv = plugin_argv(entry, request, action)
+    try {
+        raft.host.interactive(argv)?
+    } catch {
+        std.sys.IoError { .. } => fail .Operation { message: "Plugin $location failed to start" },
+    }
+}
+
+pub fn plugin_command(out: raft.output.Output, args: raft.cli.PluginArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { raft.core.RaftError } {
+    match args.action {
+        .Add { location, command } => {
+            let entry = raft.core.LocationEntry { plugin: command.clone() }
+            validate(entry)?
+            let executable = command[0]
+            match raft.host.which(executable) {
+                .Some(_) => (),
+                .None => fail .Operation { message: "Plugin executable not found: $executable" },
+            }
+            let _ = describe(location, entry)?
+            fail .Operation { message: "plugin registration is not implemented in the Wave 1A spine" }
+        }
+        .Info { location } => {
+            let entry = raft.config.settings(location)?
+            if !entry.is_plugin() {
+                fail .Operation { message: "$location is not a plugin location" }
+            }
+            let manifest = describe(location, entry)?
+            let _ = try {
+                raft.output.data_json(out, manifest.raw)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            0
+        }
+        .Remove { location } => {
+            let entry = raft.config.settings(location)?
+            if !entry.is_plugin() {
+                fail .Operation { message: "$location is no longer a plugin location" }
+            }
+            fail .Operation { message: "plugin removal is not implemented in the Wave 1A spine" }
+        }
+    }
+}
+
+test "manifest validation" {
+    let manifest = parse_manifest("cloud", "{\"protocol\":1,\"commands\":[\"new\",\"list\"],\"vm\":true,\"extra\":1}")?
+    assert manifest.protocol == 1
+    assert manifest.commands.len() == 2
+    assert manifest.vm
+    let wrong = try {
+        let _ = parse_manifest("cloud", "{\"protocol\":2,\"commands\":[\"new\"]}")?
+        false
+    } catch {
+        raft.core.RaftError.Operation { message } => message == "Plugin cloud must implement protocol 1",
+        raft.core.RaftError.Usage { .. } => false,
+    }
+    assert wrong
+    let duplicate = try {
+        let _ = parse_manifest("cloud", "{\"protocol\":1,\"commands\":[\"new\",\"new\"]}")?
+        false
+    } catch {
+        raft.core.RaftError.Operation { message } => message.contains("nonempty list of Raft actions"),
+        raft.core.RaftError.Usage { .. } => false,
+    }
+    assert duplicate
+}
+
+test "request json carries protocol and options" {
+    let entry = raft.core.LocationEntry { plugin: ["raft-cloud"], options_json: "{\"region\":\"eu\"}" }
+    let request = request_json("cloud", entry, "{\"action\":\"list\"}")
+    assert request == "{\"protocol\":1,\"location\":\"cloud\",\"options\":{\"region\":\"eu\"},\"args\":{\"action\":\"list\"}}"
+}

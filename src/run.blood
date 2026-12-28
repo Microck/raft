@@ -1,0 +1,148 @@
+/// One-shot CI run orchestration: validation, Git filtering and the run handler.
+namespace raft.run
+
+pub const DEFAULT_TIMEOUT: u64 = 600
+
+/// Guest paths must be absolute and contain no `..` or NUL.
+pub fn guest_path(value: str) -> str fails { raft.core.RaftError } {
+    if !value.starts_with("/") || value.contains("\0") {
+        fail .Usage { message: "Guest paths must be absolute and contain no '..' or NUL" }
+    }
+    let parts = value.split("/")
+    for part in parts {
+        if part == ".." {
+            fail .Usage { message: "Guest paths must be absolute and contain no '..' or NUL" }
+        }
+    }
+    value.clone()
+}
+
+pub fn timeout_seconds(text: str) -> u64 fails { raft.core.RaftError } {
+    let seconds = std.num.parse_u64(text) ?? 0
+    if seconds == 0 || seconds > raft.core.RUN_TIMEOUT_MAX {
+        fail .Usage { message: "Run timeout must be 1 second to 30 days" }
+    }
+    seconds
+}
+
+/// Fail closed on Git errors; do not accidentally upload an ignored credential.
+pub fn git_files(source: str) -> Vec<str> needs { std.sys.Process } fails { raft.core.RaftError } {
+    let inside = try {
+        raft.host.run(["git", "-C", source.clone(), "rev-parse", "--is-inside-work-tree"], raft.host.RunOptions.capture())?
+    } catch {
+        std.sys.IoError { .. } => fail .Operation { message: "Git-filtered source requires a readable Git working tree; use --push-all only after checking the entire tree for secrets: cannot run git" },
+    }
+    if inside.code != 0 {
+        fail .Operation { message: "Git-filtered source requires a readable Git working tree; use --push-all only after checking the entire tree for secrets: ${inside.stderr_text().trim()}" }
+    }
+    if inside.stdout_text().trim() != "true" {
+        fail .Operation { message: "Git-filtered source requires a Git working tree" }
+    }
+    let staged = try {
+        raft.host.run(["git", "-C", source.clone(), "ls-files", "--stage", "-z", "--", "."], raft.host.RunOptions.capture())?
+    } catch {
+        std.sys.IoError { .. } => fail .Operation { message: "Git-filtered source requires a readable Git working tree" },
+    }
+    if staged.code != 0 {
+        fail .Operation { message: "Git-filtered source requires a readable Git working tree; use --push-all only after checking the entire tree for secrets: ${staged.stderr_text().trim()}" }
+    }
+    for record in staged.stdout_text().split("\0") {
+        if record.starts_with("160000 ") {
+            fail .Operation { message: "Git-filtered source does not copy submodules; stage their contents explicitly" }
+        }
+    }
+    let listed = try {
+        raft.host.run(["git", "-C", source.clone(), "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "."], raft.host.RunOptions.capture())?
+    } catch {
+        std.sys.IoError { .. } => fail .Operation { message: "Git-filtered source requires a readable Git working tree" },
+    }
+    if listed.code != 0 {
+        fail .Operation { message: "Git-filtered source requires a readable Git working tree; use --push-all only after checking the entire tree for secrets: ${listed.stderr_text().trim()}" }
+    }
+    let files: Vec<str> = []
+    for path in listed.stdout_text().split("\0") {
+        if path.is_empty() { continue }
+        let in_git = false
+        for part in path.split("/") {
+            if part == ".git" { in_git = true }
+        }
+        if !in_git {
+            files.push(path.clone())
+        }
+    }
+    files
+}
+
+pub fn run(out: raft.output.Output, args: raft.cli.RunArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
+    if args.command.len() == 0 {
+        fail .Usage { message: "run requires a command after --, without NUL characters" }
+    }
+    for arg in args.command {
+        if arg.contains("\0") {
+            fail .Usage { message: "run requires a command after --, without NUL characters" }
+        }
+    }
+    let source: Option<str> = match args.push {
+        .Some(path) => Option.Some(path.clone()),
+        .None => match args.push_all {
+            .Some(path) => Option.Some(path.clone()),
+            .None => Option.None,
+        },
+    }
+    if source is .Some(path) {
+        let exists = try {
+            std.sys.Fs.exists(path)?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !exists {
+            fail .Operation { message: "Upload source must be a directory" }
+        }
+        if args.push is .Some(_) {
+            let _ = git_files(path)?
+        }
+    }
+    let cwd_value = match args.cwd {
+        .Some(value) => value.clone(),
+        .None => if source is .Some(_) { "/workspace/project" } else { "/workspace" },
+    }
+    let _ = guest_path(cwd_value)?
+    for pair in args.pull {
+        let _ = guest_path(pair.0)?
+    }
+    let _ = timeout_seconds("${args.timeout}")?
+    let _ = raft.config.configuration()?
+    fail .Operation { message: "run is not implemented in the Wave 1A spine" }
+}
+
+test "guest path validation" {
+    assert guest_path("/workspace/project")? == "/workspace/project"
+    let relative = try {
+        let _ = guest_path("workspace")?
+        false
+    } catch {
+        raft.core.RaftError.Usage { .. } => true,
+        raft.core.RaftError.Operation { .. } => false,
+    }
+    assert relative
+    let parent = try {
+        let _ = guest_path("/workspace/../etc")?
+        false
+    } catch {
+        raft.core.RaftError.Usage { .. } => true,
+        raft.core.RaftError.Operation { .. } => false,
+    }
+    assert parent
+}
+
+test "timeout bounds" {
+    assert timeout_seconds("600")? == 600
+    let too_big = try {
+        let _ = timeout_seconds("2591881")?
+        false
+    } catch {
+        raft.core.RaftError.Usage { .. } => true,
+        raft.core.RaftError.Operation { .. } => false,
+    }
+    assert too_big
+}

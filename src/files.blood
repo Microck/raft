@@ -1,0 +1,144 @@
+/// File transfer, recursive tar streaming and sync command handlers.
+namespace raft.files
+
+pub const GUEST_PROTOCOL: str = "raft-files/1"
+pub const DOWNLOAD_PREFIX: str = ".raft-"
+
+/// Counts physical bytes read from a transfer stream, including tar padding.
+@derive(Copy)
+pub struct TransferReader {
+    pub bytes_read: u64 = 0
+}
+
+pub fn TransferReader.record(r: TransferReader, count: u64) -> TransferReader {
+    TransferReader { bytes_read: r.bytes_read + count }
+}
+
+/// Reject absolute member names and special files before extraction.
+priv fn safe_member(name: str, kind: str) -> () fails { raft.core.RaftError } {
+    if name.starts_with("/") {
+        fail .Operation { message: "Directory transfers reject absolute paths: $name" }
+    }
+    if kind != "file" && kind != "dir" && kind != "symlink" && kind != "hardlink" {
+        fail .Operation { message: "Directory transfers reject special files: $name" }
+    }
+}
+
+/// Publish a staged tree without replacing an existing destination.
+priv fn publish(source: str, destination: str) -> () needs { std.sys.Fs } fails { raft.core.RaftError } {
+    let exists = try {
+        std.sys.Fs.exists(destination)?
+    } catch {
+        std.sys.IoError { .. } => fail .Operation { message: "Cannot inspect destination $destination" },
+    }
+    if exists {
+        fail .Operation { message: "Recursive destination already exists: $destination" }
+    }
+    try {
+        std.sys.Fs.rename(source, destination)?
+    } catch {
+        std.sys.IoError { .. } => fail .Operation { message: "Cannot publish $destination" },
+    }
+}
+
+/// Write a download through a sibling temporary file and atomic replace.
+priv fn download_target(destination: str, data: [u8]) -> () needs { std.sys.Fs } fails { raft.core.RaftError } {
+    try {
+        std.sys.Fs.write_atomic(destination, data)?
+    } catch {
+        std.sys.IoError { .. } => fail .Operation { message: "Cannot write $destination" },
+    }
+}
+
+pub fn pack_directory(source: str, include: Vec<str>) -> () needs { std.sys.Fs } fails { raft.core.RaftError } {
+    let _ = include
+    let exists = try {
+        std.sys.Fs.exists(source)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists {
+        fail .Operation { message: "Recursive transfer source must be a directory" }
+    }
+    fail .Operation { message: "recursive packing is not implemented in the Wave 1A spine" }
+}
+
+pub fn unpack_directory(destination: str, expected_size: u64) -> () fails { raft.core.RaftError } {
+    let _ = expected_size
+    fail .Operation { message: "recursive unpacking to $destination is not implemented in the Wave 1A spine" }
+}
+
+pub fn upload(out: raft.output.Output, args: raft.cli.TransferArgs) -> u8 needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+    let box = raft.transport.parse_handle(args.handle)?
+    let _ = raft.transport.instance(box.location, box.name)?
+    if args.recursive {
+        raft.transport.transfer_tree(args, box.location, box.name, true)?
+    } else {
+        raft.transport.transfer(args, box.location, box.name, true)?
+    }
+    0
+}
+
+pub fn download(out: raft.output.Output, args: raft.cli.TransferArgs) -> u8 needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+    let box = raft.transport.parse_handle(args.handle)?
+    let _ = raft.transport.instance(box.location, box.name)?
+    if args.recursive {
+        raft.transport.transfer_tree(args, box.location, box.name, false)?
+    } else {
+        raft.transport.transfer(args, box.location, box.name, false)?
+    }
+    0
+}
+
+pub fn sync(out: raft.output.Output, args: raft.cli.SyncArgs) -> u8 needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+    let box = raft.transport.parse_handle(args.handle)?
+    let _ = raft.transport.instance(box.location, box.name)?
+    raft.transport.sync_source(args, box.location, box.name)?
+    0
+}
+
+test "safe member rejects absolute and special paths" {
+    safe_member("./a/b", "file")?
+    let absolute = try {
+        safe_member("/etc/passwd", "file")?
+        false
+    } catch {
+        raft.core.RaftError.Operation { message } => message.contains("absolute paths"),
+        raft.core.RaftError.Usage { .. } => false,
+    }
+    assert absolute
+    let special = try {
+        safe_member("./fifo", "fifo")?
+        false
+    } catch {
+        raft.core.RaftError.Operation { message } => message.contains("special files"),
+        raft.core.RaftError.Usage { .. } => false,
+    }
+    assert special
+}
+
+test "publish refuses existing destination" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/tmp/work")?
+        std.sys.Fs.make_dir_all("/tmp/work/source")?
+        std.sys.Fs.make_dir_all("/tmp/work/destination")?
+        let refused = try {
+            publish("/tmp/work/source", "/tmp/work/destination")?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message.contains("already exists"),
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert refused
+        publish("/tmp/work/source", "/tmp/work/fresh")?
+        assert std.sys.Fs.exists("/tmp/work/fresh")?
+    }
+}
+
+test "download target writes atomically" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        download_target("/tmp/out.bin", std.bytes.of_str("payload"))?
+        assert std.sys.Fs.read_text("/tmp/out.bin")? == "payload"
+    }
+}

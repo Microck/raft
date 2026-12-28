@@ -1,0 +1,236 @@
+/// Box lifecycle command handlers: new, stop, resume, extend, destroy, fork,
+/// snapshots, restore, info, usage, list, capacity, doctor, gc, prune, exec,
+/// ssh, forward, desktop, backup, recover and host onboarding.
+namespace raft.lifecycle
+
+pub fn new(out: raft.output.Output, args: raft.cli.NewArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { raft.core.RaftError } {
+    let entries = raft.config.configuration()?
+    let configured = raft.config.configured_defaults()?
+    let location = if args.location is .Some(value) { value.clone() } else { raft.config.default_location(configured, entries)? }
+    let note_args = raft.cli.NoteArgs { target: "", text: .None, clear: false, purpose: args.purpose.clone(), owner: args.owner.clone(), next: args.next.clone() }
+    let note = raft.config.box_note(note_args)?
+    raft.config.require_note(location, note, "new", "")?
+    let handle = raft.transport.new(args, .None)?
+    let _ = try {
+        raft.output.print_line(out, handle.text())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    0
+}
+
+pub fn stop(out: raft.output.Output, handle: str) -> u8 needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+    let box = raft.transport.parse_handle(handle)?
+    let _ = raft.transport.instance(box.location, box.name)?
+    fail .Operation { message: "stop is not implemented in the Wave 1A spine" }
+}
+
+pub fn resume(out: raft.output.Output, args: raft.cli.ResumeArgs) -> u8 needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+    let box = raft.transport.parse_handle(args.handle)?
+    let _ = raft.transport.instance(box.location, box.name)?
+    fail .Operation { message: "resume is not implemented in the Wave 1A spine" }
+}
+
+pub fn extend(out: raft.output.Output, handle: str, ttl: u64) -> u8 needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+    let box = raft.transport.parse_handle(handle)?
+    let _ = raft.transport.instance(box.location, box.name)?
+    let _ = raft.core.parse_ttl("$ttl")?
+    fail .Operation { message: "extend is not implemented in the Wave 1A spine" }
+}
+
+pub fn destroy(out: raft.output.Output, handle: str) -> u8 needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+    let box = raft.transport.parse_handle(handle)?
+    let _ = raft.transport.instance(box.location, box.name)?
+    fail .Operation { message: "destroy is not implemented in the Wave 1A spine" }
+}
+
+pub fn fork(out: raft.output.Output, args: raft.cli.ForkArgs) -> u8 needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+    let box = raft.transport.parse_handle(args.handle)?
+    let _ = raft.transport.instance(box.location, box.name)?
+    fail .Operation { message: "fork is not implemented in the Wave 1A spine" }
+}
+
+pub fn snapshot(out: raft.output.Output, handle: str, name: str) -> u8 needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+    let box = raft.transport.parse_handle(handle)?
+    let _ = raft.transport.instance(box.location, box.name)?
+    if !raft.core.is_snapshot_name(name) {
+        fail .Usage { message: "Snapshot names must use letters, digits, underscores or hyphens, up to 64 characters" }
+    }
+    fail .Operation { message: "snapshot is not implemented in the Wave 1A spine" }
+}
+
+pub fn snapshots(out: raft.output.Output, handle: str) -> u8 needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+    let box = raft.transport.parse_handle(handle)?
+    let _ = raft.transport.instance(box.location, box.name)?
+    fail .Operation { message: "snapshots is not implemented in the Wave 1A spine" }
+}
+
+pub fn snapshot_delete(out: raft.output.Output, handle: str, name: str) -> u8 needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+    let box = raft.transport.parse_handle(handle)?
+    let _ = raft.transport.instance(box.location, box.name)?
+    if !raft.core.is_snapshot_name(name) {
+        fail .Usage { message: "Snapshot names must use letters, digits, underscores or hyphens, up to 64 characters" }
+    }
+    fail .Operation { message: "snapshot delete is not implemented in the Wave 1A spine" }
+}
+
+pub fn restore(out: raft.output.Output, handle: str, name: str) -> u8 needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+    let box = raft.transport.parse_handle(handle)?
+    let _ = raft.transport.instance(box.location, box.name)?
+    if !raft.core.is_snapshot_name(name) {
+        fail .Usage { message: "Snapshot names must use letters, digits, underscores or hyphens, up to 64 characters" }
+    }
+    fail .Operation { message: "restore is not implemented in the Wave 1A spine" }
+}
+
+pub fn info(out: raft.output.Output, handle: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
+    let box = raft.transport.parse_handle(handle)?
+    let _ = raft.transport.instance(box.location, box.name)?
+    let _ = raft.core.box_disk_from_root(raft.core.SHARED_POOL, "shared")
+    let _ = raft.transport.incus(box.location, ["list", box.name.clone(), "--fast", "--format", "json"], false)?
+    fail .Operation { message: "info is not implemented in the Wave 1A spine" }
+}
+
+pub fn usage(out: raft.output.Output, handle: str) -> u8 needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+    let box = raft.transport.parse_handle(handle)?
+    let _ = raft.transport.instance(box.location, box.name)?
+    fail .Operation { message: "usage is not implemented in the Wave 1A spine" }
+}
+
+pub fn list(out: raft.output.Output, location: Option<str>) -> u8 needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+    let entries = raft.config.configuration()?
+    let keys = entries.keys_view()
+    for i in 0..keys.len() {
+        let name = keys[i]
+        if location is .Some(only) && only != name {
+            continue
+        }
+        let entry = entries.lookup(name) ?? raft.core.LocationEntry {}
+        if entry.is_plugin() {
+            continue
+        }
+        let _ = raft.transport.inventory(name)?
+    }
+    fail .Operation { message: "list is not implemented in the Wave 1A spine" }
+}
+
+@derive(Copy)
+pub struct CapacityFlags {
+    pub json: bool = false
+    pub disk: bool = false
+}
+
+pub fn capacity(out: raft.output.Output, location: Option<str>, flags: CapacityFlags) -> u8 needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+    let _ = flags.json
+    let _ = flags.disk
+    let _ = raft.core.format_gib(raft.core.GIB)
+    let _ = raft.core.format_one_decimal(1.0)
+    let entries = raft.config.configuration()?
+    let keys = entries.keys_view()
+    for i in 0..keys.len() {
+        let name = keys[i]
+        if location is .Some(only) && only != name {
+            continue
+        }
+        let _ = raft.transport.capacity(name, flags.disk)?
+    }
+    fail .Operation { message: "capacity is not implemented in the Wave 1A spine" }
+}
+
+pub fn doctor(out: raft.output.Output, location: Option<str>) -> u8 needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+    let entries = raft.config.configuration()?
+    let keys = entries.keys_view()
+    for i in 0..keys.len() {
+        let name = keys[i]
+        if location is .Some(only) && only != name {
+            continue
+        }
+        let _ = raft.transport.doctor(name)?
+    }
+    fail .Operation { message: "doctor is not implemented in the Wave 1A spine" }
+}
+
+pub fn gc(out: raft.output.Output, location: Option<str>) -> u8 needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+    let entries = raft.config.configuration()?
+    let keys = entries.keys_view()
+    for i in 0..keys.len() {
+        let name = keys[i]
+        if location is .Some(only) && only != name {
+            continue
+        }
+        let _ = raft.transport.inventory(name)?
+    }
+    fail .Operation { message: "gc is not implemented in the Wave 1A spine" }
+}
+
+pub fn prune(out: raft.output.Output, location: Option<str>, older_than: i64, yes: bool) -> u8 needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+    let _ = older_than
+    let _ = yes
+    let _ = raft.core.delete_at("Stopped", "0", raft.core.HostPolicy {})
+    let entries = raft.config.configuration()?
+    let keys = entries.keys_view()
+    for i in 0..keys.len() {
+        let name = keys[i]
+        if location is .Some(only) && only != name {
+            continue
+        }
+        let _ = raft.transport.inventory(name)?
+    }
+    fail .Operation { message: "prune is not implemented in the Wave 1A spine" }
+}
+
+pub fn exec(out: raft.output.Output, args: raft.cli.ExecArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
+    let box = raft.transport.parse_handle(args.handle)?
+    let _ = raft.transport.instance(box.location, box.name)?
+    if args.command.len() == 0 {
+        fail .Usage { message: "exec needs a command after --" }
+    }
+    if args.detach {
+        fail .Operation { message: "detached exec is not implemented in the Wave 1A spine" }
+    }
+    let result = raft.transport.execute(box.location, box.name, args.command, raft.host.RunOptions.inherit())?
+    result.code
+}
+
+pub fn ssh(out: raft.output.Output, handle: str) -> u8 needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+    let box = raft.transport.parse_handle(handle)?
+    let _ = raft.transport.instance(box.location, box.name)?
+    fail .Operation { message: "ssh is not implemented in the Wave 1A spine" }
+}
+
+pub fn forward(out: raft.output.Output, args: raft.cli.ForwardArgs) -> u8 needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+    let box = raft.transport.parse_handle(args.handle)?
+    raft.transport.forward(box.location, box.name, args.remote, args.local)?
+}
+
+pub fn desktop(out: raft.output.Output, args: raft.cli.DesktopArgs) -> u8 needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+    let box = raft.transport.parse_handle(args.handle)?
+    let _ = raft.transport.instance(box.location, box.name)?
+    fail .Operation { message: "desktop is not implemented in the Wave 1A spine" }
+}
+
+pub fn backup(out: raft.output.Output, handle: str, destination: str) -> u8 needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+    let box = raft.transport.parse_handle(handle)?
+    let args = raft.cli.TransferArgs { handle: handle.clone(), source: handle.clone(), destination: destination.clone(), recursive: true }
+    raft.transport.backup(args, box.location, box.name)?
+    0
+}
+
+pub fn recover(out: raft.output.Output, args: raft.cli.RecoverArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { raft.core.RaftError } {
+    let handle = raft.transport.recover(args)?
+    let _ = try {
+        raft.output.print_line(out, handle.text())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    0
+}
+
+pub fn host(out: raft.output.Output, args: raft.cli.HostArgs) -> u8 fails { raft.core.RaftError } {
+    match args.action {
+        .Add { .. } => raft.transport.host_add(args)?,
+        .VmImage { .. } => raft.transport.host_vm_image(args)?,
+    }
+}

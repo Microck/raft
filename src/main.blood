@@ -1,0 +1,136 @@
+/// Raft CLI entry point and command dispatch.
+namespace raft
+
+priv fn error_code(e: raft.core.RaftError) -> str {
+    match e {
+        .Usage { .. } => "usage",
+        .Operation { .. } => "operation",
+    }
+}
+
+pub fn dispatch(out: raft.output.Output, command: raft.cli.Command) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { raft.core.RaftError } {
+    match command {
+        .Help { topic } => {
+            let _ = try {
+                raft.output.stdout_text(out, raft.cli.help_text(topic))?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            0
+        }
+        .Version => {
+            let _ = try {
+                raft.output.print_line(out, raft.cli.version_text())?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            0
+        }
+        .Completions { shell } => {
+            let _ = try {
+                raft.output.stdout_text(out, raft.cli.completions(shell))?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            0
+        }
+        .Complete { words } => {
+            for candidate in raft.cli.complete(words) {
+                let _ = try {
+                    raft.output.print_line(out, candidate)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+            }
+            0
+        }
+        .New { args } => raft.lifecycle.new(out, args)?,
+        .Run { args } => raft.run.run(out, args)?,
+        .Locations => raft.config.locations(out)?,
+        .Mcp { args } => raft.mcp.mcp_command(out, args)?,
+        .Config { args } => {
+            let location = args.location.clone()
+            match args.action {
+                .Show => raft.config.config_report(out, location)?,
+                .Set { key, value } => {
+                    raft.config.set_default(key, Option.Some(value.clone()))?
+                    0
+                }
+                .Unset { key } => {
+                    raft.config.set_default(key, Option.None)?
+                    0
+                }
+            }
+        }
+        .Policy { args } => {
+            raft.config.change_policy(args)?
+            0
+        }
+        .Note { args } => {
+            let target = args.target.clone()
+            let text = args.text.clone()
+            let _ = raft.config.box_note(args)?
+            raft.config.set_note(target, text)?
+            0
+        }
+        .Plugin { args } => raft.plugins.plugin_command(out, args)?,
+        .Host { args } => raft.lifecycle.host(out, args)?,
+        .List { location } => raft.lifecycle.list(out, location)?,
+        .Capacity { location, json, disk } => raft.lifecycle.capacity(out, location, raft.lifecycle.CapacityFlags { json, disk })?,
+        .Doctor { location } => raft.lifecycle.doctor(out, location)?,
+        .Gc { location } => raft.lifecycle.gc(out, location)?,
+        .Prune { location, older_than, yes } => raft.lifecycle.prune(out, location, older_than, yes)?,
+        .Recover { args } => raft.lifecycle.recover(out, args)?,
+        .SelfUpdate { args } => raft.update.self_update(out, args)?,
+        .Info { handle } => raft.lifecycle.info(out, handle)?,
+        .Stop { handle } => raft.lifecycle.stop(out, handle)?,
+        .Resume { args } => raft.lifecycle.resume(out, args)?,
+        .Extend { handle, ttl } => raft.lifecycle.extend(out, handle, ttl)?,
+        .Destroy { handle } => raft.lifecycle.destroy(out, handle)?,
+        .Ssh { handle } => raft.lifecycle.ssh(out, handle)?,
+        .Exec { args } => raft.lifecycle.exec(out, args)?,
+        .Sync { args } => raft.files.sync(out, args)?,
+        .Upload { args } => raft.files.upload(out, args)?,
+        .Download { args } => raft.files.download(out, args)?,
+        .Snapshot { handle, name } => raft.lifecycle.snapshot(out, handle, name)?,
+        .Snapshots { handle } => raft.lifecycle.snapshots(out, handle)?,
+        .SnapshotDelete { handle, name } => raft.lifecycle.snapshot_delete(out, handle, name)?,
+        .Restore { handle, name } => raft.lifecycle.restore(out, handle, name)?,
+        .Fork { args } => raft.lifecycle.fork(out, args)?,
+        .Forward { args } => raft.lifecycle.forward(out, args)?,
+        .Desktop { args } => raft.lifecycle.desktop(out, args)?,
+        .Logs { handle, job } => raft.jobs.logs(out, handle, job)?,
+        .Status { handle, job } => raft.jobs.status(out, handle, job)?,
+        .Cancel { handle, job } => raft.jobs.cancel(out, handle, job)?,
+        .Backup { handle, destination } => raft.lifecycle.backup(out, handle, destination)?,
+        .Usage { handle } => raft.lifecycle.usage(out, handle)?,
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let args = std.os.args()
+    let parsed = try {
+        raft.cli.parse(args)?
+    } catch {
+        e => {
+            let out = raft.output.Output { json: false }
+            raft.output.error(out, error_code(e), e.message())
+            return e.code()
+        }
+    }
+    let out = raft.output.Output { json: parsed.json }
+    let code = try {
+        dispatch(out, parsed.command)?
+    } catch {
+        e => {
+            raft.output.error(out, error_code(e), e.message())
+            e.code()
+        }
+    }
+    raft.output.finish(out, code)
+    code
+}

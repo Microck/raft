@@ -1,0 +1,223 @@
+/// MCP stdio server surface and agent-harness installer.
+namespace raft.mcp
+
+pub const PROTOCOL: str = "2026-07-28"
+pub const LEGACY_PROTOCOLS: [str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+pub const META: str = "io.modelcontextprotocol/"
+pub const TASKS: str = "io.modelcontextprotocol/tasks"
+pub const OUTPUT_LIMIT: u64 = 65_536
+pub const JOB_RETENTION_MS: u64 = 604_800_000
+pub const JOB_POLL_MS: u64 = 5_000
+
+pub const WITHHELD: str = "ssh, forward and desktop need a terminal or a foreground tunnel; host, policy, plugin, config set, gc, prune, backup, recover and self-update change more than one box and stay with the operator at the terminal"
+
+pub const TOOLS: [str; 26] = [
+    "raft_locations", "raft_config", "raft_doctor", "raft_list", "raft_capacity",
+    "raft_info", "raft_usage", "raft_snapshots", "raft_job_status", "raft_job_logs",
+    "raft_new", "raft_exec", "raft_run", "raft_stop", "raft_resume", "raft_extend",
+    "raft_destroy", "raft_note", "raft_upload", "raft_download", "raft_sync",
+    "raft_snapshot", "raft_snapshot_delete", "raft_restore", "raft_fork", "raft_job_cancel",
+]
+
+pub const READ_ONLY_TOOLS: [str; 10] = [
+    "raft_locations", "raft_config", "raft_doctor", "raft_list", "raft_capacity",
+    "raft_info", "raft_usage", "raft_snapshots", "raft_job_status", "raft_job_logs",
+]
+
+pub const HARNESSES: [str; 11] = [
+    "claude-code", "claude-desktop", "codex", "cursor", "vscode", "windsurf",
+    "gemini", "antigravity", "opencode", "cline", "droid",
+]
+
+pub struct Server {
+    pub location: Option<str> = .None
+    pub read_only: bool = false
+    pub confirm_destructive: bool = false
+    pub tools: Vec<str> = []
+    pub exclude_tools: Vec<str> = []
+}
+
+priv fn is_tool(name: str) -> bool {
+    for tool in TOOLS {
+        if tool == name { return true }
+    }
+    false
+}
+
+pub fn is_harness(name: str) -> bool {
+    for harness in HARNESSES {
+        if harness == name { return true }
+    }
+    false
+}
+
+priv fn parse_tool_list(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in text.split(",") {
+        let trimmed = part.trim()
+        if !trimmed.is_empty() {
+            out.push(trimmed.clone())
+        }
+    }
+    out
+}
+
+priv fn tool_enabled(server: Server, name: str) -> bool {
+    if !is_tool(name) { return false }
+    if server.read_only {
+        let allowed = false
+        for tool in READ_ONLY_TOOLS {
+            if tool == name { allowed = true }
+        }
+        if !allowed { return false }
+    }
+    if server.tools.len() > 0 {
+        let listed = false
+        for tool in server.tools {
+            if tool == name { listed = true }
+        }
+        if !listed { return false }
+    }
+    for tool in server.exclude_tools {
+        if tool == name { return false }
+    }
+    true
+}
+
+priv fn stdio_entry(command: str, args: Vec<str>) -> str {
+    let out = "{\"command\":${raft.output.json_quote(command)},\"args\":["
+    for i in 0..args.len() {
+        if i > 0 { out.push(",") }
+        out.push(raft.output.json_quote(args[i]))
+    }
+    out.push("]}")
+    out
+}
+
+pub fn harness_path(harness: str) -> str needs { std.sys.Env } fails { raft.core.RaftError } {
+    let home = raft.host.home_dir()
+    if harness == "claude-code" {
+        let dir = std.sys.Env.var("CLAUDE_CONFIG_DIR") ?? ""
+        if !dir.is_empty() {
+            return std.path.join(dir, ".claude.json")
+        }
+        return std.path.join(home, ".claude.json")
+    }
+    if harness == "codex" {
+        let dir = std.sys.Env.var("CODEX_HOME") ?? ""
+        if !dir.is_empty() {
+            return std.path.join(dir, "config.toml")
+        }
+        return std.path.join(home, ".codex/config.toml")
+    }
+    if harness == "cursor" {
+        return std.path.join(home, ".cursor/mcp.json")
+    }
+    if harness == "windsurf" {
+        return std.path.join(home, ".codeium/mcp_config.json")
+    }
+    if harness == "gemini" {
+        return std.path.join(home, ".gemini/settings.json")
+    }
+    if harness == "antigravity" {
+        return std.path.join(home, ".gemini/antigravity-cli/mcp_config.json")
+    }
+    if harness == "cline" {
+        return std.path.join(home, ".cline/mcp.json")
+    }
+    if harness == "droid" {
+        return std.path.join(home, ".factory/mcp.json")
+    }
+    let xdg = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    let config_home = if !xdg.is_empty() { xdg } else { std.path.join(home, ".config") }
+    if harness == "opencode" {
+        return std.path.join(config_home, "opencode/opencode.json")
+    }
+    if harness == "claude-desktop" {
+        return std.path.join(application_data("Claude"), "claude_desktop_config.json")
+    }
+    if harness == "vscode" {
+        return std.path.join(application_data("Code"), "User/mcp.json")
+    }
+    fail .Operation { message: "Unknown harness: $harness" }
+}
+
+priv fn application_data(name: str) -> str needs { std.sys.Env } {
+    let home = raft.host.home_dir()
+    let appdata = std.sys.Env.var("APPDATA") ?? ""
+    if !appdata.is_empty() {
+        return std.path.join(appdata, name)
+    }
+    std.path.join(home, ".config/${name}")
+}
+
+pub fn serve(out: raft.output.Output, server: Server) -> u8 needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+    let _ = out
+    let _ = server
+    if server.location is .Some(name) {
+        let _ = raft.config.settings(name)?
+    }
+    let _ = raft.config.configuration()?
+    fail .Operation { message: "mcp serve is not implemented in the Wave 1A spine" }
+}
+
+pub fn install(out: raft.output.Output, name: str, dry_run: bool, harnesses: Vec<str>) -> u8 needs { std.sys.Env } fails { raft.core.RaftError } {
+    let _ = out
+    let _ = name
+    let _ = dry_run
+    if harnesses.len() == 0 {
+        fail .Usage { message: "mcp install needs at least one harness" }
+    }
+    for harness in harnesses {
+        if !is_harness(harness) {
+            fail .Usage { message: "Unknown harness: $harness" }
+        }
+        let _ = harness_path(harness)?
+    }
+    fail .Operation { message: "mcp install is not implemented in the Wave 1A spine" }
+}
+
+pub fn mcp_command(out: raft.output.Output, args: raft.cli.McpArgs) -> u8 needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+    match args.action {
+        .Serve => {
+            let server = Server {
+                location: args.location.clone(),
+                read_only: args.read_only,
+                confirm_destructive: args.confirm_destructive,
+                tools: match args.tools { .Some(text) => parse_tool_list(text), .None => [] },
+                exclude_tools: match args.exclude_tools { .Some(text) => parse_tool_list(text), .None => [] },
+            }
+            serve(out, server)?
+        }
+        .Install { name, dry_run, harnesses } => install(out, name, dry_run, harnesses)?,
+    }
+}
+
+test "tool filtering" {
+    let server = Server { read_only: true }
+    assert tool_enabled(server, "raft_list")
+    assert !tool_enabled(server, "raft_destroy")
+    assert !tool_enabled(server, "raft_unknown")
+    let filtered = Server { tools: parse_tool_list("raft_new, raft_exec"), exclude_tools: parse_tool_list("raft_exec") }
+    assert tool_enabled(filtered, "raft_new")
+    assert !tool_enabled(filtered, "raft_exec")
+    assert !tool_enabled(filtered, "raft_list")
+}
+
+test "harness paths honor env overrides" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", "/cfg/claude")
+        std.sys.Env.Test.set("CODEX_HOME", "/cfg/codex")
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/cfg/xdg")
+        assert harness_path("claude-code")? == "/cfg/claude/.claude.json"
+        assert harness_path("codex")? == "/cfg/codex/config.toml"
+        assert harness_path("opencode")? == "/cfg/xdg/opencode/opencode.json"
+        assert harness_path("cursor")? == "/home/tester/.cursor/mcp.json"
+    }
+}
+
+test "stdio entry json" {
+    let entry = stdio_entry("/usr/bin/raft", ["mcp", "--location=lab"])
+    assert entry == "{\"command\":\"/usr/bin/raft\",\"args\":[\"mcp\",\"--location=lab\"]}"
+}
