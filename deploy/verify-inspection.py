@@ -100,6 +100,37 @@ replies = json.loads((tool.parent / "replies.json").read_text())
 if tool.name == "sudo" and "sudo" not in replies:
     assert arguments[0] == "-n", arguments
     os.execvp(arguments[1], arguments[1:])
+if tool.name == "incus" and "--force-local" in arguments:
+    assert "INCUS_ALIASES" not in os.environ, os.environ.get("INCUS_ALIASES")
+if tool.name == "incus" and os.environ.get("INCUS_ALIASES") != "1":
+    conf_dir = Path(os.environ.get("INCUS_CONF") or (Path(os.environ["HOME"]) / ".config/incus"))
+    conf_file = conf_dir / "config.yml"
+    if conf_file.exists():
+        # Match Incus's execIfAliases lookup: first non-flag token against saved aliases.
+        subcommand = next((arg for arg in arguments if not arg.startswith("-")), "")
+        aliases = {}
+        in_aliases = False
+        for line in conf_file.read_text().splitlines():
+            if line.strip() == "aliases:":
+                in_aliases = True
+            elif in_aliases and line.startswith("  ") and ":" in line:
+                key, value = line.strip().split(":", 1)
+                aliases[key.strip()] = value.strip()
+            elif line and not line.startswith(" "):
+                in_aliases = False
+        if subcommand in aliases:
+            if subcommand == "list" and "status=running" in aliases[subcommand]:
+                raw_code, raw_output = replies.get(
+                    " ".join(arguments), [1, "unexpected call: " + " ".join(arguments)]
+                )
+                if raw_code == 0:
+                    items = [
+                        item for item in json.loads(raw_output) if item.get("status") == "Running"
+                    ]
+                    print(json.dumps(items))
+                    sys.exit(0)
+            print("saved alias ran: " + aliases[subcommand], file=sys.stderr)
+            sys.exit(1)
 call = "sudo" if tool.name == "sudo" else " ".join(arguments)
 code, output = replies.get(call, [1, "unexpected call: " + call])
 print(output, file=sys.stderr if code else sys.stdout)
@@ -387,9 +418,9 @@ def whole_host():
         native("raft", box),
         native("raft", "raft-builder", status="Stopped", config={}),
     ]
-    everything = "list --all-projects --fast --format json"
+    everything = "--force-local list --all-projects --fast --format json"
     healthy = {
-        "query /1.0": [0, json.dumps({"auth_user_method": "unix"})],
+        "--force-local query /1.0": [0, json.dumps({"auth_user_method": "unix"})],
         everything: [0, json.dumps(instances)],
         "--project raft list --fast --format json": [0, json.dumps(instances[2:])],
         "--project raft project list --format json": [
@@ -416,12 +447,20 @@ def whole_host():
             "RAFT_NO_UPDATE_CHECK": "1",
         }
 
-        def raft_list(*arguments, options=(), changes=None):
+        saved_aliases = "aliases:\n  list: list status=running @ARGS@\n  query: query /wrong\n"
+        incus_conf = root / ".config/incus"
+        incus_conf.mkdir(parents=True)
+        (incus_conf / "config.yml").write_text(saved_aliases)
+        inherited_conf = root / "inherited-incus-conf"
+        inherited_conf.mkdir()
+        (inherited_conf / "config.yml").write_text(saved_aliases)
+
+        def raft_list(*arguments, options=(), changes=None, extra_env=None):
             (root / "replies.json").write_text(json.dumps({**healthy, **(changes or {})}))
             (root / "sent").write_text("")
             result = subprocess.run(
                 [*CLI, *options, "list", *arguments],
-                env=env,
+                env={**env, **(extra_env or {})},
                 capture_output=True,
                 text=True,
                 timeout=10,
@@ -453,6 +492,22 @@ def whole_host():
         ], events
         result, _ = raft_list(*whole, changes={everything: [0, "[]"]})
         assert (result.returncode, result.stdout, result.stderr) == (0, "", ""), result
+        # A stopped-only host stays visible even when INCUS_CONF points at saved aliases.
+        stopped_only = [native("default", "idle", status="Stopped", config={})]
+        result, _ = raft_list(
+            *whole,
+            changes={everything: [0, json.dumps(stopped_only)]},
+            extra_env={"INCUS_CONF": str(inherited_conf), "INCUS_ALIASES": "1"},
+        )
+        assert result.returncode == 0 and not result.stderr, result
+        assert json.loads(result.stdout) == {
+            "box": None,
+            "location": "lab",
+            "project": "default",
+            "name": "idle",
+            "type": "container",
+            "state": "Stopped",
+        }, result
 
         # Without the flag, list asks only about Raft's project and shows only its boxes.
         result, _ = raft_list("--location", "lab")
@@ -468,7 +523,10 @@ def whole_host():
             ({everything: [1, "Error: not authorized"]}, "not authorized"),
             ({everything: [1, "Error: unknown flag: --all-projects"]}, "unknown flag"),
             # A limited client gets a shorter list and exit code 0.
-            ({"query /1.0": [0, json.dumps({"auth_user_method": "tls"})]}, "local Unix socket"),
+            (
+                {"--force-local query /1.0": [0, json.dumps({"auth_user_method": "tls"})]},
+                "local Unix socket",
+            ),
             ({everything: [0, unnamed]}, "without its project"),
             ({everything: [0, cut]}, "JSONDecodeError"),
         ]:

@@ -26,6 +26,7 @@ sys.path.insert(0, str(ROOT))
 from raft import (  # noqa: E402
     CHECK_NOTE,
     CHECK_NOTE_CODE,
+    HOST_INSTANCES,
     READ_NOTE_POLICY,
     RESERVE_BOX_DISK,
     RETENTION_KEY,
@@ -755,15 +756,19 @@ def verify_read_reports(location):
 def verify_whole_host(location, box):
     """Find a native instance outside Raft's project without reading its configuration."""
     name = "raft-verify-" + os.urandom(6).hex()
-    transaction(
-        location,
-        'incus --project default create "$1" --empty --storage "$2" -c user.verify=private-value',
-        name,
-        SHARED_POOL,
-    )
+    owner = os.urandom(8).hex()
     try:
+        transaction(
+            location,
+            'incus --project default create "$1" --empty --storage "$2" '
+            '-c user.verify=private-value -c "user.raft.verify-owner=$3"',
+            name,
+            SHARED_POOL,
+            owner,
+        )
         response = live.raft("list", "--all-projects", "--location", location)
         assert "private-value" not in response.stdout + response.stderr, response
+        assert owner not in response.stdout + response.stderr, response
         records = [json.loads(line) for line in response.stdout.splitlines()]
         for project, handle, instance_name, state in [
             ("default", None, name, "Stopped"),
@@ -779,8 +784,38 @@ def verify_whole_host(location, box):
             } in records, records
         scoped = live.raft("list", "--location", location).stdout
         assert box in scoped and name not in scoped, scoped
+        # Confirm a saved list alias hides our stopped instance from plain incus list
+        # while HOST_INSTANCES still returns it on the real daemon.
+        alias_check = r"""import json, os, subprocess, sys, tempfile
+from pathlib import Path
+name, probe = sys.argv[1], sys.argv[2]
+with tempfile.TemporaryDirectory() as conf:
+    (Path(conf) / "config.yml").write_text("aliases:\n  list: list status=running @ARGS@\n")
+    env = {**os.environ, "INCUS_CONF": conf}
+    env.pop("INCUS_ALIASES", None)
+    aliased = json.loads(subprocess.check_output(
+        ["incus", "list", "--all-projects", "--fast", "--format", "json"],
+        env=env, text=True,
+    ))
+    assert not any(item["name"] == name for item in aliased), aliased
+    direct = json.loads(subprocess.check_output(
+        [sys.executable, "-c", probe], env=env, text=True,
+    ))
+    assert any(
+        item["project"] == "default" and item["name"] == name and item["status"] == "Stopped"
+        for item in direct
+    ), direct
+"""
+        transaction(location, 'python3 -c "$1" "$2" "$3"', alias_check, name, HOST_INSTANCES)
     finally:
-        transaction(location, 'incus --project default delete "$1"', name)
+        transaction(
+            location,
+            'if [ "$(incus --project default config get "$1" user.raft.verify-owner 2>/dev/null || true)" = "$2" ]; then '
+            'incus --project default delete "$1"; '
+            "fi",
+            name,
+            owner,
+        )
     print(f"{location}: whole-host listing found an instance outside Raft's project", flush=True)
 
 

@@ -875,6 +875,9 @@ print(json.dumps({'policy': next(p for p in projects if p['name'] == project)['c
 # and other projects' data must stay on the host:
 # - Incus leaves out instances a limited client may not view and still succeeds. Its
 #   local Unix socket is never limited, so any other connection is refused.
+# - A saved Incus CLI alias (such as `list status=running @ARGS@`) silently filters
+#   output and exits 0. An empty INCUS_CONF isolates both calls from saved aliases,
+#   and --force-local skips first-run config writes and non-local defaults.
 # - `incus list` fails if its version lacks --all-projects. The API ignores unknown
 #   parameters and would answer for one project as if it were all of them.
 # - Instance configuration can hold secrets, so only the listed fields cross SSH.
@@ -882,23 +885,31 @@ HOST_INSTANCES = (
     "project = "
     + repr(PROJECT)
     + "\n"
-    + """import json, subprocess, sys
-def read(*arguments):
-    response = subprocess.run(['incus', *arguments], capture_output=True, text=True)
-    if response.returncode:
-        sys.exit(response.stderr.strip() or f'incus {arguments[0]} failed')
-    return json.loads(response.stdout)
-if read('query', '/1.0').get('auth_user_method') != 'unix':
-    sys.exit('Incus was not reached through its local Unix socket, so it may leave out instances')
-instances = []
-for item in read('list', '--all-projects', '--fast', '--format', 'json'):
-    record = {key: item.get(key) for key in ['project', 'name', 'type', 'status']}
-    if not all(record.values()):
-        sys.exit('Incus returned an instance without its project, name, type or state')
-    # An instance Incus cannot load has state Error and no config.
-    marked = (item['config'] or {}).get('user.raft') == 'true'
-    instances.append({**record, 'raft': marked and item['project'] == project})
-print(json.dumps(instances))
+    + """import json, os, subprocess, sys, tempfile
+with tempfile.TemporaryDirectory() as empty_config:
+    env = {**os.environ, 'INCUS_CONF': empty_config}
+    env.pop('INCUS_ALIASES', None)
+    def read(*arguments):
+        response = subprocess.run(
+            ['incus', '--force-local', *arguments],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        if response.returncode:
+            sys.exit(response.stderr.strip() or f'incus {arguments[0]} failed')
+        return json.loads(response.stdout)
+    if read('query', '/1.0').get('auth_user_method') != 'unix':
+        sys.exit('Incus was not reached through its local Unix socket, so it may leave out instances')
+    instances = []
+    for item in read('list', '--all-projects', '--fast', '--format', 'json'):
+        record = {key: item.get(key) for key in ['project', 'name', 'type', 'status']}
+        if not all(record.values()):
+            sys.exit('Incus returned an instance without its project, name, type or state')
+        # An instance Incus cannot load has state Error and no config.
+        marked = (item['config'] or {}).get('user.raft') == 'true'
+        instances.append({**record, 'raft': marked and item['project'] == project})
+    print(json.dumps(instances))
 """
 )
 
