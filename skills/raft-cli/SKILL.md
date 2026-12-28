@@ -26,6 +26,9 @@ description: Create and operate private Linux workspaces with Raft. Discover the
    Inspect healthy results even if another location fails; current versions
    return per-location errors and status 1 for partial success. Use location
    filtering for a chosen host; never rewrite inventory to hide an offline host.
+   `list` shows only Raft's boxes. If the task needs the host to itself, also run
+   `list --all-projects --location HOST` where help offers it. Treat an error as
+   unknown, not as an empty host.
 3. Read existing box notes before using a box. A handle or familiar name does
    not establish ownership. Operate only on task-owned boxes unless authorized
    otherwise, and keep the exact location-qualified handle returned by creation.
