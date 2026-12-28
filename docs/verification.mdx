@@ -5,7 +5,7 @@ description: Check a configured host and choose isolated tests with known side e
 
 # Verify your setup
 
-Use `raft doctor --location lab` for a read-only host check, then [create a box and run a command](./first-box.mdx). For test evidence or deeper checks, use the suites below from a source checkout matching your CLI.
+Use `raft doctor --location lab` for a read-only host check, then [create a box and run a command](./first-box.mdx). For test evidence or deeper checks, use the suites below from a source checkout matching your CLI. Build the CLI with `blood build --release -o dist/raft` and set `RAFT_CLI` to its absolute path before running the suites.
 
 ## Choose an isolated test host
 
@@ -30,7 +30,7 @@ Recovery uses controller temporary storage by default; pass `--directory PATH` f
 
 Do not use `--restart-incus` unless daemon interruption is approved on a disposable host. `--reboot-host` requires a disposable host and a separate controller. These options belong to `verify-live.py` and affect the whole host, not only test boxes.
 
-For host-independent checks, omit `--location` from `verify-features.py`, `verify-limits.py` and `verify-run.py`. `python3 deploy/verify-image-tests.py` checks archive safety; `python3 deploy/verify-self-update.py` tests temporary npm/uv installations. Local worker and orchestration fixtures do not establish native-host behavior.
+For host-independent checks, omit `--location` from `verify-features.py`, `verify-limits.py` and `verify-run.py`. `python3 deploy/verify-image-tests.py` checks archive safety; `python3 deploy/verify-self-update.py` tests self-update channels against a local release server. `python3 deploy/verify-inspection.py --portable` runs the JSON pipe check. Local worker and orchestration fixtures do not establish native-host behavior.
 
 `python3 deploy/verify-plugins.py` exercises executable plugin registration,
 capability failures, opaque handles, commands, files and removal through real CLI

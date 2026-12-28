@@ -5,17 +5,27 @@ import base64
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
-if not os.environ.get("RAFT_CLI"):
-    import raft  # noqa: E402
-    import raft_files  # noqa: E402
 
-CLI = [os.environ["RAFT_CLI"]] if os.environ.get("RAFT_CLI") else [sys.executable, str(ROOT / "raft.py")]
+
+def resolve_cli():
+    if os.environ.get("RAFT_CLI"):
+        return [os.environ["RAFT_CLI"]]
+    built = ROOT / "dist/raft"
+    if built.exists():
+        return [str(built)]
+    found = shutil.which("raft")
+    if found:
+        return [found]
+    raise RuntimeError("Build the CLI with `blood build --release -o dist/raft` or set RAFT_CLI")
+
+
+CLI = resolve_cli()
 
 # An executable transport fixture, with no hosts, credentials or live operator state.
 SSH = r"""
@@ -140,81 +150,18 @@ sys.exit(code)
 
 
 def portable():
-    if os.environ.get("RAFT_CLI"):
-        with tempfile.TemporaryDirectory() as home:
-            env = {**os.environ, "HOME": home, "RAFT_NO_UPDATE_CHECK": "1"}
-            result = subprocess.run(
-                [*CLI, "--json", "--help"], env=env, capture_output=True, timeout=20
-            )
-            assert result.returncode == 0 and not result.stderr, result.stderr
-            events = [json.loads(line) for line in result.stdout.splitlines()]
-            stdout = b"".join(
-                base64.b64decode(e["data"]) for e in events if e["type"] == "stdout"
-            )
-            assert b"usage:" in stdout and events[-1] == {"type": "exit", "code": 0}, events
-        print(
-            "portable argv, Windows-safe file publication and JSON pipe transport passed "
-            "(direct-import invariants covered by native Blood tests)"
+    with tempfile.TemporaryDirectory() as home:
+        env = {**os.environ, "HOME": home, "RAFT_NO_UPDATE_CHECK": "1"}
+        result = subprocess.run(
+            [*CLI, "--json", "--help"], env=env, capture_output=True, timeout=20
         )
-        return
-    for shell, flag in [("bash", "-lc"), ("sh", "-c")]:
-        for separator in [[], ["--"]]:
-            _, args = raft.parse_cli(
-                ["exec", "lab:box", *separator, shell, flag, "echo a b", "--", "-x"]
-            )
-            payload = args.command[1:] if args.command[:1] == ["--"] else args.command
-            assert payload == [shell, flag, "echo a b", "--", "-x"], payload
-    _, delimited_detach = raft.parse_cli(["exec", "lab:box", "--", "--detach", "ls"])
-    assert not delimited_detach.detach and delimited_detach.command == ["--detach", "ls"], (
-        delimited_detach
-    )
-    _, option_detach = raft.parse_cli(["exec", "lab:box", "--detach", "ls"])
-    assert option_detach.detach and option_detach.command == ["ls"], option_detach
-    with tempfile.TemporaryDirectory() as work:
-        destination = Path(work) / "artifact"
-        destination.write_bytes(b"old")
-        with raft_files.download_target(destination) as target:
-            target.write(b"new")
-        assert target.closed and destination.read_bytes() == b"new"
-        for failure in [OSError("write failed"), RuntimeError("transport failed")]:
-            try:
-                with raft_files.download_target(destination) as target:
-                    target.write(b"partial")
-                    raise failure
-            except type(failure):
-                pass
-            assert target.closed and destination.read_bytes() == b"new"
-            assert not list(Path(work).glob(".raft-*"))
-        directory = Path(work) / "existing-directory"
-        directory.mkdir()
-        try:
-            with raft_files.download_target(directory) as target:
-                target.write(b"cannot replace a directory")
-        except OSError:
-            pass
-        else:
-            raise AssertionError("publication unexpectedly replaced directory")
-        assert directory.is_dir() and not list(Path(work).glob(".raft-*"))
-
-    program = """
-import os, raft_output
-out = raft_output.JsonOutput().start()
-os.write(1, bytes(range(256))*512)
-os.write(2, b'errors'*32768)
-raft_output.data({'state': 'running', 'exitCode': None})
-out.finish(0)
-"""
-    result = subprocess.run(
-        [sys.executable, "-c", program], cwd=ROOT, capture_output=True, timeout=20
-    )
-    assert result.returncode == 0 and not result.stderr, result.stderr
-    events = [json.loads(line) for line in result.stdout.splitlines()]
-    for kind, expected in [("stdout", bytes(range(256)) * 512), ("stderr", b"errors" * 32768)]:
-        assert (
-            b"".join(base64.b64decode(e["data"]) for e in events if e["type"] == kind) == expected
+        assert result.returncode == 0 and not result.stderr, result.stderr
+        events = [json.loads(line) for line in result.stdout.splitlines()]
+        stdout = b"".join(
+            base64.b64decode(e["data"]) for e in events if e["type"] == "stdout"
         )
-    assert events[-1] == {"type": "exit", "code": 0}
-    print("portable argv, Windows-safe file publication and JSON pipe transport passed")
+        assert b"usage:" in stdout and events[-1] == {"type": "exit", "code": 0}, events
+    print("portable argv and JSON pipe transport passed")
 
 
 def inspection():
@@ -371,76 +318,56 @@ def inspection():
             json.dumps({"offline": hosts["offline"], "healthy": hosts["healthy"]})
         )
         trace = root / "job-trace.txt"
-        if os.environ.get("RAFT_CLI"):
-            process = subprocess.Popen(
-                [*CLI, "mcp"],
-                cwd=ROOT,
-                env={**env, "RAFT_JOB_TRACE": str(trace)},
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-            )
+        process = subprocess.Popen(
+            [*CLI, "mcp"],
+            cwd=ROOT,
+            env={**env, "RAFT_JOB_TRACE": str(trace)},
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
 
-            def rpc(identifier, method, params):
-                process.stdin.write(
-                    json.dumps({"jsonrpc": "2.0", "id": identifier, "method": method, "params": params})
-                    + "\n"
-                )
-                process.stdin.flush()
-                line = process.stdout.readline()
-                assert line, process.stderr.read()
-                message = json.loads(line)
-                assert message.get("id") == identifier, message
-                assert "result" in message, message
-                return message["result"]
-
-            completion = rpc(
-                1,
-                "completion/complete",
-                {
-                    "ref": {"type": "ref/resource", "uri": "raft://box/{box}"},
-                    "argument": {"name": "box", "value": ""},
-                },
+        def rpc(identifier, method, params):
+            process.stdin.write(
+                json.dumps({"jsonrpc": "2.0", "id": identifier, "method": method, "params": params})
+                + "\n"
             )
-            results = []
-            identifier = 2
-            for job in ["0" * 32, "1" * 32, "f" * 32]:
-                for name in ["raft_job_status", "raft_job_logs"]:
-                    response = rpc(
-                        identifier,
-                        "tools/call",
-                        {
-                            "name": name,
-                            "arguments": {
-                                "box": "healthy:rf-0123456789abcdef",
-                                "job": "rfcmd-" + job,
-                            },
+            process.stdin.flush()
+            line = process.stdout.readline()
+            assert line, process.stderr.read()
+            message = json.loads(line)
+            assert message.get("id") == identifier, message
+            assert "result" in message, message
+            return message["result"]
+
+        completion = rpc(
+            1,
+            "completion/complete",
+            {
+                "ref": {"type": "ref/resource", "uri": "raft://box/{box}"},
+                "argument": {"name": "box", "value": ""},
+            },
+        )
+        results = []
+        identifier = 2
+        for job in ["0" * 32, "1" * 32, "f" * 32]:
+            for name in ["raft_job_status", "raft_job_logs"]:
+                response = rpc(
+                    identifier,
+                    "tools/call",
+                    {
+                        "name": name,
+                        "arguments": {
+                            "box": "healthy:rf-0123456789abcdef",
+                            "job": "rfcmd-" + job,
                         },
-                    )
-                    identifier += 1
-                    results.append(response["structuredContent"])
-            process.stdin.close()
-            assert process.wait(timeout=15) == 0, process.stderr.read()
-        else:
-            server_program = """
-import json, raft_mcp, sys
-server = raft_mcp.Server([sys.executable, 'raft.py'], 'test', location=None, read_only=False, confirm_destructive=False, names=raft_mcp.TOOLS)
-print(json.dumps(server.complete({'argument': {'name': 'box', 'value': ''}}, 'test')))
-for job in ['0'*32, '1'*32, 'f'*32]:
-    for name in ['raft_job_status', 'raft_job_logs']:
-        print(json.dumps(server.call({'name': name, 'arguments': {'box': 'healthy:rf-0123456789abcdef', 'job': 'rfcmd-'+job}}, {}, False, 'test')['structuredContent']))
-"""
-            result = subprocess.run(
-                [sys.executable, "-c", server_program],
-                cwd=ROOT,
-                env={**env, "RAFT_JOB_TRACE": str(trace)},
-                capture_output=True,
-                timeout=15,
-            )
-            assert result.returncode == 0, result.stderr
-            lines = [json.loads(line) for line in result.stdout.splitlines()]
-            completion, results = lines[0], lines[1:]
+                    },
+                )
+                identifier += 1
+                results.append(response["structuredContent"])
+        process.stdin.close()
+        assert process.wait(timeout=15) == 0, process.stderr.read()
         assert completion["completion"] == {
             "values": ["healthy:rf-0123456789abcdef"],
             "total": 1,
@@ -617,7 +544,7 @@ def whole_host():
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--portable", action="store_true", help="Run only controller checks supported on Windows"
+        "--portable", action="store_true", help="Run only the portable JSON pipe check"
     )
     args = parser.parse_args()
     portable()

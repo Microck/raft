@@ -17,7 +17,21 @@ import time
 import urllib.request
 
 ROOT = Path(__file__).resolve().parent.parent
-CLI = [os.environ["RAFT_CLI"]] if os.environ.get("RAFT_CLI") else [sys.executable, str(ROOT / "raft.py")]
+
+
+def resolve_cli():
+    if os.environ.get("RAFT_CLI"):
+        return [os.environ["RAFT_CLI"]]
+    built = ROOT / "dist/raft"
+    if built.exists():
+        return [str(built)]
+    found = shutil.which("raft")
+    if found:
+        return [found]
+    raise RuntimeError("Build the CLI with `blood build --release -o dist/raft` or set RAFT_CLI")
+
+
+CLI = resolve_cli()
 USER_AGENT = "OpenAI File Downloader, XaiImageApiFetch/1.0"
 CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "raft/incus.json"
 PROJECT = "raft"

@@ -9,6 +9,7 @@ import base64
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -16,7 +17,21 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parent.parent
-CLI = [os.environ["RAFT_CLI"]] if os.environ.get("RAFT_CLI") else [sys.executable, str(ROOT / "raft.py")]
+
+
+def resolve_cli():
+    if os.environ.get("RAFT_CLI"):
+        return [os.environ["RAFT_CLI"]]
+    built = ROOT / "dist/raft"
+    if built.exists():
+        return [str(built)]
+    found = shutil.which("raft")
+    if found:
+        return [found]
+    raise RuntimeError("Build the CLI with `blood build --release -o dist/raft` or set RAFT_CLI")
+
+
+CLI = resolve_cli()
 
 # This is a real, deliberately small provider, not an interception of Raft internals.
 # Its state survives invocations so CLI routing errors affect observable box state.
@@ -427,9 +442,7 @@ def verify_rejections(directory):
     print("rejections: invalid protocol/JSON/capabilities and malformed or mixed location config")
 
 
-def verify_repeated_cancellation(
-    directory, action="run", first_signal=signal.SIGINT, launch=False, helper=False
-):
+def verify_repeated_cancellation(directory, action="run", first_signal=signal.SIGINT, helper=False):
     """Only this disposable plugin group receives lifecycle signals."""
     marker = directory / "termination-ready"
     script = directory / "stubborn-plugin.py"
@@ -460,59 +473,18 @@ def verify_repeated_cancellation(
     (config / "incus.json").write_text(
         json.dumps({"cancel": {"plugin": [sys.executable, str(script), str(marker)]}})
     )
-    # Trace schedules a real signal at the transition without replacing handlers.
-    transition = (
-        "frame.f_locals.get('process') is not None and 'pending' in frame.f_locals"
-        if launch
-        else "'error' in frame.f_locals"
-    )
-    if launch == "before":
-        transition = (
-            "'pending' in frame.f_locals and frame.f_locals.get('process') is None "
-            "and 'cancel' in frame.f_locals "
-            "and signal.getsignal(signal.SIGTERM) is frame.f_locals['cancel']"
-        )
-    launcher = (
-        "import os,signal,sys,runpy\n"
-        "def trace(frame,event,arg):\n"
-        " if event=='line' and frame.f_code.co_filename.endswith('raft_plugins.py') "
-        f"and frame.f_code.co_name=='run' and ({transition}):\n"
-        "  sys.settrace(None);os.kill(os.getpid(),signal.SIGINT)\n"
-        " return trace\n"
-        "sys.settrace(trace);sys.argv=sys.argv[1:];"
-        "sys.path.insert(0,os.path.dirname(sys.argv[0]));"
-        "runpy.run_path(sys.argv[0],run_name='__main__')\n"
-    )
     arguments = (
         ["run", "--location", "cancel", "--timeout", "1", "--", "true"]
         if action == "run"
         else ["exec", "cancel:opaque", "--", "true"]
     )
-    began = time.monotonic()
-    if launch:
-        command = [
-            sys.executable,
-            "-c",
-            launcher,
-            str(ROOT / "raft.py"),
-            *arguments,
-        ]
-    else:
-        command = [*CLI, *arguments]
     process = subprocess.Popen(
-        command,
+        [*CLI, *arguments],
         env={"HOME": str(home), "RAFT_NO_UPDATE_CHECK": "1"},
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
     try:
-        if launch:
-            stdout, stderr = process.communicate(timeout=10)
-            assert process.returncode == 130, (process.returncode, stdout, stderr)
-            if launch == "before":
-                assert time.monotonic() - began < 3, "child inherited blocked SIGTERM"
-            print("cancellation: first signal immediately after launch remains bounded")
-            return
         started = Path(str(marker) + ".started")
         deadline = time.monotonic() + 5
         while not started.exists() and time.monotonic() < deadline:
@@ -572,13 +544,6 @@ def main():
             direct = directory / ("direct-" + str(number))
             direct.mkdir()
             verify_repeated_cancellation(direct, "exec", number)
-        if not os.environ.get("RAFT_CLI"):
-            launch = directory / "launch-transition"
-            launch.mkdir()
-            verify_repeated_cancellation(launch, "exec", launch=True)
-            before = directory / "before-launch"
-            before.mkdir()
-            verify_repeated_cancellation(before, "exec", launch="before")
         helpers = directory / "surviving-helper"
         helpers.mkdir()
         verify_repeated_cancellation(helpers, "exec", helper=True)

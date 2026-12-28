@@ -6,20 +6,35 @@ import importlib.util
 import json
 import os
 import re
+import shlex
 import sys
 from pathlib import Path
 import tempfile
 from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
 spec = importlib.util.spec_from_file_location("live", Path(__file__).with_name("verify-live.py"))
 live = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(live)
-if not os.environ.get("RAFT_CLI"):
-    from raft import reserve_box_disk, transaction  # noqa: E402
 
 GIB = 1024**3
+
+
+def blood_script(name):
+    source = (ROOT / "src/transport.blood").read_text()
+    marker = f'pub const {name}: str = r##"'
+    start = source.index(marker) + len(marker)
+    end = source.index('"##', start)
+    return source[start:end]
+
+
+RESERVE_BOX_DISK = blood_script("RESERVE_BOX_DISK")
+
+
+def reserve_box_disk(location, disk, source, origin="", *, vm=False):
+    size = str(int(disk.removesuffix("GiB")) if disk else 0)
+    kind = "virtual-machine" if vm else "container"
+    return shlex.join(["python3", "-c", RESERVE_BOX_DISK, location, size, source, origin, kind]) + "\n"
 
 
 def verify_arguments():
@@ -44,18 +59,9 @@ def verify_arguments():
 
 
 def verify_reservations():
-    if os.environ.get("RAFT_CLI"):
-        print(
-            "VM disk reservation math passed "
-            "(direct-import invariants covered by native Blood tests)",
-            flush=True,
-        )
-        return
     # Run the production host-side calculation without a storage host.
-    from raft import BOX_DISK_ACCOUNTING
-
     accounting = {}
-    exec(BOX_DISK_ACCOUNTING, accounting)
+    exec(blood_script("BOX_DISK_ACCOUNTING"), accounting)
     reserve = accounting["image_disk_reservations"]
     mib = 1024**2
     state, extent = 500 * mib, 4 * mib
@@ -135,7 +141,7 @@ def verify_large_image(location, owned):
         initialized = name + "-lvm"
         # Admit the native fixture under the same lock as its allocation.
         disk = f"{image_gib}GiB"
-        transaction(
+        live.transaction(
             location,
             reserve_box_disk(location, disk, "image:" + fingerprint, vm=True)
             + 'exec incus --project raft init "$1" "$2" --vm --storage raft-disks -d "$3"',
@@ -178,14 +184,7 @@ def verify_live(location):
         return json.loads(live.raft("info", box).stdout)
 
     try:
-        if os.environ.get("RAFT_CLI"):
-            print(
-                "Large native VM image check skipped in RAFT_CLI mode "
-                "(covered by native Blood tests)",
-                flush=True,
-            )
-        else:
-            verify_large_image(location, owned)
+        verify_large_image(location, owned)
         # A pinned VM image must leave the default creation path on containers.
         container = create("new", "--location", location, "--disposable")
         assert metadata(container)["type"] == "container"

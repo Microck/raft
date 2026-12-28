@@ -16,7 +16,7 @@ raft mcp install claude-code codex cursor
 `install` adds a `raft` entry to each harness config and prints what it did:
 
 ```json
-{"harness": "cursor", "path": "~/.cursor/mcp.json", "action": "added", "command": "python3", "args": ["raft.py", "mcp"]}
+{"harness": "cursor", "path": "~/.cursor/mcp.json", "action": "added", "command": "/absolute/path/to/raft", "args": ["mcp"]}
 ```
 
 Real records carry absolute paths. The entry starts this installation by path, so it works when `raft` is not on the harness's PATH. Other entries in the file stay as they are, and a second run reports `unchanged`. In Codex's `config.toml`, the entry's other keys and comments stay. Comments on the replaced `command` and `args` lines do not. OpenCode's file is rewritten as plain JSON, which drops its comments. Use `--dry-run` to see the changes first. Restart the harness to load the server.

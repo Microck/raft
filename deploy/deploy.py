@@ -15,8 +15,51 @@ import sys
 import uuid
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
-from raft import BOX_DISK_POOL, configuration, gib, gib_size  # noqa: E402
+CONFIG = Path.home() / ".config/raft/incus.json"
+LOCATION_NAME = r"[a-zA-Z0-9][a-zA-Z0-9_-]*"
+BOX_DISK_POOL = "raft-disks"
+
+
+def configuration():
+    inventory = json.loads(CONFIG.read_text())
+    if not isinstance(inventory, dict) or not inventory:
+        raise ValueError("Configure at least one location in ~/.config/raft/incus.json")
+    for location, entry in inventory.items():
+        if not re.fullmatch(LOCATION_NAME, location):
+            raise ValueError("Location names must use letters, digits, underscores or hyphens")
+        if not isinstance(entry, dict):
+            raise ValueError("Each configured location must be a JSON object")
+        if "plugin" in entry:
+            command = entry["plugin"]
+            if (
+                not isinstance(command, list)
+                or not command
+                or any(not isinstance(part, str) or not part or "\0" in part for part in command)
+            ):
+                raise ValueError("Plugin command must be a nonempty array of nonempty strings")
+            if "ssh" in entry:
+                raise ValueError("A location cannot configure both ssh and plugin")
+            if not isinstance(entry.get("options", {}), dict):
+                raise ValueError("Plugin options must be a JSON object")
+        elif not isinstance(entry.get("ssh"), str) or not entry["ssh"]:
+            raise ValueError(
+                "Each configured location needs a nonempty ssh target or plugin command"
+            )
+        if not isinstance(entry.get("note", ""), str):
+            raise ValueError("Location notes must be strings")
+    return inventory
+
+
+def gib(size):
+    return int(size.removesuffix("GiB"))
+
+
+def gib_size(value):
+    """Parse --disk and --disk-pool. Whole GiB like 16GiB is the one accepted form."""
+    if not re.fullmatch(r"[1-9][0-9]*GiB", value):
+        raise argparse.ArgumentTypeError("Use a whole number of GiB, e.g. 16GiB")
+    return value
+
 
 RELEASES = "https://github.com/Microck/raft/releases/download/"
 # Matches the user agent install-incus.sh sends for its own downloads.
@@ -182,7 +225,7 @@ def box_disk_pool(host, pools, size):
     volumes make forks, templates and snapshots of own-disk boxes snapshots that
     share blocks. Raft never overcommits the pool: every write path that adds a
     thin volume checks that all virtual sizes still fit its data space (see
-    BOX_DISK_ACCOUNTING in raft.py), so the pool cannot fill.
+    BOX_DISK_ACCOUNTING in src/transport.blood), so the pool cannot fill.
     """
     pool = next((item for item in pools if item["name"] == BOX_DISK_POOL), None)
     if pool is None:

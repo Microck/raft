@@ -7,8 +7,8 @@ description: Register your own sandbox backend without changing Raft or its depe
 
 A plugin is a trusted executable on the controller. Register one as a location,
 then use Raft's existing commands with its location-qualified handles. Plugins
-can use any language and install their own dependencies. Raft itself still needs
-only Python. Incus locations keep their existing behavior.
+can use any language and install their own dependencies. Raft itself is a native
+binary with no runtime dependency. Incus locations keep their existing behavior.
 
 ## Register a plugin
 
@@ -156,7 +156,8 @@ OpenSSH and Hyper-V to run Ubuntu VM workspaces with `--vm`.
 
 ## Why an executable protocol
 
-Python entry points would tie plugins to Raft's Python environment. Embedding
+Language-specific entry points would tie plugins to Raft's implementation language
+and build. Embedding
 sandbox-sdk would require Node.js for every installation and couple Raft releases
 to provider dependencies. Executables keep dependency ownership with the plugin
 and preserve interactive stdio without a background RPC service.

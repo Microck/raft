@@ -1,12 +1,27 @@
 """Execute real language programs as the guest developer, without model calls."""
 
 import argparse
+import importlib.util
 import json
 from pathlib import Path
+import re
 import sys
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from raft import execute, instance, parse_handle  # noqa: E402
+spec = importlib.util.spec_from_file_location(
+    "verify_live", Path(__file__).with_name("verify-live.py")
+)
+live = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(live)
+
+
+def parse_handle(value):
+    location, separator, name = value.partition(":")
+    if not separator or not name or any(ord(char) < 32 or ord(char) == 127 for char in value):
+        raise ValueError("Use the location-qualified handle returned by new")
+    entry = live.settings(location)
+    if "plugin" not in entry and not re.fullmatch(r"rf-[a-f0-9]{16}", name):
+        raise ValueError("Use the location-qualified handle returned by new")
+    return location, name
 
 PROBE = r"""
 import json, os, subprocess, tempfile
@@ -98,12 +113,24 @@ def main():
     parser.add_argument("box")
     args = parser.parse_args()
     location, name = parse_handle(args.box)
-    instance(location, name)
-    response = execute(
-        location, name, ["runuser", "-u", "developer", "--", "python3", "-c", PROBE], capture=True
+    info = live.raft("info", args.box, check=False)
+    if info.returncode:
+        raise RuntimeError(info.stderr.strip() or "Raft box not found")
+    response = live.raft(
+        "exec",
+        args.box,
+        "--",
+        "runuser",
+        "-u",
+        "developer",
+        "--",
+        "python3",
+        "-c",
+        PROBE,
+        check=False,
     )
     if response.returncode:
-        raise RuntimeError(response.stderr.decode().strip())
+        raise RuntimeError(response.stderr.strip())
     report = json.loads(response.stdout)
     print(json.dumps(report, indent=2))
     return int(any(not check["passed"] for check in report.values()))

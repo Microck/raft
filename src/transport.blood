@@ -3133,7 +3133,7 @@ priv fn deploy_root() -> str needs { std.sys.Env, std.sys.Fs } fails { raft.core
             }
         }
     }
-    fail .Operation { message: "Host onboarding needs the deployment files in the npm package or a source checkout; the Python wheel contains only the CLI" }
+    fail .Operation { message: "Host onboarding needs the deployment files in the npm package or a source checkout; set RAFT_DEPLOY_ROOT to a checkout that contains deploy/" }
 }
 
 priv fn probe_host_facts(ssh: str) -> HostFacts needs { std.sys.Process } fails { raft.core.RaftError } {

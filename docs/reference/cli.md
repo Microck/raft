@@ -84,7 +84,7 @@ For a location, give free-text guidance or `--clear`. For a box, give `--purpose
 
 `raft host add [-h] --ssh SSH [--image-release TAG | --image-archive PATH | --build] [--dry-run] [--yes] [--disk-pool SIZE] location`
 
-Onboard a dedicated Ubuntu host. `--ssh` requires key-based access and passwordless sudo. The default image release matches your CLI; image options are mutually exclusive. `--dry-run` checks and prints the plan without changes; `--yes` applies without prompting and is required without a terminal. `--disk-pool` opts into own disks in whole GiB. Deployment files must come from npm or a source checkout, not the CLI-only wheel. Failed final checks unregister the location but leave host changes. See [setup](../operations.mdx).
+Onboard a dedicated Ubuntu host. `--ssh` requires key-based access and passwordless sudo. The default image release matches your CLI; image options are mutually exclusive. `--dry-run` checks and prints the plan without changes; `--yes` applies without prompting and is required without a terminal. `--disk-pool` opts into own disks in whole GiB. Deployment files must come from npm, a source checkout, or `RAFT_DEPLOY_ROOT`. Failed final checks unregister the location but leave host changes. See [setup](../operations.mdx).
 
 ### `host vm-image`
 
@@ -134,7 +134,7 @@ Import a trusted backup as a fresh persistent, stopped box and print its handle.
 
 `raft self-update [-h] [--check | --version X.Y.Z]`
 
-Update through the running copy's npm or uv tool channel. `--check` installs nothing and returns 100 if a release is available. `--version` chooses a release, including a downgrade; otherwise updates never downgrade. Unmanaged/source installations are refused. Hosts and image pins are unchanged. See [upgrades](../guides/upgrades.mdx).
+Update through the running copy's npm global install or native release binary channel. `--check` installs nothing and returns 100 if a release is available. `--version` chooses a release, including a downgrade; otherwise updates never downgrade. Unmanaged, source and uv tool installations are refused. Hosts and image pins are unchanged. See [upgrades](../guides/upgrades.mdx).
 
 ### `info`
 
@@ -194,7 +194,7 @@ Copy a local file to an absolute guest filename, replacing an existing file. Par
 
 `raft download [-h] [--recursive] box source destination`
 
-Copy an absolute guest filename to a local filename; failure leaves an existing local file intact. `--recursive` copies a directory into a new destination with an existing parent. Individual files work while stopped; recursive transfers require a running box and guest Python 3.11.8+.
+Copy an absolute guest filename to a local filename; failure leaves an existing local file intact. `--recursive` copies a directory into a new destination with an existing parent. Individual files work while stopped; recursive transfers require a running box and GNU `tar` plus POSIX shell tools in the guest.
 
 ### `snapshot`
 
@@ -289,6 +289,6 @@ Print setup for bash, zsh or fish without host access. In Bash, use `source <(ra
 
 Unscoped `capacity`, `doctor`, `list` and `config` continue past host failures and return 1 for partial success. SSH inspection has a 30-second total timeout per location. Capacity JSON and list JSONL include `{location, error}` records. Config includes an `errors` map alongside successful policies. Global `--json` always emits valid JSONL, including doctor reports and a final exit event.
 
-`exec BOX -- bash -lc 'COMMAND'` forwards literal argv. If a Windows PowerShell/npm shim consumes `--`, `exec BOX bash -lc 'COMMAND'` also preserves shell flags. Put Raft options before the payload. Single-file downloads close their temporary files before atomic publication on Windows; failures preserve existing files.
+`exec BOX -- bash -lc 'COMMAND'` forwards literal argv. If an npm shim consumes `--`, `exec BOX bash -lc 'COMMAND'` also preserves shell flags. Put Raft options before the payload. Single-file downloads close their temporary files before atomic publication; failures preserve existing files.
 
 Detached jobs use `exec --detach BOX -- COMMAND`, followed by `status BOX JOB`, `logs BOX JOB` or `cancel BOX JOB`. MCP job tools report guest state in `job` and retained output in `logs` (possibly empty). Their top-level `exitCode` reports tool execution, while `job.exitCode` reports guest completion and remains null while running.

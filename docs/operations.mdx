@@ -5,16 +5,18 @@ description: Install the CLI, verify SSH, and onboard a dedicated Ubuntu host.
 
 # Install Raft and set up a host
 
-You can create boxes after onboarding one dedicated Ubuntu host. First check the [machine requirements](./requirements.mdx). Run these commands on your Linux controller, not inside a box.
+You can create boxes after onboarding one dedicated Ubuntu host. First check the [machine requirements](./requirements.mdx). Run these commands on your Linux or macOS controller, not inside a box.
 
 ## Install the CLI
 
-With Python 3.11.8+ and npm available:
+With npm available:
 
 ```sh
 npm install -g @microck/raft
 raft --version
 ```
+
+Alternatively, download the `raft-<platform>-<arch>` binary from the release page, verify it against the release `SHA256SUMS`, and put it on your `PATH`.
 
 Installation does not change hosts or download images. `raft host add` uses the release image matching your installed CLI version by default.
 

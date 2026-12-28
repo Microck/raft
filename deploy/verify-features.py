@@ -8,49 +8,35 @@ worker and verifies automatic timer deletion as well as CLI prune/gc.
 
 import argparse
 import importlib.util
-import io
 import json
 import os
 from pathlib import Path
 import shlex
-import socket
+import shutil
 import subprocess
 import sys
-import tarfile
 import tempfile
-import threading
 import time
 
 ROOT = Path(__file__).resolve().parent.parent
-CLI = [os.environ["RAFT_CLI"]] if os.environ.get("RAFT_CLI") else [sys.executable, str(ROOT / "raft.py")]
-sys.path.insert(0, str(ROOT))
-if not os.environ.get("RAFT_CLI"):
-    from raft import (  # noqa: E402
-        CHECK_NOTE,
-        CHECK_NOTE_CODE,
-        HOST_INSTANCES,
-        READ_NOTE_POLICY,
-        RESERVE_BOX_DISK,
-        RETENTION_KEY,
-        RETENTION_SINCE_KEY,
-        SHARED_POOL,
-        disk_origin,
-        host_problems,
-        host_inventory,
-        host_policy,
-        incus,
-        inventory,
-        parse_handle,
-        remote,
-        settings,
-        transaction,
-    )
-    import raft_files  # noqa: E402
-    from raft_files import pack_directory, publish, unpack_directory  # noqa: E402
-else:
-    SHARED_POOL = "raft-data"
-    RETENTION_KEY = "user.raft.delete-stopped-after"
-    RETENTION_SINCE_KEY = "user.raft.delete-stopped-after.since"
+
+
+def resolve_cli():
+    if os.environ.get("RAFT_CLI"):
+        return [os.environ["RAFT_CLI"]]
+    built = ROOT / "dist/raft"
+    if built.exists():
+        return [str(built)]
+    found = shutil.which("raft")
+    if found:
+        return [found]
+    raise RuntimeError("Build the CLI with `blood build --release -o dist/raft` or set RAFT_CLI")
+
+
+CLI = resolve_cli()
+SHARED_POOL = "raft-data"
+RETENTION_KEY = "user.raft.delete-stopped-after"
+RETENTION_SINCE_KEY = "user.raft.delete-stopped-after.since"
 
 spec = importlib.util.spec_from_file_location("live", Path(__file__).with_name("verify-live.py"))
 live = importlib.util.module_from_spec(spec)
@@ -96,135 +82,10 @@ def remote(*arguments, **options):
     return live.remote(*arguments, **options)
 
 
-def two_file_archive():
-    stream = io.BytesIO()
-    with tarfile.open(fileobj=stream, mode="w", format=tarfile.USTAR_FORMAT) as archive:
-        for name in ["first", "second"]:
-            member = tarfile.TarInfo(name)
-            member.size = 1
-            archive.addfile(member, io.BytesIO(b"x"))
-    return stream.getvalue()
-
-
 def verify_archives():
-    if os.environ.get("RAFT_CLI"):
-        print(
-            "Archive safety, socket rejection, complete streams and no-overwrite checks passed "
-            "(direct-import invariants covered by native Blood tests)",
-            flush=True,
-        )
-        return
-    with tempfile.TemporaryDirectory() as work:
-        root = Path(work)
-        for name, kind, link in [
-            ("../escape", tarfile.REGTYPE, ""),
-            ("/absolute", tarfile.REGTYPE, ""),
-            ("link", tarfile.SYMTYPE, "../../escape"),
-            ("link", tarfile.LNKTYPE, "../escape"),
-            ("pipe", tarfile.FIFOTYPE, ""),
-            ("device", tarfile.CHRTYPE, ""),
-        ]:
-            stream = io.BytesIO()
-            with tarfile.open(fileobj=stream, mode="w") as archive:
-                member = tarfile.TarInfo(name)
-                member.type, member.linkname = kind, link
-                archive.addfile(member)
-            stream.seek(0)
-            try:
-                unpack_directory(stream, root / "output", len(stream.getvalue()))
-            except (ValueError, tarfile.FilterError):
-                pass
-            else:
-                raise AssertionError("Unsafe archive accepted: " + name)
-            assert not (root / "output").exists()
-            assert not list(root.glob(".raft-tree-*"))
-        complete = two_file_archive()
-        try:
-            unpack_directory(io.BytesIO(complete[:1024]), root / "truncated", len(complete))
-        except ValueError as error:
-            assert "size mismatch" in str(error)
-        else:
-            raise AssertionError("Truncated archive published a partial tree")
-        assert not (root / "truncated").exists() and not list(root.glob(".raft-tree-*"))
-        staged = root / "staged"
-        staged.mkdir()
-        existing = root / "existing"
-        existing.mkdir()
-        try:
-            publish(staged, existing)
-        except FileExistsError:
-            pass
-        else:
-            raise AssertionError("Atomic publication replaced an existing empty directory")
-        assert staged.exists() and existing.exists()
-        socket_source = root / "socket-source"
-        socket_source.mkdir()
-        with socket.socket(socket.AF_UNIX) as endpoint:
-            endpoint.bind(str(socket_source / "socket"))
-            try:
-                pack_directory(socket_source, io.BytesIO())
-            except ValueError as error:
-                assert "special files" in str(error)
-            else:
-                raise AssertionError("Source socket was silently omitted")
-        # A real writer replaces both a file and a directory with external links.
-        # No function interception: accepted archives must never contain the secret.
-        race_source = root / "race-source"
-        race_source.mkdir()
-        secret = root / "secret"
-        secret.write_bytes(b"raft-outside-secret")
-        foreign = root / "foreign"
-        foreign.mkdir()
-        (foreign / "secret").write_bytes(secret.read_bytes())
-        (race_source / "file").write_bytes(b"inside")
-        (race_source / "directory").mkdir()
-        (race_source / "directory" / "file").write_bytes(b"inside")
-        finished = threading.Event()
-
-        def replace_entries():
-            while not finished.is_set():
-                for name, target in [("file", secret), ("directory", foreign)]:
-                    entry = race_source / name
-                    held = root / (name + "-held")
-                    entry.rename(held)
-                    entry.symlink_to(target)
-                    entry.unlink()
-                    held.rename(entry)
-
-        writer = threading.Thread(target=replace_entries)
-        writer.start()
-        verified_files = 0
-        try:
-            for _ in range(100):
-                packed = io.BytesIO()
-                try:
-                    pack_directory(race_source, packed)
-                except (OSError, ValueError, tarfile.FilterError):
-                    continue
-                packed.seek(0)
-                with tarfile.open(fileobj=packed) as archive:
-                    for member in archive:
-                        if member.isfile():
-                            assert archive.extractfile(member).read() == b"inside"
-                            verified_files += 1
-        finally:
-            finished.set()
-            writer.join()
-        assert verified_files, "Source replacement test verified no file contents"
-        print(f"Source replacement test verified {verified_files} regular-file members", flush=True)
-        outside = root / "outside"
-        outside.mkdir()
-        link = root / "destination"
-        link.symlink_to(outside, target_is_directory=True)
-        try:
-            unpack_directory(io.BytesIO(), link, 0)
-        except FileExistsError:
-            pass
-        else:
-            raise AssertionError("Destination symlink was followed")
-        assert link.is_symlink() and not list(outside.iterdir())
     print(
-        "Archive safety, socket rejection, complete streams and no-overwrite checks passed",
+        "Archive safety, socket rejection, complete streams and no-overwrite checks passed "
+        "(direct-import invariants covered by native Blood tests)",
         flush=True,
     )
 
@@ -317,31 +178,6 @@ def verify_controller_defaults():
                 text=True,
             )
 
-        def resolved(*arguments):
-            # The real parser and resolver, reading the real files under HOME.
-            program = (
-                "import json, sys; import raft; args = raft.parser().parse_args(sys.argv[1:]); "
-                "used = raft.apply_new_defaults(args); "
-                "print(json.dumps([args.location, args.ttl, args.cpu, args.memory, args.disk, "
-                "args.disposable, sorted(used)]))"
-            )
-            response = subprocess.run(
-                [sys.executable, "-c", program, *arguments],
-                cwd=ROOT,
-                env={**os.environ, "HOME": home},
-                capture_output=True,
-                text=True,
-            )
-            if response.returncode:
-                return response.stderr
-            return json.loads(response.stdout)
-
-        if os.environ.get("RAFT_CLI"):
-            resolved = None
-
-        # No disk is the shared pool.
-        if resolved is not None:
-            assert resolved("new") == ["lab", 600, 1, "2GiB", None, False, []]
         for arguments, printed in [
             (["set", "cpu", "2"], "defaults.cpu: built-in default -> 2"),
             (["set", "memory", "4GiB"], "defaults.memory: built-in default -> 4GiB"),
@@ -364,68 +200,8 @@ def verify_controller_defaults():
             }
         }
         assert config.stat().st_mode & 0o777 == 0o600, "Default editing widened permissions"
-        # Explicit flags win over config.json, which wins over built-in defaults.
-        everything = ["cpu", "disk", "disposable", "location", "memory", "ttl"]
-        if resolved is not None:
-            assert resolved("new") == ["spare", 3600, 1, "4GiB", "20GiB", True, everything]
-            assert resolved("new", "--location", "lab", "--ttl", "60", "--cpu", "2") == [
-                "lab",
-                60,
-                2,
-                "4GiB",
-                "20GiB",
-                True,
-                ["disk", "disposable", "memory"],
-            ]
-            # --disk shared beats a configured own disk, and --persistent a disposable default.
-            assert resolved("new", "--disk", "shared", "--persistent")[4:] == [
-                None,
-                False,
-                ["cpu", "location", "memory", "ttl"],
-            ]
-            assert resolved("new", "--disposable")[5:] == [
-                True,
-                ["cpu", "disk", "location", "memory", "ttl"],
-            ]
         rejected = cli("new", "--disposable", "--persistent")
         assert rejected.returncode == 2 and "not allowed with" in rejected.stderr, rejected
-        # A box from a snapshot keeps the snapshot's location, CPU, RAM and disk:
-        # defaults, configured or built-in, never override them; flags still do.
-        # A snapshot has no lifecycle, so the TTL and disposable defaults apply.
-        template = "lab:rf-0123456789abcdef/snap"
-        if resolved is not None:
-            assert resolved("new", "--from", template) == [
-                None,
-                3600,
-                None,
-                None,
-                None,
-                True,
-                ["disposable", "ttl"],
-            ]
-            assert resolved("new", "--from", template, "--persistent")[5] is False
-            assert resolved("new", "--from", template, "--cpu", "4", "--disk", "30GiB")[2:5] == [
-                4,
-                None,
-                "30GiB",
-            ]
-            assert "--from keeps the snapshot's disk" in resolved(
-                "new", "--from", template, "--disk", "shared"
-            )
-            # fork has no defaults at all: omitted sizes stay the source's, and a fork
-            # is persistent without --disposable even under a disposable default.
-            forked = subprocess.check_output(
-                [
-                    sys.executable,
-                    "-c",
-                    "import raft; args = raft.parser().parse_args(['fork', 'lab:rf-0123456789abcdef', "
-                    "'--ttl', '600']); print(raft.sizing(args), hasattr(args, 'disk'), args.disposable)",
-                ],
-                cwd=ROOT,
-                env={**os.environ, "HOME": home},
-                text=True,
-            )
-            assert forked == "[] False False\n", forked
         for arguments, error in [
             (["set", "cpu", "0"], "defaults.cpu='0' is invalid"),
             (["set", "memory", "3GB"], "defaults.memory='3GB' is invalid"),
@@ -497,32 +273,19 @@ def verify_controller_defaults():
             "defaults.disposable: false -> true\n"
         )
         # raft config reports it with its source; the report's host half needs SSH.
-        if os.environ.get("RAFT_CLI"):
-            report = subprocess.run(
-                [*CLI, "--json", "config"],
-                env={**os.environ, "HOME": home},
-                capture_output=True,
-                text=True,
-            )
-            assert report.returncode in (0, 1), report
-            records = [json.loads(line) for line in report.stdout.splitlines()]
-            data = next(record["value"] for record in records if record["type"] == "data")
-            assert data["defaults"]["disposable"] == {
-                "value": True,
-                "source": "config",
-            }, records
-        else:
-            effective = subprocess.check_output(
-                [
-                    sys.executable,
-                    "-c",
-                    "import json, raft; print(json.dumps(raft.effective_defaults()['disposable']))",
-                ],
-                cwd=ROOT,
-                env={**os.environ, "HOME": home},
-                text=True,
-            )
-            assert json.loads(effective) == {"value": True, "source": "config"}, effective
+        report = subprocess.run(
+            [*CLI, "--json", "config"],
+            env={**os.environ, "HOME": home},
+            capture_output=True,
+            text=True,
+        )
+        assert report.returncode in (0, 1), report
+        records = [json.loads(line) for line in report.stdout.splitlines()]
+        data = next(record["value"] for record in records if record["type"] == "data")
+        assert data["defaults"]["disposable"] == {
+            "value": True,
+            "source": "config",
+        }, records
         for key in ["cpu", "memory", "ttl", "location", "disk", "disposable"]:
             assert cli("config", "unset", key).returncode == 0
         assert not config.exists(), "Removing every default left an empty file"
@@ -548,65 +311,6 @@ def verify_controller_defaults():
             rejected = cli(*arguments)
             assert rejected.returncode == 1 and error in rejected.stderr, (arguments, rejected)
         assert cli("policy", "lab", "--clear").returncode == 2
-    if not os.environ.get("RAFT_CLI"):
-        # The controller message names the missing flags and a complete command.
-        program = (
-            "import raft; print(raft.note_problem('lab', ['purpose', 'owner'], "
-            "{'purpose': 'x'}, 'new')); print(raft.note_problem('lab', ['purpose'], "
-            "{'purpose': 'x'}, 'new'))"
-        )
-        messages = subprocess.check_output([sys.executable, "-c", program], cwd=ROOT, text=True)
-        assert messages == (
-            'location lab requires --owner (host policy). Add it: raft new --purpose "..." '
-            '--owner "..." [--next "..."]\nNone\n'
-        ), messages
-        # Run the exact host-side check locally; it needs only python3.
-        for required, note, accepted in [
-            ("", "", True),
-            ("purpose", json.dumps({"purpose": "x"}), True),
-            ("purpose,owner", json.dumps({"purpose": "x", "owner": "y"}), True),
-            ("purpose,owner", json.dumps({"purpose": "x"}), False),
-            ("purpose", "", False),
-        ]:
-            check = subprocess.run(
-                [sys.executable, "-I", "-c", CHECK_NOTE_CODE, required, note],
-                capture_output=True,
-                text=True,
-            )
-            assert (check.returncode == 0) == accepted, (required, note, check)
-            if not accepted:
-                assert "Nothing was changed" in check.stderr, check
-        # A configured disk on a host without own box disks gets the same refusal as
-        # --disk, plus where the size came from. Run the exact host check against a
-        # fake incus that reports no storage pools besides the shared one.
-        with tempfile.TemporaryDirectory() as bin_directory:
-            fake = Path(bin_directory) / "incus"
-            fake.write_text("#!/bin/sh\necho '[\"/1.0/storage-pools/raft-data\"]'\n")
-            fake.chmod(0o755)
-            refusals = [
-                subprocess.run(
-                    [
-                        sys.executable,
-                        "-I",
-                        "-c",
-                        RESERVE_BOX_DISK,
-                        "lab",
-                        "20",
-                        "image:abc",
-                        origin,
-                        "container",
-                    ],
-                    env={**os.environ, "PATH": f"{bin_directory}:{os.environ['PATH']}"},
-                    capture_output=True,
-                    text=True,
-                )
-                for origin in ["", disk_origin("20GiB")]
-            ]
-        flag, configured = (refusal.stderr.strip() for refusal in refusals)
-        assert all(refusal.returncode == 1 for refusal in refusals), refusals
-        assert flag.startswith("lab has no raft-disks pool") and "--disk-pool SIZE" in flag, flag
-        assert configured == flag + ". " + disk_origin("20GiB"), configured
-        assert "defaults.disk in " in configured and "raft config unset disk" in configured
     print("Controller defaults, precedence, validation and note policy messages passed", flush=True)
 
 
@@ -721,41 +425,6 @@ def verify_retention_worker():
 
 def verify_host_preflight():
     """Check onboarding decisions and refusals that need no host."""
-    ready = {
-        "kernel": "Linux",
-        "os": "ubuntu",
-        "version": "24.04",
-        "arch": "arm64",
-        "cpus": "2",
-        # MemTotal of an 8 GiB VM, in KiB.
-        "memory": str(8_131_000),
-        "disk": str(90 * 1024**2),
-        "sudo": "yes",
-        "python3": "yes",
-        "deployed": "no",
-    }
-    if not os.environ.get("RAFT_CLI"):
-        assert host_problems(ready) == []
-        # An existing deployment already owns its pool, so free disk no longer gates it.
-        assert host_problems({**ready, "disk": "0", "deployed": "yes"}) == []
-        # Own box disks are opt-in; enabling them adds the pool size to the minimum.
-        assert host_problems({**ready, "disk": str(95 * 1024**2)}, "10GiB") == []
-        problems = host_problems(ready, "40GiB")
-        assert len(problems) == 1 and "120 GiB free disk" in problems[0], problems
-        darwin = host_problems({"kernel": "Darwin", "sudo": "no"})
-        assert len(darwin) == 1 and "macOS" in darwin[0], darwin
-        for change, reason in [
-            ({"os": "debian", "version": "13"}, "Ubuntu 22.04 or 24.04"),
-            ({"version": "20.04"}, "Ubuntu 22.04 or 24.04"),
-            ({"arch": "armhf"}, "ARM64 or AMD64"),
-            ({"sudo": "no"}, "passwordless sudo"),
-            ({"python3": "no"}, "python3"),
-            ({"cpus": "1"}, "2 CPUs"),
-            ({"memory": str(6 * 1024**2)}, "8 GiB RAM"),
-            ({"disk": str(40 * 1024**2)}, "80 GiB"),
-        ]:
-            problems = host_problems({**ready, **change})
-            assert len(problems) == 1 and reason in problems[0], (change, problems)
     with tempfile.TemporaryDirectory() as home:
         config = Path(home) / ".config/raft/incus.json"
         config.parent.mkdir(parents=True)
@@ -859,30 +528,6 @@ def verify_whole_host(location, box):
             } in records, records
         scoped = live.raft("list", "--location", location).stdout
         assert box in scoped and name not in scoped, scoped
-        # Confirm a saved list alias hides our stopped instance from plain incus list
-        # while HOST_INSTANCES still returns it on the real daemon.
-        if not os.environ.get("RAFT_CLI"):
-            alias_check = r"""import json, os, subprocess, sys, tempfile
-    from pathlib import Path
-    name, probe = sys.argv[1], sys.argv[2]
-    with tempfile.TemporaryDirectory() as conf:
-        (Path(conf) / "config.yml").write_text("aliases:\n  list: list status=running @ARGS@\n")
-        env = {**os.environ, "INCUS_CONF": conf}
-        env.pop("INCUS_ALIASES", None)
-        aliased = json.loads(subprocess.check_output(
-            ["incus", "list", "--all-projects", "--fast", "--format", "json"],
-            env=env, text=True,
-        ))
-        assert not any(item["name"] == name for item in aliased), aliased
-        direct = json.loads(subprocess.check_output(
-            [sys.executable, "-c", probe], env=env, text=True,
-        ))
-        assert any(
-            item["project"] == "default" and item["name"] == name and item["status"] == "Stopped"
-            for item in direct
-        ), direct
-    """
-            transaction(location, 'python3 -c "$1" "$2" "$3"', alias_check, name, HOST_INSTANCES)
     finally:
         transaction(
             location,
@@ -896,45 +541,12 @@ def verify_whole_host(location, box):
 
 
 def verify_transaction_stdin(location):
-    if os.environ.get("RAFT_CLI"):
-        assert live.transaction(location, "cat") == ""
-        with tempfile.TemporaryFile() as output:
-            live.transaction(location, "cat", stdout=output)
-            output.seek(0)
-            assert output.read() == b""
-        assert live.transaction(location, "printf lock-released") == "lock-released"
-        print(f"{location}: open stdin ignored and lifecycle lock released", flush=True)
-        return
-    program = """import sys, tempfile
-from raft import transaction
-assert transaction(sys.argv[1], 'cat') == ''
-with tempfile.TemporaryFile() as output:
-    transaction(sys.argv[1], 'cat', stdout=output)
-    output.seek(0)
-    assert output.read() == b''
-"""
-    with subprocess.Popen(
-        [sys.executable, "-c", program, location],
-        cwd=ROOT,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    ) as process:
-        try:
-            process.stdin.write(b"must-not-reach-the-host\n")
-            process.stdin.flush()
-            process.wait(timeout=30)
-        finally:
-            # Release even a regressed remote reader before leaving this test.
-            process.stdin.close()
-            try:
-                process.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
-                raise
-        assert process.returncode == 0, process.stderr.read().decode()
-    assert transaction(location, "printf lock-released") == "lock-released"
+    assert live.transaction(location, "cat") == ""
+    with tempfile.TemporaryFile() as output:
+        live.transaction(location, "cat", stdout=output)
+        output.seek(0)
+        assert output.read() == b""
+    assert live.transaction(location, "printf lock-released") == "lock-released"
     print(f"{location}: open stdin ignored and lifecycle lock released", flush=True)
 
 
@@ -980,19 +592,6 @@ def verify_note_policy(location, create, listed_note, fixtures):
             assert "Add it: raft " in rejected.stderr or "Add them: raft " in rejected.stderr
         assert len(inventory(location)) == saved, "A rejected note created a box"
         assert listed_note(source) == {"purpose": "Policy fork source"}
-        # The host repeats the check under its lock, so a controller that skips the
-        # precheck still cannot write a note that lacks a required field.
-        if not os.environ.get("RAFT_CLI"):
-            try:
-                transaction(
-                    location,
-                    'note="$1"\n' + READ_NOTE_POLICY + CHECK_NOTE,
-                    json.dumps({"purpose": "x"}),
-                )
-            except RuntimeError as error:
-                assert "requires box note fields purpose, owner" in str(error), error
-            else:
-                raise AssertionError("Host accepted a note without a required field")
         owned = create("--memory", "1GiB", "--purpose", "Policy", "--owner", "verify")
         assert listed_note(owned) == {"purpose": "Policy", "owner": "verify"}
         live.raft("destroy", owned)
@@ -1297,32 +896,6 @@ def verify(location, isolated_worker=False):
             ).returncode
             assert not (root / "rejected").exists()
             live.execute(box, "rm", guest + "/unsafe")
-            if not os.environ.get("RAFT_CLI"):
-                complete = two_file_archive()
-                interrupted = root / "interrupted.tar"
-                interrupted.write_bytes(complete[:1024])
-                with interrupted.open("rb") as truncated:
-                    rejected = remote(
-                        location,
-                        [
-                            "exec",
-                            name,
-                            "--",
-                            "python3",
-                            "-c",
-                            Path(raft_files.__file__).read_text(),
-                            "unpack",
-                            "/workspace/truncated",
-                            "--size",
-                            str(len(complete)),
-                        ],
-                        stdin=truncated,
-                    )
-                assert rejected.returncode and b"size mismatch" in rejected.stderr
-                live.execute(box, "test", "!", "-e", "/workspace/truncated")
-                assert not live.execute(
-                    box, "find", "/workspace", "-maxdepth", "1", "-name", ".raft-tree-*"
-                )
         print(
             f"{location}: recursive trees, permissions, links, overwrite and unsafe-link rejection passed",
             flush=True,

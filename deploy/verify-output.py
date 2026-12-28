@@ -7,16 +7,27 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
-CLI = [os.environ["RAFT_CLI"]] if os.environ.get("RAFT_CLI") else [sys.executable, str(ROOT / "raft.py")]
-sys.path.insert(0, str(ROOT))
-if not os.environ.get("RAFT_CLI"):
-    import raft  # noqa: E402
-    import raft_output  # noqa: E402
+
+
+def resolve_cli():
+    if os.environ.get("RAFT_CLI"):
+        return [os.environ["RAFT_CLI"]]
+    built = ROOT / "dist/raft"
+    if built.exists():
+        return [str(built)]
+    found = shutil.which("raft")
+    if found:
+        return [found]
+    raise RuntimeError("Build the CLI with `blood build --release -o dist/raft` or set RAFT_CLI")
+
+
+CLI = resolve_cli()
 
 
 def events(command, env):
@@ -98,29 +109,6 @@ def verify():
         assert response.returncode == 0
         assert stream(records, "stdout") == bytes(range(256)) * 512
         assert stream(records, "stderr") == b"error" * 32768
-        if not os.environ.get("RAFT_CLI"):
-            for number in (9, 15):
-                # The event and shell status must agree after real child termination.
-                signalled = f"""
-import subprocess, sys
-import raft, raft_output
-out = raft_output.JsonOutput().start()
-child = subprocess.run([sys.executable, '-c', 'import os, signal; os.kill(os.getpid(), {number})'])
-status = raft.exit_status(child.returncode)
-out.finish(status)
-sys.exit(status)
-"""
-                response, records = events(
-                    [sys.executable, "-c", signalled], {**env, "PYTHONPATH": str(ROOT)}
-                )
-                assert response.returncode == 128 + number, records
-            parser = raft.parser()
-            parser.add_argument("--future-flag", action="store_true")
-            assert raft_output.candidates(parser, ["--future"]) == ["--future-flag"]
-            assert "--location" in raft_output.candidates(parser, ["new", "--lo"])
-            assert "set" in raft_output.candidates(parser, ["config", ""])
-            assert raft_output.candidates(parser, ["exec", "box", "--", ""]) == []
-            assert raft_output.candidates(parser, ["completions", "z"]) == ["zsh"]
         scripts = {}
         for shell in ("bash", "zsh", "fish"):
             script = subprocess.run(

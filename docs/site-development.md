@@ -34,7 +34,7 @@ pnpm start
 
 ### Build output
 
-The build copies benchmark reports and example configuration from `docs/` into the static export. Generated assets and Next.js output stay outside version control. The site is a separate package from the Python CLI.
+The build copies benchmark reports and example configuration from `docs/` into the static export. Generated assets and Next.js output stay outside version control. The site is a separate package from the Raft CLI.
 
 The default social preview uses `website/app/opengraph-image.png` and its
 `opengraph-image.alt.txt` description.

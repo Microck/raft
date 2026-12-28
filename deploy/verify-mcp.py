@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -18,75 +19,74 @@ import time
 import tomllib
 
 ROOT = Path(__file__).resolve().parent.parent
-RAFT = os.environ.get("RAFT_CLI") or str(ROOT / "raft.py")
-RAFT_CMD = [RAFT] if os.environ.get("RAFT_CLI") else [sys.executable, RAFT]
-sys.path.insert(0, str(ROOT))
-if os.environ.get("RAFT_CLI"):
-    META = "io.modelcontextprotocol/"
-    TASKS = {"extensions": {"io.modelcontextprotocol/tasks": {}}}
-    PROTOCOL = "2026-07-28"
-    TOOLS = [
-        "raft_locations",
-        "raft_config",
-        "raft_doctor",
-        "raft_list",
-        "raft_capacity",
-        "raft_info",
-        "raft_usage",
-        "raft_snapshots",
-        "raft_job_status",
-        "raft_job_logs",
-        "raft_new",
-        "raft_exec",
-        "raft_run",
-        "raft_stop",
-        "raft_resume",
-        "raft_extend",
-        "raft_destroy",
-        "raft_note",
-        "raft_upload",
-        "raft_download",
-        "raft_sync",
-        "raft_snapshot",
-        "raft_snapshot_delete",
-        "raft_restore",
-        "raft_fork",
-        "raft_job_cancel",
-    ]
-    OUTPUT_LIMIT = 65536
-    JOB_RETENTION_MS = 604800000
-    HARNESSES = [
-        "claude-code",
-        "claude-desktop",
-        "codex",
-        "cursor",
-        "vscode",
-        "windsurf",
-        "gemini",
-        "antigravity",
-        "opencode",
-        "cline",
-        "droid",
-    ]
-    VERSION = subprocess.check_output([*RAFT_CMD, "--version"], text=True).strip()
 
-    def encode_task(box, job, created):
-        packed = json.dumps([box, job, created]).encode()
-        return base64.urlsafe_b64encode(packed).decode().rstrip("=")
 
-else:
-    import raft  # noqa: E402
-    import raft_mcp  # noqa: E402
+def resolve_cli():
+    if os.environ.get("RAFT_CLI"):
+        return os.environ["RAFT_CLI"]
+    built = ROOT / "dist/raft"
+    if built.exists():
+        return str(built)
+    found = shutil.which("raft")
+    if found:
+        return found
+    raise RuntimeError("Build the CLI with `blood build --release -o dist/raft` or set RAFT_CLI")
 
-    META = raft_mcp.META
-    TASKS = {"extensions": {raft_mcp.TASKS: {}}}
-    PROTOCOL = raft_mcp.PROTOCOL
-    TOOLS = list(raft_mcp.TOOLS)
-    OUTPUT_LIMIT = raft_mcp.OUTPUT_LIMIT
-    JOB_RETENTION_MS = raft_mcp.JOB_RETENTION_MS
-    HARNESSES = list(raft_mcp.HARNESSES)
-    VERSION = raft.__version__
-    encode_task = raft_mcp.encode_task
+
+RAFT = resolve_cli()
+RAFT_CMD = [RAFT]
+META = "io.modelcontextprotocol/"
+TASKS = {"extensions": {"io.modelcontextprotocol/tasks": {}}}
+PROTOCOL = "2026-07-28"
+TOOLS = [
+    "raft_locations",
+    "raft_config",
+    "raft_doctor",
+    "raft_list",
+    "raft_capacity",
+    "raft_info",
+    "raft_usage",
+    "raft_snapshots",
+    "raft_job_status",
+    "raft_job_logs",
+    "raft_new",
+    "raft_exec",
+    "raft_run",
+    "raft_stop",
+    "raft_resume",
+    "raft_extend",
+    "raft_destroy",
+    "raft_note",
+    "raft_upload",
+    "raft_download",
+    "raft_sync",
+    "raft_snapshot",
+    "raft_snapshot_delete",
+    "raft_restore",
+    "raft_fork",
+    "raft_job_cancel",
+]
+OUTPUT_LIMIT = 65536
+JOB_RETENTION_MS = 604800000
+HARNESSES = [
+    "claude-code",
+    "claude-desktop",
+    "codex",
+    "cursor",
+    "vscode",
+    "windsurf",
+    "gemini",
+    "antigravity",
+    "opencode",
+    "cline",
+    "droid",
+]
+VERSION = subprocess.check_output([*RAFT_CMD, "--version"], text=True).strip()
+
+
+def encode_task(box, job, created):
+    packed = json.dumps([box, job, created]).encode()
+    return base64.urlsafe_b64encode(packed).decode().rstrip("=")
 
 # A real provider: boxes are directories, detached jobs are real processes.
 PROVIDER = r"""
@@ -758,12 +758,8 @@ def installation(env, directory):
     assert all(change["action"] == "unchanged" for change in install(*harnesses)), (
         "a second run changes nothing"
     )
-    if os.environ.get("RAFT_CLI"):
-        expected_command = RAFT
-        expected = ["mcp"]
-    else:
-        expected_command = sys.executable
-        expected = [RAFT, "mcp"]
+    expected_command = RAFT
+    expected = ["mcp"]
     for harness, change in changes.items():
         assert change["command"] == expected_command and change["args"] == expected, change
         assert Path(change["path"]).is_file(), harness

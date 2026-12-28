@@ -2,3 +2,8 @@
 **/*.pyc
 **/.ruff_cache/
 **/.venv/
+.blood/
+dist/
+node_modules/
+examples/
+website/
