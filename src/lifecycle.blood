@@ -1,118 +1,410 @@
 /// Box lifecycle command handlers: new, stop, resume, extend, destroy, fork,
 /// snapshots, restore, info, usage, list, capacity, doctor, gc, prune, exec,
-/// ssh, forward, desktop, backup, recover and host onboarding.
+/// ssh, forward, desktop, backup, recover, note, policy, defaults and host onboarding.
 namespace raft.lifecycle
 
-pub fn new(out: raft.output.Output, args: raft.cli.NewArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { raft.core.RaftError } {
-    let entries = raft.config.configuration()?
-    let configured = raft.config.configured_defaults()?
-    let location = if args.location is .Some(value) { value.clone() } else { raft.config.default_location(configured, entries)? }
-    let note_args = raft.cli.NoteArgs { target: "", text: .None, clear: false, purpose: args.purpose.clone(), owner: args.owner.clone(), next: args.next.clone() }
-    let note = raft.config.box_note(note_args)?
-    raft.config.require_note(location, note, "new", "")?
-    let handle = raft.transport.new(args, .None)?
+priv fn say(out: raft.output.Output, text: str) -> () needs { std.sys.Stdio } {
     let _ = try {
-        raft.output.print_line(out, handle.text())?
+        raft.output.print_line(out, text)?
         true
     } catch {
         std.sys.IoError { .. } => false,
     }
+}
+
+priv fn say_raw(out: raft.output.Output, text: str) -> () needs { std.sys.Stdio } {
+    let _ = try {
+        raft.output.stdout_text(out, text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn say_err(out: raft.output.Output, text: str) -> () needs { std.sys.Stdio } {
+    let _ = try {
+        raft.output.eprintln(out, text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn emit_data_json(out: raft.output.Output, json_text: str) -> () needs { std.sys.Stdio } {
+    let _ = try {
+        raft.output.data_json(out, json_text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn emit_data<T: std.Json>(out: raft.output.Output, value: T) -> () needs { std.sys.Stdio } {
+    let _ = try {
+        raft.output.data(out, value)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn error_record(location: str, message: str) -> str {
+    let keys = std.buf.new<str>()
+    std.buf.push(mut keys, "location")
+    std.buf.push(mut keys, "error")
+    let values = std.buf.new<std.json.Value>()
+    std.buf.push(mut values, std.json.Value.Str { value: location.clone() })
+    std.buf.push(mut values, std.json.Value.Str { value: message.clone() })
+    std.json.encode(std.json.Value.Object { keys, values })
+}
+
+priv fn report_location_error(out: raft.output.Output, location: str, message: str) -> () needs { std.sys.Stdio } {
+    emit_data_json(out, error_record(location, message))
+    if out.json {
+        raft.output.error(out, "operation", "${location}: ${message}")
+    } else {
+        say_err(out, "${location}: ${message}")
+    }
+}
+
+priv fn plugin_args_list(location: str, out: raft.output.Output) -> str {
+    let keys = std.buf.new<str>()
+    std.buf.push(mut keys, "action")
+    std.buf.push(mut keys, "location")
+    std.buf.push(mut keys, "json_output")
+    let values = std.buf.new<std.json.Value>()
+    std.buf.push(mut values, std.json.Value.Str { value: "list" })
+    std.buf.push(mut values, std.json.Value.Str { value: location.clone() })
+    std.buf.push(mut values, std.json.Value.Bool { value: out.json })
+    std.json.encode(std.json.Value.Object { keys, values })
+}
+
+priv fn plugin_args_capacity(location: str, out: raft.output.Output, flags: CapacityFlags) -> str {
+    let keys = std.buf.new<str>()
+    std.buf.push(mut keys, "action")
+    std.buf.push(mut keys, "location")
+    std.buf.push(mut keys, "json")
+    std.buf.push(mut keys, "disk")
+    std.buf.push(mut keys, "json_output")
+    let values = std.buf.new<std.json.Value>()
+    std.buf.push(mut values, std.json.Value.Str { value: "capacity" })
+    std.buf.push(mut values, std.json.Value.Str { value: location.clone() })
+    std.buf.push(mut values, std.json.Value.Bool { value: flags.json })
+    std.buf.push(mut values, std.json.Value.Bool { value: flags.disk })
+    std.buf.push(mut values, std.json.Value.Bool { value: out.json })
+    std.json.encode(std.json.Value.Object { keys, values })
+}
+
+priv fn plugin_args_doctor(location: str, out: raft.output.Output) -> str {
+    let keys = std.buf.new<str>()
+    std.buf.push(mut keys, "action")
+    std.buf.push(mut keys, "location")
+    std.buf.push(mut keys, "json_output")
+    let values = std.buf.new<std.json.Value>()
+    std.buf.push(mut values, std.json.Value.Str { value: "doctor" })
+    std.buf.push(mut values, std.json.Value.Str { value: location.clone() })
+    std.buf.push(mut values, std.json.Value.Bool { value: out.json })
+    std.json.encode(std.json.Value.Object { keys, values })
+}
+
+priv fn plugin_args_gc(location: str, out: raft.output.Output) -> str {
+    let keys = std.buf.new<str>()
+    std.buf.push(mut keys, "action")
+    std.buf.push(mut keys, "location")
+    std.buf.push(mut keys, "json_output")
+    let values = std.buf.new<std.json.Value>()
+    std.buf.push(mut values, std.json.Value.Str { value: "gc" })
+    std.buf.push(mut values, std.json.Value.Str { value: location.clone() })
+    std.buf.push(mut values, std.json.Value.Bool { value: out.json })
+    std.json.encode(std.json.Value.Object { keys, values })
+}
+
+priv fn plugin_args_prune(location: str, out: raft.output.Output, older_than: i64, yes: bool) -> str {
+    let keys = std.buf.new<str>()
+    std.buf.push(mut keys, "action")
+    std.buf.push(mut keys, "location")
+    std.buf.push(mut keys, "older_than")
+    std.buf.push(mut keys, "yes")
+    std.buf.push(mut keys, "json_output")
+    let values = std.buf.new<std.json.Value>()
+    std.buf.push(mut values, std.json.Value.Str { value: "prune" })
+    std.buf.push(mut values, std.json.Value.Str { value: location.clone() })
+    std.buf.push(mut values, std.json.Value.Number { value: std.json.Number { text: "${older_than}" } })
+    std.buf.push(mut values, std.json.Value.Bool { value: yes })
+    std.buf.push(mut values, std.json.Value.Bool { value: out.json })
+    std.json.encode(std.json.Value.Object { keys, values })
+}
+
+priv fn plugin_args_new(location: str, out: raft.output.Output, args: raft.cli.NewArgs) -> str {
+    let keys = std.buf.new<str>()
+    std.buf.push(mut keys, "action")
+    std.buf.push(mut keys, "location")
+    std.buf.push(mut keys, "ttl")
+    std.buf.push(mut keys, "cpu")
+    std.buf.push(mut keys, "memory")
+    std.buf.push(mut keys, "disk")
+    std.buf.push(mut keys, "disposable")
+    std.buf.push(mut keys, "template")
+    std.buf.push(mut keys, "purpose")
+    std.buf.push(mut keys, "owner")
+    std.buf.push(mut keys, "next")
+    std.buf.push(mut keys, "vm")
+    std.buf.push(mut keys, "allow_low_disk")
+    std.buf.push(mut keys, "json_output")
+    let values = std.buf.new<std.json.Value>()
+    std.buf.push(mut values, std.json.Value.Str { value: "new" })
+    std.buf.push(mut values, std.json.Value.Str { value: location.clone() })
+    std.buf.push(mut values, match args.ttl { .Some(v) => std.json.Value.from_u64(v), .None => std.json.Value.Null })
+    std.buf.push(mut values, match args.cpu { .Some(v) => std.json.Value.Str { value: v.clone() }, .None => std.json.Value.Null })
+    std.buf.push(mut values, match args.memory { .Some(v) => std.json.Value.Str { value: v.clone() }, .None => std.json.Value.Null })
+    std.buf.push(mut values, match args.disk { .Some(v) => std.json.Value.Str { value: v.clone() }, .None => std.json.Value.Null })
+    std.buf.push(mut values, match args.disposable { .Some(v) => std.json.Value.Bool { value: v }, .None => std.json.Value.Null })
+    std.buf.push(mut values, match args.template { .Some(v) => std.json.Value.Str { value: v.clone() }, .None => std.json.Value.Null })
+    std.buf.push(mut values, match args.purpose { .Some(v) => std.json.Value.Str { value: v.clone() }, .None => std.json.Value.Null })
+    std.buf.push(mut values, match args.owner { .Some(v) => std.json.Value.Str { value: v.clone() }, .None => std.json.Value.Null })
+    std.buf.push(mut values, match args.next { .Some(v) => std.json.Value.Str { value: v.clone() }, .None => std.json.Value.Null })
+    std.buf.push(mut values, std.json.Value.Bool { value: args.vm })
+    std.buf.push(mut values, std.json.Value.Bool { value: args.allow_low_disk })
+    std.buf.push(mut values, std.json.Value.Bool { value: out.json })
+    std.json.encode(std.json.Value.Object { keys, values })
+}
+
+priv fn plugin_args_recover(location: str, out: raft.output.Output, args: raft.cli.RecoverArgs) -> str {
+    let keys = std.buf.new<str>()
+    std.buf.push(mut keys, "action")
+    std.buf.push(mut keys, "location")
+    std.buf.push(mut keys, "source")
+    std.buf.push(mut keys, "purpose")
+    std.buf.push(mut keys, "owner")
+    std.buf.push(mut keys, "next")
+    std.buf.push(mut keys, "json_output")
+    let values = std.buf.new<std.json.Value>()
+    std.buf.push(mut values, std.json.Value.Str { value: "recover" })
+    std.buf.push(mut values, std.json.Value.Str { value: location.clone() })
+    std.buf.push(mut values, std.json.Value.Str { value: args.source.clone() })
+    std.buf.push(mut values, match args.purpose { .Some(v) => std.json.Value.Str { value: v.clone() }, .None => std.json.Value.Null })
+    std.buf.push(mut values, match args.owner { .Some(v) => std.json.Value.Str { value: v.clone() }, .None => std.json.Value.Null })
+    std.buf.push(mut values, match args.next { .Some(v) => std.json.Value.Str { value: v.clone() }, .None => std.json.Value.Null })
+    std.buf.push(mut values, std.json.Value.Bool { value: out.json })
+    std.json.encode(std.json.Value.Object { keys, values })
+}
+
+priv fn plugin_args_note(location: str, out: raft.output.Output, args: raft.cli.NoteArgs) -> str {
+    let keys = std.buf.new<str>()
+    std.buf.push(mut keys, "action")
+    std.buf.push(mut keys, "location")
+    std.buf.push(mut keys, "target")
+    std.buf.push(mut keys, "text")
+    std.buf.push(mut keys, "clear")
+    std.buf.push(mut keys, "purpose")
+    std.buf.push(mut keys, "owner")
+    std.buf.push(mut keys, "next")
+    std.buf.push(mut keys, "json_output")
+    let values = std.buf.new<std.json.Value>()
+    std.buf.push(mut values, std.json.Value.Str { value: "note" })
+    std.buf.push(mut values, std.json.Value.Str { value: location.clone() })
+    std.buf.push(mut values, std.json.Value.Str { value: args.target.clone() })
+    std.buf.push(mut values, match args.text { .Some(v) => std.json.Value.Str { value: v.clone() }, .None => std.json.Value.Null })
+    std.buf.push(mut values, std.json.Value.Bool { value: args.clear })
+    std.buf.push(mut values, match args.purpose { .Some(v) => std.json.Value.Str { value: v.clone() }, .None => std.json.Value.Null })
+    std.buf.push(mut values, match args.owner { .Some(v) => std.json.Value.Str { value: v.clone() }, .None => std.json.Value.Null })
+    std.buf.push(mut values, match args.next { .Some(v) => std.json.Value.Str { value: v.clone() }, .None => std.json.Value.Null })
+    std.buf.push(mut values, std.json.Value.Bool { value: out.json })
+    std.json.encode(std.json.Value.Object { keys, values })
+}
+
+priv fn location_names(location: Option<str>) -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+    let entries = raft.config.configuration()?
+    let names: Vec<str> = []
+    if location is .Some(only) {
+        names.push(only.clone())
+    } else {
+        for name in entries.keys_view() {
+            names.push(name.clone())
+        }
+    }
+    names
+}
+
+priv fn creation_location(args: raft.cli.NewArgs) -> (str, raft.core.LocationEntry) needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+    let location: Option<str> = args.location.clone()
+    if args.template is .Some(template) {
+        let slash = template.find("/") ?? std.u64.MAX
+        if slash == std.u64.MAX || slash + 1 >= template.len() {
+            fail .Operation { message: "Use --from LOCATION:BOX/SNAPSHOT" }
+        }
+        let handle_part = template[0..slash].clone()
+        let parsed = raft.transport.parse_handle(handle_part)?
+        if location is .Some(explicit) && explicit != parsed.location {
+            fail .Operation { message: "Snapshot templates must stay on their source host" }
+        }
+        location = Option.Some(parsed.location.clone())
+    }
+    let chosen = if location is .Some(value) {
+        value.clone()
+    } else {
+        let configured = raft.config.configured_defaults()?
+        let entries = raft.config.configuration()?
+        raft.config.default_location(configured, entries)?
+    }
+    let entry = raft.config.settings(chosen)?
+    (chosen, entry)
+}
+
+pub fn new(out: raft.output.Output, args: raft.cli.NewArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { raft.core.RaftError } {
+    let (location, entry) = creation_location(args)?
+    if entry.is_plugin() {
+        let _ = raft.core.box_note_from_fields(args.purpose, args.owner, args.next)?
+        let configured = raft.config.configured_defaults()?
+        let mut_args = args.clone()
+        if mut_args.ttl is .None {
+            mut_args.ttl = configured.ttl
+        }
+        if mut_args.template is .None {
+            if mut_args.cpu is .None { mut_args.cpu = configured.cpu.clone() }
+            if mut_args.memory is .None { mut_args.memory = configured.memory.clone() }
+            if mut_args.disk is .None { mut_args.disk = configured.disk.clone() }
+        }
+        if mut_args.disposable is .None {
+            mut_args.disposable = configured.disposable
+        }
+        let args_json = plugin_args_new(location, out, mut_args)
+        return raft.plugins.run(location, entry, "new", args_json, args.vm)?
+    }
+    let handle = raft.transport.new_out(out, args, Option.None)?
+    say(out, handle.text())
     0
 }
 
-pub fn stop(out: raft.output.Output, handle: str) -> u8 needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+pub fn stop(out: raft.output.Output, handle: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
+    let _ = out
     let box = raft.transport.parse_handle(handle)?
-    let _ = raft.transport.instance(box.location, box.name)?
-    fail .Operation { message: "stop is not implemented in the Wave 1A spine" }
+    let _ = raft.transport.instance_raw(box.location, box.name)?
+    raft.transport.stop_box(box.location, box.name)?
+    0
 }
 
-pub fn resume(out: raft.output.Output, args: raft.cli.ResumeArgs) -> u8 needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+pub fn resume(out: raft.output.Output, args: raft.cli.ResumeArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
+    let _ = out
     let box = raft.transport.parse_handle(args.handle)?
-    let _ = raft.transport.instance(box.location, box.name)?
-    fail .Operation { message: "resume is not implemented in the Wave 1A spine" }
+    let info = raft.transport.instance_raw(box.location, box.name)?
+    raft.transport.resume_box(box.location, box.name, args, info)?
+    0
 }
 
-pub fn extend(out: raft.output.Output, handle: str, ttl: u64) -> u8 needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+pub fn extend(out: raft.output.Output, handle: str, ttl: u64) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
+    let _ = out
     let box = raft.transport.parse_handle(handle)?
-    let _ = raft.transport.instance(box.location, box.name)?
-    let _ = raft.core.parse_ttl("$ttl")?
-    fail .Operation { message: "extend is not implemented in the Wave 1A spine" }
+    let _ = raft.transport.instance_raw(box.location, box.name)?
+    raft.transport.extend_box(box.location, box.name, ttl)?
+    0
 }
 
-pub fn destroy(out: raft.output.Output, handle: str) -> u8 needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+pub fn destroy(out: raft.output.Output, handle: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { raft.core.RaftError } {
     let box = raft.transport.parse_handle(handle)?
-    let _ = raft.transport.instance(box.location, box.name)?
-    fail .Operation { message: "destroy is not implemented in the Wave 1A spine" }
+    let _ = raft.transport.instance_raw(box.location, box.name)?
+    raft.transport.destroy_box(box.location, box.name)?
+    say(out, "Destroyed ${handle}")
+    0
 }
 
-pub fn fork(out: raft.output.Output, args: raft.cli.ForkArgs) -> u8 needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+pub fn fork(out: raft.output.Output, args: raft.cli.ForkArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { raft.core.RaftError } {
+    let _ = raft.core.box_note_from_fields(args.purpose, args.owner, args.next)?
     let box = raft.transport.parse_handle(args.handle)?
-    let _ = raft.transport.instance(box.location, box.name)?
-    fail .Operation { message: "fork is not implemented in the Wave 1A spine" }
+    let info = raft.transport.instance_raw(box.location, box.name)?
+    let _ = raft.transport.fork_box(out, args, info)?
+    0
 }
 
-pub fn snapshot(out: raft.output.Output, handle: str, name: str) -> u8 needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+pub fn snapshot(out: raft.output.Output, handle: str, name: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { raft.core.RaftError } {
     let box = raft.transport.parse_handle(handle)?
-    let _ = raft.transport.instance(box.location, box.name)?
-    if !raft.core.is_snapshot_name(name) {
-        fail .Usage { message: "Snapshot names must use letters, digits, underscores or hyphens, up to 64 characters" }
-    }
-    fail .Operation { message: "snapshot is not implemented in the Wave 1A spine" }
+    let info = raft.transport.instance_raw(box.location, box.name)?
+    let output = raft.transport.snapshot_box(box.location, box.name, name, info)?
+    say(out, output)
+    0
 }
 
-pub fn snapshots(out: raft.output.Output, handle: str) -> u8 needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+pub fn snapshots(out: raft.output.Output, handle: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { raft.core.RaftError } {
     let box = raft.transport.parse_handle(handle)?
-    let _ = raft.transport.instance(box.location, box.name)?
-    fail .Operation { message: "snapshots is not implemented in the Wave 1A spine" }
+    let _ = raft.transport.instance_raw(box.location, box.name)?
+    let output = raft.transport.snapshots_box(box.location, box.name)?
+    say(out, output)
+    0
 }
 
-pub fn snapshot_delete(out: raft.output.Output, handle: str, name: str) -> u8 needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+pub fn snapshot_delete(out: raft.output.Output, handle: str, name: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
+    let _ = out
     let box = raft.transport.parse_handle(handle)?
-    let _ = raft.transport.instance(box.location, box.name)?
-    if !raft.core.is_snapshot_name(name) {
-        fail .Usage { message: "Snapshot names must use letters, digits, underscores or hyphens, up to 64 characters" }
-    }
-    fail .Operation { message: "snapshot delete is not implemented in the Wave 1A spine" }
+    let _ = raft.transport.instance_raw(box.location, box.name)?
+    raft.transport.snapshot_delete_box(box.location, box.name, name)?
+    0
 }
 
-pub fn restore(out: raft.output.Output, handle: str, name: str) -> u8 needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+pub fn restore(out: raft.output.Output, handle: str, name: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
+    let _ = out
     let box = raft.transport.parse_handle(handle)?
-    let _ = raft.transport.instance(box.location, box.name)?
-    if !raft.core.is_snapshot_name(name) {
-        fail .Usage { message: "Snapshot names must use letters, digits, underscores or hyphens, up to 64 characters" }
-    }
-    fail .Operation { message: "restore is not implemented in the Wave 1A spine" }
+    let _ = raft.transport.instance_raw(box.location, box.name)?
+    raft.transport.restore_box(box.location, box.name, name)?
+    0
 }
 
-pub fn info(out: raft.output.Output, handle: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
+pub fn info(out: raft.output.Output, handle: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { raft.core.RaftError } {
     let box = raft.transport.parse_handle(handle)?
-    let _ = raft.transport.instance(box.location, box.name)?
-    let _ = raft.core.box_disk_from_root(raft.core.SHARED_POOL, "shared")
-    let _ = raft.transport.incus(box.location, ["list", box.name.clone(), "--fast", "--format", "json"], false)?
-    fail .Operation { message: "info is not implemented in the Wave 1A spine" }
-}
-
-pub fn usage(out: raft.output.Output, handle: str) -> u8 needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
-    let box = raft.transport.parse_handle(handle)?
-    let _ = raft.transport.instance(box.location, box.name)?
-    fail .Operation { message: "usage is not implemented in the Wave 1A spine" }
-}
-
-pub fn list(out: raft.output.Output, location: Option<str>) -> u8 needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
-    let entries = raft.config.configuration()?
-    let keys = entries.keys_view()
-    for i in 0..keys.len() {
-        let name = keys[i]
-        if location is .Some(only) && only != name {
-            continue
+    let raw = raft.transport.info_json(box.location, box.name)?
+    if out.json {
+        emit_data_json(out, raw)
+    } else {
+        let pretty = try {
+            std.json.format_pretty_with(raw, std.json.PrettyOptions { indent: 2, max_output: 0, escape_non_ascii: true })?
+        } catch {
+            std.json.Bad { .. } => raw.clone(),
         }
-        let entry = entries.lookup(name) ?? raft.core.LocationEntry {}
-        if entry.is_plugin() {
-            continue
-        }
-        let _ = raft.transport.inventory(name)?
+        say(out, pretty)
     }
-    fail .Operation { message: "list is not implemented in the Wave 1A spine" }
+    0
+}
+
+pub fn usage(out: raft.output.Output, handle: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { raft.core.RaftError } {
+    let box = raft.transport.parse_handle(handle)?
+    let info = raft.transport.instance_raw(box.location, box.name)?
+    let json = raft.transport.usage_json(box.location, box.name, info)?
+    emit_data_json(out, json)
+    0
+}
+
+pub fn list(out: raft.output.Output, location: Option<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { raft.core.RaftError } {
+    let names = location_names(location)?
+    let failed = false
+    for name in names {
+        try {
+            let entry = raft.config.settings(name)?
+            if entry.is_plugin() {
+                let result = raft.plugins.run(name, entry, "list", plugin_args_list(name, out), false)?
+                if result != 0 {
+                    if result == 130 || result == 143 {
+                        return result
+                    }
+                    fail .Operation { message: "${name}: plugin inspection failed with status ${result}" }
+                }
+                continue
+            }
+            let (_, rows) = raft.transport.host_inventory(name)?
+            for row in rows {
+                let note_json = match row.note {
+                    .Some(note) => std.json.encode(note),
+                    .None => "null",
+                }
+                let record = "{\"box\":${raft.output.json_quote("${name}:${row.box}")},\"state\":${raft.output.json_quote(row.state)},\"stopAt\":${raft.output.json_quote(row.stop_at)},\"deleteAt\":${raft.output.json_quote(row.delete_at)},\"disk\":${raft.output.json_quote(row.disk)},\"note\":${note_json}}"
+                emit_data_json(out, record)
+            }
+        } catch {
+            e => {
+                failed = true
+                report_location_error(out, name, raft.core.RaftError.message(e))
+            }
+        }
+    }
+    if failed { 1 } else { 0 }
 }
 
 @derive(Copy)
@@ -121,116 +413,597 @@ pub struct CapacityFlags {
     pub disk: bool = false
 }
 
-pub fn capacity(out: raft.output.Output, location: Option<str>, flags: CapacityFlags) -> u8 needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
-    let _ = flags.json
-    let _ = flags.disk
-    let _ = raft.core.format_gib(raft.core.GIB)
-    let _ = raft.core.format_one_decimal(1.0)
-    let entries = raft.config.configuration()?
-    let keys = entries.keys_view()
-    for i in 0..keys.len() {
-        let name = keys[i]
-        if location is .Some(only) && only != name {
-            continue
+pub fn capacity(out: raft.output.Output, location: Option<str>, flags: CapacityFlags) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { raft.core.RaftError } {
+    let names = location_names(location)?
+    let failed = false
+    for name in names {
+        try {
+            let entry = raft.config.settings(name)?
+            if entry.is_plugin() {
+                let result = raft.plugins.run(name, entry, "capacity", plugin_args_capacity(name, out, flags), false)?
+                if result != 0 {
+                    if result == 130 || result == 143 {
+                        return result
+                    }
+                    fail .Operation { message: "${name}: plugin inspection failed with status ${result}" }
+                }
+                continue
+            }
+            let report = raft.transport.host_capacity(name, flags.disk)?
+            if flags.json || out.json {
+                emit_data_json(out, report)
+            } else {
+                raft.transport.print_capacity(out, report)?
+            }
+        } catch {
+            e => {
+                failed = true
+                report_location_error(out, name, raft.core.RaftError.message(e))
+            }
         }
-        let _ = raft.transport.capacity(name, flags.disk)?
     }
-    fail .Operation { message: "capacity is not implemented in the Wave 1A spine" }
+    if failed { 1 } else { 0 }
 }
 
-pub fn doctor(out: raft.output.Output, location: Option<str>) -> u8 needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
-    let entries = raft.config.configuration()?
-    let keys = entries.keys_view()
-    for i in 0..keys.len() {
-        let name = keys[i]
-        if location is .Some(only) && only != name {
-            continue
+pub fn doctor(out: raft.output.Output, location: Option<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { raft.core.RaftError } {
+    let names = location_names(location)?
+    let failed = false
+    for name in names {
+        try {
+            let entry = raft.config.settings(name)?
+            if entry.is_plugin() {
+                let result = raft.plugins.run(name, entry, "doctor", plugin_args_doctor(name, out), false)?
+                if result != 0 {
+                    if result == 130 || result == 143 {
+                        return result
+                    }
+                    fail .Operation { message: "${name}: plugin inspection failed with status ${result}" }
+                }
+                continue
+            }
+            let report = raft.transport.doctor(name)?
+            if out.json {
+                let keys = std.buf.new<str>()
+                std.buf.push(mut keys, "location")
+                std.buf.push(mut keys, "report")
+                let values = std.buf.new<std.json.Value>()
+                std.buf.push(mut values, std.json.Value.Str { value: name.clone() })
+                std.buf.push(mut values, std.json.Value.Str { value: report.clone() })
+                emit_data(out, std.json.Value.Object { keys, values })
+            } else {
+                say_raw(out, "${name}: ${report}")
+            }
+        } catch {
+            e => {
+                failed = true
+                report_location_error(out, name, raft.core.RaftError.message(e))
+            }
         }
-        let _ = raft.transport.doctor(name)?
     }
-    fail .Operation { message: "doctor is not implemented in the Wave 1A spine" }
+    if failed { 1 } else { 0 }
 }
 
-pub fn gc(out: raft.output.Output, location: Option<str>) -> u8 needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
-    let entries = raft.config.configuration()?
-    let keys = entries.keys_view()
-    for i in 0..keys.len() {
-        let name = keys[i]
-        if location is .Some(only) && only != name {
+pub fn gc(out: raft.output.Output, location: Option<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { raft.core.RaftError } {
+    let names = location_names(location)?
+    for name in names {
+        let entry = raft.config.settings(name)?
+        if entry.is_plugin() {
+            let result = raft.plugins.run(name, entry, "gc", plugin_args_gc(name, out), false)?
+            if result != 0 {
+                return result
+            }
             continue
         }
-        let _ = raft.transport.inventory(name)?
+        let output = raft.transport.gc(name)?
+        say_raw(out, output)
     }
-    fail .Operation { message: "gc is not implemented in the Wave 1A spine" }
+    0
 }
 
-pub fn prune(out: raft.output.Output, location: Option<str>, older_than: i64, yes: bool) -> u8 needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
-    let _ = older_than
-    let _ = yes
-    let _ = raft.core.delete_at("Stopped", "0", raft.core.HostPolicy {})
-    let entries = raft.config.configuration()?
-    let keys = entries.keys_view()
-    for i in 0..keys.len() {
-        let name = keys[i]
-        if location is .Some(only) && only != name {
+pub fn prune(out: raft.output.Output, location: Option<str>, older_than: i64, yes: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { raft.core.RaftError } {
+    if older_than < 1 {
+        fail .Operation { message: "Retention must be at least one day" }
+    }
+    let names = location_names(location)?
+    for name in names {
+        let entry = raft.config.settings(name)?
+        if entry.is_plugin() {
+            let result = raft.plugins.run(name, entry, "prune", plugin_args_prune(name, out, older_than, yes), false)?
+            if result != 0 {
+                return result
+            }
             continue
         }
-        let _ = raft.transport.inventory(name)?
+        let output = raft.transport.prune(name, older_than, yes)?
+        for line in output.split("\n") {
+            let trimmed = line.trim()
+            if trimmed.is_empty() { continue }
+            let record = try {
+                std.json.Value.parse(trimmed)?
+            } catch {
+                std.json.Bad { .. } => fail .Operation { message: "Malformed prune record" },
+            }
+            match record {
+                .Object { keys, values } => {
+                    for i in 0..std.buf.len(keys) {
+                        if std.buf.get(keys, i) == "box" {
+                            let old = std.buf.get(values, i)
+                            let old_text = match old { .Str { value } => value.clone(), _ => "" }
+                            std.buf.set(mut values, i, std.json.Value.Str { value: "${name}:${old_text}" })
+                        }
+                    }
+                    emit_data_json(out, std.json.encode(std.json.Value.Object { keys, values }))
+                }
+                _ => fail .Operation { message: "Malformed prune record" },
+            }
+        }
     }
-    fail .Operation { message: "prune is not implemented in the Wave 1A spine" }
+    0
 }
 
-pub fn exec(out: raft.output.Output, args: raft.cli.ExecArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
+pub fn exec(out: raft.output.Output, args: raft.cli.ExecArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { raft.core.RaftError } {
     let box = raft.transport.parse_handle(args.handle)?
-    let _ = raft.transport.instance(box.location, box.name)?
-    if args.command.len() == 0 {
-        fail .Usage { message: "exec needs a command after --" }
+    let _ = raft.transport.instance_raw(box.location, box.name)?
+    let payload: Vec<str> = []
+    if args.command.len() > 0 && args.command[0] == "--" {
+        for i in 1..args.command.len() {
+            payload.push(args.command[i].clone())
+        }
+    } else {
+        for item in args.command {
+            payload.push(item.clone())
+        }
+    }
+    if payload.len() == 0 {
+        fail .Usage { message: "exec requires COMMAND [ARG ...]" }
     }
     if args.detach {
-        fail .Operation { message: "detached exec is not implemented in the Wave 1A spine" }
+        let job = "rfcmd-${raft.transport.random_hex(32)}"
+        let source = raft.jobs.JOBS_SCRIPT.clone()
+        let payload_json = std.json.encode(payload)
+        let output = raft.transport.transaction(box.location, "exec python3 -c \"$$1\" start \"$$2\" \"$$3\" \"$$4\" \"$$1\"", [source, box.name, job, payload_json])?
+        say(out, output.trim().clone())
+        return 0
     }
-    let result = raft.transport.execute(box.location, box.name, args.command, raft.host.RunOptions.inherit())?
+    if out.json {
+        let result = raft.transport.execute(box.location, box.name, payload, raft.host.RunOptions.capture())?
+        let _ = try { raft.output.stdout_bytes(out, result.stdout)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { raft.output.stderr_bytes(out, result.stderr)?; true } catch { std.sys.IoError { .. } => false }
+        return result.code
+    }
+    let result = raft.transport.execute(box.location, box.name, payload, raft.host.RunOptions.inherit())?
     result.code
 }
 
-pub fn ssh(out: raft.output.Output, handle: str) -> u8 needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+pub fn ssh(out: raft.output.Output, handle: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
+    if out.json {
+        fail .Operation { message: "JSON mode does not support interactive shells or foreground tunnels" }
+    }
     let box = raft.transport.parse_handle(handle)?
-    let _ = raft.transport.instance(box.location, box.name)?
-    fail .Operation { message: "ssh is not implemented in the Wave 1A spine" }
+    let _ = raft.transport.instance_raw(box.location, box.name)?
+    let command: Vec<str> = ["exec", box.name.clone(), "--cwd", "/workspace", "--", "/bin/bash", "-l"]
+    let opts = raft.host.RunOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, tty: true }
+    let result = raft.transport.remote(box.location, command, opts, false)?
+    result.code
 }
 
-pub fn forward(out: raft.output.Output, args: raft.cli.ForwardArgs) -> u8 needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+pub fn forward(out: raft.output.Output, args: raft.cli.ForwardArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { raft.core.RaftError } {
+    if out.json {
+        fail .Operation { message: "JSON mode does not support interactive shells or foreground tunnels" }
+    }
     let box = raft.transport.parse_handle(args.handle)?
-    raft.transport.forward(box.location, box.name, args.remote, args.local)?
+    let _ = raft.transport.instance_raw(box.location, box.name)?
+    raft.transport.forward_out(out, box.location, box.name, args.remote, args.local)?
 }
 
-pub fn desktop(out: raft.output.Output, args: raft.cli.DesktopArgs) -> u8 needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+pub fn desktop(out: raft.output.Output, args: raft.cli.DesktopArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { raft.core.RaftError } {
+    if out.json {
+        fail .Operation { message: "JSON mode does not support interactive shells or foreground tunnels" }
+    }
     let box = raft.transport.parse_handle(args.handle)?
-    let _ = raft.transport.instance(box.location, box.name)?
-    fail .Operation { message: "desktop is not implemented in the Wave 1A spine" }
+    let _ = raft.transport.instance_raw(box.location, box.name)?
+    raft.transport.desktop_out(out, box.location, box.name, args.local, args.backend)?
 }
 
-pub fn backup(out: raft.output.Output, handle: str, destination: str) -> u8 needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+pub fn backup(out: raft.output.Output, handle: str, destination: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { raft.core.RaftError } {
     let box = raft.transport.parse_handle(handle)?
+    let _ = raft.transport.instance_raw(box.location, box.name)?
     let args = raft.cli.TransferArgs { handle: handle.clone(), source: handle.clone(), destination: destination.clone(), recursive: true }
-    raft.transport.backup(args, box.location, box.name)?
+    raft.transport.backup_out(out, args, box.location, box.name)?
     0
 }
 
-pub fn recover(out: raft.output.Output, args: raft.cli.RecoverArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { raft.core.RaftError } {
-    let handle = raft.transport.recover(args)?
-    let _ = try {
-        raft.output.print_line(out, handle.text())?
-        true
+pub fn recover(out: raft.output.Output, args: raft.cli.RecoverArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { raft.core.RaftError } {
+    let (location, entry) = creation_location(raft.cli.NewArgs { location: Option.Some(args.location.clone()), template: Option.None })?
+    if entry.is_plugin() {
+        let _ = raft.core.box_note_from_fields(args.purpose, args.owner, args.next)?
+        let args_json = plugin_args_recover(location, out, args)
+        return raft.plugins.run(location, entry, "recover", args_json, false)?
+    }
+    let _ = raft.transport.recover_out(out, args)?
+    0
+}
+
+pub fn host(out: raft.output.Output, args: raft.cli.HostArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { raft.core.RaftError } {
+    match args.action {
+        .Add { .. } => raft.transport.host_add_out(out, args)?,
+        .VmImage { .. } => raft.transport.host_vm_image_out(out, args)?,
+    }
+}
+
+priv fn lc_write(dir: str, name: str, text: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(dir, name)
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+    path
+}
+
+priv fn lc_config(home: str, entries_json: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.join(home, ".config/raft")
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.write(std.path.join(dir, "incus.json"), std.bytes.of_str(entries_json))?
+}
+
+priv fn lc_fixture_named(dir: str, name: str, body: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = r#"#!/bin/sh
+dir=$(dirname "$0")
+if [ "$1" = "scp" ]; then
+  printf 'scp %s %s\n' "$2" "$3" >> "$dir/calls.log"
+  exit 0
+fi
+printf '%s\n' "$1" >> "$dir/calls.log"
+"#
+    text.push(body)
+    lc_write(dir, name, text)?
+}
+
+priv fn lc_fixture(dir: str, body: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    lc_fixture_named(dir, "fake-ssh.sh", body)?
+}
+
+priv fn lc_calls(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let path = std.path.join(dir, "calls.log")
+    let exists = try {
+        std.sys.Fs.exists(path)?
     } catch {
         std.sys.IoError { .. } => false,
     }
-    0
+    if !exists { return "" }
+    std.sys.Fs.read_text(path)?
 }
 
-pub fn host(out: raft.output.Output, args: raft.cli.HostArgs) -> u8 fails { raft.core.RaftError } {
-    match args.action {
-        .Add { .. } => raft.transport.host_add(args)?,
-        .VmImage { .. } => raft.transport.host_vm_image(args)?,
+priv fn lc_box(name: str, status: str, kind: str) -> str {
+    "{\"name\":${raft.output.json_quote(name)},\"status\":${raft.output.json_quote(status)},\"type\":${raft.output.json_quote(kind)},\"config\":{\"user.raft\":\"true\",\"user.raft.note\":\"{\\\"purpose\\\":\\\"test\\\",\\\"owner\\\":\\\"me\\\"}\",\"user.raft.expires\":\"123\",\"user.raft.stopped-at\":\"1000\",\"user.raft.disposable\":\"false\",\"volatile.eth0.hwaddr\":\"00:16:3e:aa:bb:cc\"},\"expanded_config\":{\"limits.cpu\":\"2\",\"limits.memory\":\"4GiB\",\"limits.cpu.allowance\":\"\"},\"expanded_devices\":{\"root\":{\"pool\":\"raft-data\",\"size\":\"\"}}}"
+}
+
+priv fn lc_fixture_body(box: str, resources: str, usage: str) -> str {
+    let body = r#"case "$1" in
+  *"sh -c 'set -eu"*)
+    case "$1" in
+      *"snapshot create"*) printf 'snapshot output\n' ;;
+      *"snapshot restore"*) printf 'restored\n' ;;
+      *"incus --project raft copy"*) printf 'copied\n' ;;
+      *"incus --project raft init"*) printf 'created\n' ;;
+      *"incus project set raft"*) printf '\n' ;;
+      *"expire-worker"*) printf '{"box":"rf-0123456789abcdef","action":"deleted"}\n' ;;
+      *) printf 'ok\n' ;;
+    esac ;;
+  *"kernel="*) printf 'kernel=Linux\nos=ubuntu\nversion=24.04\narch=amd64\ncpus=4\nmemory=8388608\ndisk=104857600\nsudo=yes\npython3=yes\ndeployed=no\n' ;;
+  *"subprocess.check_output"*) printf '[{"name":"raft","config":{}}]' ;;
+  *"projects = json.loads"*) printf '{"policy":{"user.raft.delete-stopped-after":"48"},"boxes":[%s]}' '$BOX' ;;
+  *"incus --project raft list"*) if [ -f "$dir/deleted" ]; then printf '[]'; else printf '[%s]' '$BOX'; fi ;;
+  *"incus --project raft info"*) printf 'info output\n' ;;
+  *"incus --project raft delete"*) touch "$dir/deleted"; printf 'deleted\n' ;;
+  *"incus --project raft exec"*) printf '{"memoryFilesystems":[],"workspaceMount":null}\n' ;;
+  *"worker_check"*) printf 'doctor report\n' ;;
+  *"/usr/local/lib/raft/expire"*) printf 'gc output\n' ;;
+  *"boxUsage"*) printf '%s\n%s\n' '$RESOURCES' '$BOXES' ;;
+  *"BUDGET ="*) printf '[]' ;;
+  *"mktemp /tmp/raft-recovery"*) printf '/tmp/bad\n' ;;
+  *) printf 'ok\n' ;;
+esac
+"#
+    body.replace("$$BOXES", "[${box}]").replace("$$BOX", box).replace("$$RESOURCES", resources).replace("$$USAGE", usage)
+}
+
+test "lifecycle new stop resume extend destroy" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, raft.transport.FakeSsh, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        let t = std.test.TempDir.with_prefix("raft-lc-basic")?
+        defer t.close_quiet()
+        let home = t.path()
+        std.sys.Env.Test.set("HOME", home)
+        let box = lc_box("rf-0123456789abcdef", "Stopped", "container")
+        let resources = "{\"cpus\":8,\"loadAverage\":[],\"busyCpus\":0.0,\"memoryTotalBytes\":17179869184,\"memoryAvailableBytes\":15032385536,\"hostDiskFreeBytes\":42949672960,\"sharedPool\":{\"totalBytes\":64424509440,\"freeBytes\":32212254720},\"boxDiskPool\":null,\"boxUsage\":{}}"
+        let ssh = lc_fixture(home, lc_fixture_body(box, resources, "[]"))?
+        lc_config(home, "{\"lab\":{\"ssh\":${raft.output.json_quote(ssh)},\"image\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}}")?
+        let out = raft.output.Output { json: false }
+        let created = raft.lifecycle.new(out, raft.cli.NewArgs { location: .Some("lab"), purpose: .Some("test"), owner: .Some("me") })?
+        assert created == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.starts_with("lab:rf-")
+        let name = "rf-0123456789abcdef"
+        assert raft.lifecycle.stop(out, "lab:${name}")? == 0
+        assert raft.lifecycle.resume(out, raft.cli.ResumeArgs { handle: "lab:${name}", ttl: 600, cpu: .Some("2"), memory: .Some("4GiB"), allow_low_disk: false })? == 0
+        assert raft.lifecycle.extend(out, "lab:${name}", 600)? == 0
+        assert raft.lifecycle.destroy(out, "lab:${name}")? == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Destroyed lab:${name}\n")
+        let calls = lc_calls(home)?
+        assert calls.contains("incus --project raft init")
+        assert calls.contains("user.raft.disposable")
+        assert calls.contains("Stop the source box before resume")
+        assert calls.contains("Extend requires a running box")
+        assert calls.contains("incus --project raft delete ${name} --force")
+    }
+}
+
+test "lifecycle snapshot info and usage handlers" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, raft.transport.FakeSsh, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        let t = std.test.TempDir.with_prefix("raft-lc-snap")?
+        defer t.close_quiet()
+        let home = t.path()
+        std.sys.Env.Test.set("HOME", home)
+        let box = lc_box("rf-0123456789abcdef", "Stopped", "container")
+        let resources = "{\"cpus\":8,\"loadAverage\":[],\"busyCpus\":0.0,\"memoryTotalBytes\":17179869184,\"memoryAvailableBytes\":15032385536,\"hostDiskFreeBytes\":42949672960,\"sharedPool\":{\"totalBytes\":64424509440,\"freeBytes\":32212254720},\"boxDiskPool\":null,\"boxUsage\":{}}"
+        let ssh = lc_fixture(home, lc_fixture_body(box, resources, "[]"))?
+        lc_config(home, "{\"lab\":{\"ssh\":${raft.output.json_quote(ssh)},\"image\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}}")?
+        let out = raft.output.Output { json: false }
+        let name = "rf-0123456789abcdef"
+        assert raft.lifecycle.snapshot(out, "lab:${name}", "snap1")? == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("snapshot output\n")
+        assert raft.lifecycle.snapshots(out, "lab:${name}")? == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("info output\n")
+        assert raft.lifecycle.snapshot_delete(out, "lab:${name}", "snap1")? == 0
+        assert raft.lifecycle.restore(out, "lab:${name}", "snap1")? == 0
+        assert raft.lifecycle.info(out, "lab:${name}")? == 0
+        let info_text = std.sys.Stdio.Capture.stdout_text()?
+        assert info_text.contains("\"name\": \"rf-0123456789abcdef\"")
+        assert raft.lifecycle.usage(out, "lab:${name}")? == 0
+        let usage_text = std.sys.Stdio.Capture.stdout_text()?
+        assert usage_text.contains("\"filesystemScope\":\"shared Raft pool, not per-box usage\"")
+        let json_out = raft.output.Output { json: true }
+        assert raft.lifecycle.info(json_out, "lab:${name}")? == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("{\"type\":\"data\",\"value\":{\"name\":\"rf-0123456789abcdef\"")
+        let calls = lc_calls(home)?
+        assert calls.contains("snapshot create") && calls.contains("snapshot delete") && calls.contains("snapshot restore")
+        assert calls.contains("incus --project raft info ${name}")
+        assert calls.contains("incus --project raft exec ${name} --cwd /workspace -- python3 -c")
+    }
+}
+
+test "lifecycle list capacity doctor gc prune" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, raft.transport.FakeSsh, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        let t = std.test.TempDir.with_prefix("raft-lc-inspect")?
+        defer t.close_quiet()
+        let home = t.path()
+        std.sys.Env.Test.set("HOME", home)
+        let box = lc_box("rf-0123456789abcdef", "Stopped", "container")
+        let resources = "{\"cpus\":8,\"loadAverage\":[0.5,0.25,0.1],\"busyCpus\":2.0,\"memoryTotalBytes\":17179869184,\"memoryAvailableBytes\":15032385536,\"hostDiskFreeBytes\":42949672960,\"sharedPool\":{\"totalBytes\":64424509440,\"freeBytes\":32212254720},\"boxDiskPool\":null,\"boxUsage\":{}}"
+        let ssh = lc_fixture(home, lc_fixture_body(box, resources, "[]"))?
+        let bad_ssh = lc_fixture_named(home, "bad-ssh.sh", "printf 'bad host\\n' >&2\nexit 1\n")?
+        lc_config(home, "{\"lab\":{\"ssh\":${raft.output.json_quote(ssh)},\"image\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"bad\":{\"ssh\":${raft.output.json_quote(bad_ssh)},\"image\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}}")?
+        let out = raft.output.Output { json: false }
+        assert raft.lifecycle.list(out, .Some("lab"))? == 0
+        let listed = std.sys.Stdio.Capture.stdout_text()?
+        assert listed.contains("\"box\":\"lab:rf-0123456789abcdef\"")
+        assert listed.contains("\"state\":\"Stopped\"")
+        assert listed.contains("\"stopAt\":\"123\"")
+        assert listed.contains("\"deleteAt\":\"173800\"")
+        assert listed.contains("\"disk\":\"shared\"")
+        assert listed.contains("\"note\":{\"purpose\":\"test\",\"owner\":\"me\"}")
+        assert raft.lifecycle.list(out, .None)? == 1
+        let listed_all = std.sys.Stdio.Capture.stdout_text()?
+        assert listed_all.contains("\"location\":\"bad\",\"error\":\"bad: bad host\"")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("bad: bad: bad host\n")
+        let json_out = raft.output.Output { json: true }
+        assert raft.lifecycle.list(json_out, .None)? == 1
+        let listed_json = std.sys.Stdio.Capture.stdout_text()?
+        assert listed_json.contains("{\"type\":\"data\",\"value\":{\"box\":\"lab:rf-0123456789abcdef\"")
+        assert listed_json.contains("{\"type\":\"data\",\"value\":{\"location\":\"bad\",\"error\":\"bad: bad host\"}}")
+        assert listed_json.contains("{\"type\":\"error\",\"code\":\"operation\",\"message\":\"bad: bad: bad host\"}")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+
+        assert raft.lifecycle.capacity(out, .Some("lab"), CapacityFlags { json: false, disk: false })? == 0
+        let capacity_text = std.sys.Stdio.Capture.stdout_text()?
+        assert capacity_text.starts_with("Advisory estimate only")
+        assert capacity_text.contains("lab: 8 CPUs, 16.0 GiB RAM (14.0 GiB available)\n")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert raft.lifecycle.capacity(out, .Some("lab"), CapacityFlags { json: true, disk: false })? == 0
+        let capacity_json = std.sys.Stdio.Capture.stdout_text()?
+        assert capacity_json.contains("\"location\":\"lab\"") && capacity_json.contains("\"activeBoxes\":0")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert raft.lifecycle.capacity(json_out, .Some("lab"), CapacityFlags { json: false, disk: false })? == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("{\"type\":\"data\",\"value\":{\"location\":\"lab\"")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert raft.lifecycle.capacity(out, .None, CapacityFlags { json: false, disk: false })? == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("bad: bad: bad host\n")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+
+        assert raft.lifecycle.doctor(out, .Some("lab"))? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "lab: doctor report\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        assert raft.lifecycle.doctor(json_out, .Some("lab"))? == 0
+        let doctor_json = std.sys.Stdio.Capture.stdout_text()?
+        assert doctor_json.contains("{\"type\":\"data\",\"value\":{\"location\":\"lab\",\"report\":\"doctor report\\n\"}}")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert raft.lifecycle.doctor(out, .None)? == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("bad: bad: bad host\n")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+
+        assert raft.lifecycle.gc(out, .Some("lab"))? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "gc output\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        assert raft.lifecycle.gc(json_out, .Some("lab"))? == 0
+        let gc_json = std.sys.Stdio.Capture.stdout_text()?
+        assert gc_json.contains("{\"type\":\"stdout\",\"encoding\":\"base64\"")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert raft.lifecycle.prune(out, .Some("lab"), 30, true)? == 0
+        let pruned = std.sys.Stdio.Capture.stdout_text()?
+        assert pruned.contains("\"box\":\"lab:rf-0123456789abcdef\"")
+        assert pruned.contains("\"action\":\"deleted\"")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert raft.lifecycle.prune(json_out, .Some("lab"), 30, false)? == 0
+        let pruned_json = std.sys.Stdio.Capture.stdout_text()?
+        assert pruned_json.contains("{\"type\":\"data\",\"value\":{\"box\":\"lab:rf-0123456789abcdef\"")
+        let calls = lc_calls(home)?
+        assert calls.contains("--prune-days 30 --yes") && calls.contains("--prune-days 30")
+        let bad_retention = try {
+            let _ = raft.lifecycle.prune(out, .Some("lab"), 0, true)?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message == "Retention must be at least one day",
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert bad_retention
+    }
+}
+
+test "lifecycle exec and interactive rejections" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, raft.transport.FakeSsh, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        let t = std.test.TempDir.with_prefix("raft-lc-exec")?
+        defer t.close_quiet()
+        let home = t.path()
+        std.sys.Env.Test.set("HOME", home)
+        let box = lc_box("rf-0123456789abcdef", "Running", "container")
+        let body = r#"case "$1" in
+  *"sh -c 'set -eu"*) printf 'job started\n' ;;
+  *"subprocess.check_output"*) printf '[{"name":"raft","config":{}}]' ;;
+  *"incus --project raft list"*) printf '[%s]' '$BOX' ;;
+  *"incus --project raft exec"*) printf 'out\n'; printf 'err\n' >&2; exit 3 ;;
+  *"mktemp /tmp/raft-recovery"*) printf '/tmp/bad\n' ;;
+  *) printf 'ok\n' ;;
+esac
+"#
+        let ssh = lc_fixture(home, body.replace("$$BOX", box))?
+        lc_config(home, "{\"lab\":{\"ssh\":${raft.output.json_quote(ssh)},\"image\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}}")?
+        let out = raft.output.Output { json: false }
+        let json_out = raft.output.Output { json: true }
+        let handle = "lab:rf-0123456789abcdef"
+        assert raft.lifecycle.exec(json_out, raft.cli.ExecArgs { handle: handle.clone(), detach: false, command: ["--", "echo", "hi"] })? == 3
+        let exec_json = std.sys.Stdio.Capture.stdout_text()?
+        assert exec_json.contains("{\"type\":\"stdout\",\"encoding\":\"base64\",\"data\":\"b3V0Cg==\"}")
+        assert exec_json.contains("{\"type\":\"stderr\",\"encoding\":\"base64\",\"data\":\"ZXJyCg==\"}")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert raft.lifecycle.exec(out, raft.cli.ExecArgs { handle: handle.clone(), detach: true, command: ["sleep", "1"] })? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "job started\n"
+        let calls = lc_calls(home)?
+        assert calls.contains("rfcmd-") && calls.contains("start") && calls.contains("[\"sleep\",\"1\"]")
+        let empty = try {
+            let _ = raft.lifecycle.exec(out, raft.cli.ExecArgs { handle: handle.clone(), detach: false, command: [] })?
+            false
+        } catch {
+            raft.core.RaftError.Usage { message } => message == "exec requires COMMAND [ARG ...]",
+            raft.core.RaftError.Operation { .. } => false,
+        }
+        assert empty
+        let json_rejected = try {
+            let _ = raft.lifecycle.ssh(json_out, handle)?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message == "JSON mode does not support interactive shells or foreground tunnels",
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert json_rejected
+        let forward_rejected = try {
+            let _ = raft.lifecycle.forward(json_out, raft.cli.ForwardArgs { handle: handle.clone(), remote: 8080, local: 8080 })?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message == "JSON mode does not support interactive shells or foreground tunnels",
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert forward_rejected
+        let desktop_rejected = try {
+            let _ = raft.lifecycle.desktop(json_out, raft.cli.DesktopArgs { handle: handle.clone(), local: 6080, backend: "voxl" })?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message == "JSON mode does not support interactive shells or foreground tunnels",
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert desktop_rejected
+        let port_error = try {
+            let _ = raft.lifecycle.forward(out, raft.cli.ForwardArgs { handle: handle.clone(), remote: 0, local: 8080 })?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message == "Ports must be between 1 and 65535",
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert port_error
+        let desktop_port = try {
+            let _ = raft.lifecycle.desktop(out, raft.cli.DesktopArgs { handle: handle.clone(), local: 0, backend: "voxl" })?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message == "Ports must be between 1 and 65535",
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert desktop_port
+        let existing = std.path.join(home, "backup.tar.gz")
+        std.sys.Fs.write(existing, std.bytes.of_str("x"))?
+        let backup_error = try {
+            let _ = raft.lifecycle.backup(out, handle, existing)?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message == "Backup destination already exists; choose a new path",
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert backup_error
+        let recover_error = try {
+            let _ = raft.lifecycle.recover(out, raft.cli.RecoverArgs { source: existing.clone(), location: "lab" })?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message == "Host returned an invalid recovery staging path",
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert recover_error
+    }
+}
+
+test "lifecycle host handler and creation location" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, raft.transport.FakeSsh, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        let t = std.test.TempDir.with_prefix("raft-lc-host")?
+        defer t.close_quiet()
+        let home = t.path()
+        std.sys.Env.Test.set("HOME", home)
+        let box = lc_box("rf-0123456789abcdef", "Stopped", "container")
+        let resources = "{\"cpus\":8,\"loadAverage\":[],\"busyCpus\":0.0,\"memoryTotalBytes\":17179869184,\"memoryAvailableBytes\":15032385536,\"hostDiskFreeBytes\":42949672960,\"sharedPool\":{\"totalBytes\":64424509440,\"freeBytes\":32212254720},\"boxDiskPool\":null,\"boxUsage\":{}}"
+        let ssh = lc_fixture(home, lc_fixture_body(box, resources, "[]"))?
+        lc_config(home, "{\"lab\":{\"ssh\":${raft.output.json_quote(ssh)},\"image\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"other\":{\"ssh\":${raft.output.json_quote(ssh)},\"image\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}}")?
+        let defaults_dir = std.path.join(home, ".config/raft")
+        std.sys.Fs.make_dir_all(defaults_dir)?
+        std.sys.Fs.write(std.path.join(defaults_dir, "config.json"), std.bytes.of_str("{\"defaults\":{\"location\":\"lab\"}}"))?
+        let out = raft.output.Output { json: false }
+        assert raft.lifecycle.new(out, raft.cli.NewArgs {})? == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.starts_with("lab:rf-")
+        let mismatch = try {
+            let _ = raft.lifecycle.new(out, raft.cli.NewArgs { location: .Some("other"), template: .Some("lab:rf-0123456789abcdef/snap1") })?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message == "Snapshot templates must stay on their source host",
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert mismatch
+        let bad_template = try {
+            let _ = raft.lifecycle.new(out, raft.cli.NewArgs { template: .Some("lab:rf-0123456789abcdef") })?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message == "Use --from LOCATION:BOX/SNAPSHOT",
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert bad_template
+        let host_args = raft.cli.HostArgs { action: raft.cli.HostAction.Add { location: "newhost", ssh: ssh.clone(), image_release: "v0.14.0", image_archive: .None, build: false, dry_run: true, yes: false, disk_pool: .None } }
+        assert raft.lifecycle.host(out, host_args)? == 0
+        let host_out = std.sys.Stdio.Capture.stdout_text()?
+        assert host_out.contains("Plan for newhost") && host_out.contains("Dry run: nothing was changed\n")
+        let bad_host = raft.cli.HostArgs { action: raft.cli.HostAction.Add { location: "bad name", ssh: ssh.clone(), image_release: "v0.14.0", image_archive: .None, build: false, dry_run: true, yes: false, disk_pool: .None } }
+        let bad_host_error = try {
+            let _ = raft.lifecycle.host(out, bad_host)?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message == "Location names must use letters, digits, underscores or hyphens",
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert bad_host_error
     }
 }
