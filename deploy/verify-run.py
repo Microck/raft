@@ -21,10 +21,12 @@ import uuid
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
+CLI = [os.environ["RAFT_CLI"]] if os.environ.get("RAFT_CLI") else [sys.executable, str(ROOT / "raft.py")]
 sys.path.insert(0, str(ROOT))
-import raft  # noqa: E402
-import raft_files  # noqa: E402
-import raft_run  # noqa: E402
+if not os.environ.get("RAFT_CLI"):
+    import raft  # noqa: E402
+    import raft_files  # noqa: E402
+    import raft_run  # noqa: E402
 
 
 class Transport:
@@ -403,18 +405,130 @@ else:
             self.assertFalse((markers / ("e" * 32)).exists())
 
 
+def inventory(location):
+    result = subprocess.run(
+        [*CLI, "list", "--location", location],
+        env={**os.environ, "RAFT_NO_UPDATE_CHECK": "1"},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+
+
+def location_entry(location):
+    config = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "raft/incus.json"
+    return json.loads(config.read_text())[location]
+
+
+def blood_cli_checks():
+    """Exercise the compiled CLI's plugin run path without a host."""
+    with tempfile.TemporaryDirectory(prefix="raft-run-blood-") as directory:
+        root = Path(directory)
+        home = root / "home"
+        provider = root / "provider.py"
+        provider.write_text(
+            "import json, os, subprocess, sys\n"
+            "action = sys.argv[1]\n"
+            "request = json.loads(os.environ['RAFT_PLUGIN_REQUEST'])\n"
+            "if action == 'describe':\n"
+            "    print(json.dumps({'protocol': 1, 'commands': ['run']}))\n"
+            "    sys.exit(0)\n"
+            "if action == 'run':\n"
+            "    command = request['args']['command']\n"
+            "    if command and command[0] == '--':\n"
+            "        command = command[1:]\n"
+            "    sys.exit(subprocess.run(command).returncode)\n"
+            "sys.exit(1)\n"
+        )
+        env = {
+            **os.environ,
+            "HOME": str(home),
+            "PATH": "/usr/bin:/bin",
+            "RAFT_NO_UPDATE_CHECK": "1",
+        }
+        subprocess.run(
+            [*CLI, "plugin", "add", "lab", "--", sys.executable, str(provider)],
+            env=env,
+            capture_output=True,
+            check=True,
+        )
+        result = subprocess.run(
+            [*CLI, "run", "--location", "lab", "--timeout", "5", "--", "echo", "hello"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        assert result.returncode == 0 and result.stdout == "hello\n", result
+        result = subprocess.run(
+            [
+                *CLI,
+                "run",
+                "--location",
+                "lab",
+                "--timeout",
+                "5",
+                "--",
+                sys.executable,
+                "-c",
+                "import sys; sys.exit(23)",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        assert result.returncode == 23, result
+        result = subprocess.run(
+            [*CLI, "run", "--location", "lab", "--timeout", "1", "--", "sleep", "5"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        assert result.returncode == 124 and "deadline" in result.stderr, result
+        result = subprocess.run(
+            [
+                *CLI,
+                "--json",
+                "run",
+                "--location",
+                "lab",
+                "--timeout",
+                "5",
+                "--",
+                "echo",
+                "json",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        records = [json.loads(line) for line in result.stdout.splitlines()]
+        assert result.returncode == 0 and records[-1] == {"type": "exit", "code": 0}, records
+        stdout = b"".join(
+            __import__("base64").b64decode(record["data"])
+            for record in records
+            if record["type"] == "stdout"
+        )
+        assert stdout == b"json\n", records
+    print("Blood run plugin success, status, timeout and JSON events passed", flush=True)
+
+
 def native(location):
     """Real CLI/SSH/Incus transfers, templates and cancellation on a selected fixture host."""
     owner = "verify-run-" + uuid.uuid4().hex
-    before = {box["name"] for box in raft.inventory(location)}
+    before = {box["name"] for box in inventory(location)}
     owned = set()
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         config = root / ".config/raft"
         config.mkdir(parents=True)
-        (config / "incus.json").write_text(json.dumps({location: raft.settings(location)}))
+        (config / "incus.json").write_text(json.dumps({location: location_entry(location)}))
         environment = {**os.environ, "HOME": directory, "RAFT_NO_UPDATE_CHECK": "1"}
-        command = [sys.executable, str(ROOT / "raft.py")]
+        command = list(CLI)
         options = [
             "--location",
             location,
@@ -428,7 +542,7 @@ def native(location):
 
         def remember(stderr):
             for handle in re.findall(r"^raft run: allocated (.+)$", stderr, re.MULTILINE):
-                if raft.parse_handle(handle)[0] == location:
+                if handle.partition(":")[0] == location:
                     owned.add(handle)
 
         def cli(*args):
@@ -560,8 +674,8 @@ def native(location):
         finally:
             # Only recorded handles whose unique note still belongs to this invocation.
             for handle in owned:
-                name = raft.parse_handle(handle)[1]
-                found = next((box for box in raft.inventory(location) if box["name"] == name), None)
+                name = handle.partition(":")[2]
+                found = next((box for box in inventory(location) if box["name"] == name), None)
                 if (
                     found
                     and json.loads(found["config"].get("user.raft.note") or "{}").get("owner")
@@ -569,7 +683,7 @@ def native(location):
                 ):
                     removed = cli("destroy", handle)
                     assert removed.returncode == 0, removed.stderr
-    after = {box["name"] for box in raft.inventory(location)}
+    after = {box["name"] for box in inventory(location)}
     assert before == after, f"CI run leaked boxes: {after - before}"
     print(f"{location}: native transfers, status, signals, timeout and template isolation passed")
 
@@ -578,10 +692,13 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--location")
     args = parser.parse_args()
-    result = unittest.TextTestRunner(verbosity=2).run(
-        unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
-    )
-    if not result.wasSuccessful():
-        sys.exit(1)
+    if os.environ.get("RAFT_CLI"):
+        blood_cli_checks()
+    else:
+        result = unittest.TextTestRunner(verbosity=2).run(
+            unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
+        )
+        if not result.wasSuccessful():
+            sys.exit(1)
     if args.location:
         native(args.location)

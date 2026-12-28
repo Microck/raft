@@ -517,17 +517,15 @@ priv fn transfer_tree(backend: Backend, location: str, name: str, upload: bool, 
             transfer_fixture(location, name, upload, source, destination, deadline_ns, poll, tuning)?
         }
         .Live => {
-            // Wave 3: extend TransferArgs with `include` so --push uploads the
-            // Git-filtered list instead of the whole tree.
-            let _ = include
             let args = raft.cli.TransferArgs {
                 handle: "${location}:${name}",
                 source: source.clone(),
                 destination: destination.clone(),
                 recursive: true,
+                include: include.clone(),
             }
             try {
-                raft.transport.transfer_tree(args, location, name, upload)?
+                raft.transport.transfer_tree(args, location, name, upload, include)?
             } catch {
                 e => return .Failed { message: e.message() },
             }
@@ -869,48 +867,6 @@ priv fn opt_str_json(value: Option<str>) -> str {
     }
 }
 
-priv fn trim_leading_zeros(text: str) -> str {
-    if text.len() == 0 {
-        return "0"
-    }
-    let start: u64 = 0
-    while start + 1 < text.len() && text.byte(start) == '0' {
-        start += 1
-    }
-    text[start..text.len()].clone()
-}
-
-priv fn trim_trailing_zeros(text: str) -> str {
-    let end = text.len()
-    while end > 0 && text.byte(end - 1) == '0' {
-        end -= 1
-    }
-    text[0..end].clone()
-}
-
-/// Python cpu_count keeps whole counts as int, fractions as float and shared as
-/// a string; plugin args JSON must preserve those JSON types.
-priv fn cpu_json(value: Option<str>) -> str {
-    match value {
-        .Some(text) => {
-            if text == "shared" {
-                return raft.output.json_quote(text)
-            }
-            let dot = text.find(".") ?? std.u64.MAX
-            let int_raw = if dot == std.u64.MAX { text.clone() } else { text[0..dot].clone() }
-            let frac_raw = if dot == std.u64.MAX { "" } else { text[dot + 1..].clone() }
-            let int_trimmed = trim_leading_zeros(int_raw)
-            let frac_trimmed = trim_trailing_zeros(frac_raw)
-            if frac_trimmed.is_empty() {
-                int_trimmed
-            } else {
-                "${int_trimmed}.${frac_trimmed}"
-            }
-        }
-        .None => "null",
-    }
-}
-
 priv fn json_string_array(values: Vec<str>) -> str {
     let out = "["
     for i in 0..values.len() {
@@ -956,7 +912,7 @@ priv fn plugin_args_json(out: raft.output.Output, args: raft.cli.RunArgs, locati
     let json_output = raft.core.bool_text(out.json)
     let allow_low_disk = raft.core.bool_text(args.allow_low_disk)
     let ttl = args.timeout + LEASE_MARGIN
-    let json = "{\"json_output\": $json_output, \"action\": \"run\", \"location\": ${raft.output.json_quote(location)}, \"cpu\": ${cpu_json(cpu)}, \"memory\": ${opt_str_json(memory)}, \"disk\": ${opt_str_json(disk)}, \"allow_low_disk\": $allow_low_disk, \"template\": ${opt_str_json(args.template)}, \"purpose\": ${opt_str_json(args.purpose)}, \"owner\": ${opt_str_json(args.owner)}, \"next\": ${opt_str_json(args.next)}, \"timeout\": ${args.timeout}, \"push\": ${opt_str_json(args.push)}, \"push_all\": ${opt_str_json(args.push_all)}, \"cwd\": ${opt_str_json(args.cwd)}, \"pull\": ${json_pull_array(args.pull)}, \"command\": ${json_string_array(args.command)}"
+    let json = "{\"json_output\": $json_output, \"action\": \"run\", \"location\": ${raft.output.json_quote(location)}, \"cpu\": ${raft.core.cpu_json(cpu)}, \"memory\": ${opt_str_json(memory)}, \"disk\": ${opt_str_json(disk)}, \"allow_low_disk\": $allow_low_disk, \"template\": ${opt_str_json(args.template)}, \"purpose\": ${opt_str_json(args.purpose)}, \"owner\": ${opt_str_json(args.owner)}, \"next\": ${opt_str_json(args.next)}, \"timeout\": ${args.timeout}, \"push\": ${opt_str_json(args.push)}, \"push_all\": ${opt_str_json(args.push_all)}, \"cwd\": ${opt_str_json(args.cwd)}, \"pull\": ${json_pull_array(args.pull)}, \"command\": ${json_string_array(args.command)}"
     if args.vm {
         json.push(", \"vm\": true")
     }
@@ -1029,7 +985,7 @@ priv fn to_new_args(args: raft.cli.RunArgs, location: str) -> raft.cli.NewArgs {
     }
 }
 
-priv fn run_main_phase(out: raft.output.Output, args: raft.cli.RunArgs, backend: Backend, tuning: RunTuning, poll: () -> Option<u8>, token: str, command: Vec<str>, source: Option<str>, cwd: str, mut state: RunState) -> MainOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+priv fn run_main_phase(out: raft.output.Output, args: raft.cli.RunArgs, backend: Backend, tuning: RunTuning, poll: () -> Option<u8>, token: str, command: Vec<str>, source: Option<str>, cwd: str, mut state: RunState) -> MainOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Signals } {
     let located = try {
         creation_location(args)?
     } catch {
@@ -1043,14 +999,18 @@ priv fn run_main_phase(out: raft.output.Output, args: raft.cli.RunArgs, backend:
         } catch {
             e => return .Failed { message: e.message() },
         }
-        // Wave 3: swap to raft.plugins.run_with_timeout(..., timeout_ns) and
-        // pass the signal poll so plugin timeout returns 124 and signals 130/143.
-        let code = try {
-            raft.plugins.run(location, entry, "run", plugin_args, args.vm)?
+        let now = std.sys.Clock.now()
+        let remaining = if state.deadline_ns > now { state.deadline_ns - now } else { 0 }
+        let outcome = try {
+            raft.plugins.run_with_timeout_out(out, location, entry, "run", plugin_args, args.vm, remaining)?
         } catch {
             e => return .Failed { message: e.message() },
         }
-        return .PluginReturned { code }
+        match outcome {
+            .Exited { code } => return .PluginReturned { code },
+            .TimedOut => return .Stopped { status: 124, message: "job deadline exceeded" },
+            .Signalled { number } => return .Stopped { status: signal_status(number), message: "interrupted by signal $number" },
+        }
     }
     let include: Option<Vec<str>> = .None
     if args.push is .Some(path) && !path.is_empty() {
@@ -1101,16 +1061,12 @@ priv fn run_main_phase(out: raft.output.Output, args: raft.cli.RunArgs, backend:
             name = box_name
         }
         .Live => {
-            // Wave 3: raft.transport.new must accept an on_allocate callback (or
-            // a pre-generated name) and invoke it before host creation so an
-            // uncertain create failure still cleans up with creation=pending.
             let new_args = to_new_args(args, location)
             let handle = try {
-                raft.transport.new(new_args, .Some(token.clone()))?
+                raft.transport.new_run_out(out, new_args, .Some(token.clone()), { (allocated_location: str, allocated_name: str) -> () => record_allocated(out, mut state, allocated_location, allocated_name) })?
             } catch {
                 e => return .Failed { message: e.message() },
             }
-            record_allocated(out, mut state, handle.location, handle.name)
             state.creation_acknowledged = true
             location = handle.location.clone()
             name = handle.name
@@ -1173,7 +1129,7 @@ priv fn run_main_phase(out: raft.output.Output, args: raft.cli.RunArgs, backend:
     }
 }
 
-priv fn run_core(out: raft.output.Output, args: raft.cli.RunArgs, backend: Backend, tuning: RunTuning, poll: () -> Option<u8>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { raft.core.RaftError } {
+priv fn run_core(out: raft.output.Output, args: raft.cli.RunArgs, backend: Backend, tuning: RunTuning, poll: () -> Option<u8>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Signals } fails { raft.core.RaftError } {
     let command = normalize_command(args.command)?
     let source = resolve_source(args.push, args.push_all)?
     let cwd = resolve_cwd(args.cwd, source)?
@@ -1260,12 +1216,6 @@ priv fn run_core(out: raft.output.Output, args: raft.cli.RunArgs, backend: Backe
     state.status
 }
 
-/// One-shot run entrypoint used by the frozen Wave 1A main. Wave 3 should add
-/// `std.sys.Signals` to main.dispatch/main and call `run_with_signals`.
-pub fn run(out: raft.output.Output, args: raft.cli.RunArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { raft.core.RaftError } {
-    run_core(out, args, .Live, RunTuning {}, { => Option.None })?
-}
-
 /// Signal-aware run entrypoint for Wave 3 main wiring.
 pub fn run_with_signals(out: raft.output.Output, args: raft.cli.RunArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Signals } fails { raft.core.RaftError } {
     run_with_watcher(out, args, .Live, RunTuning {})?
@@ -1298,7 +1248,7 @@ priv fn run_with_watcher(out: raft.output.Output, args: raft.cli.RunArgs, backen
     })?
 }
 
-priv fn run_fixture(out: raft.output.Output, args: raft.cli.RunArgs, tuning: RunTuning) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { raft.core.RaftError } {
+priv fn run_fixture(out: raft.output.Output, args: raft.cli.RunArgs, tuning: RunTuning) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Signals } fails { raft.core.RaftError } {
     run_core(out, args, .Fixture, tuning, { => Option.None })?
 }
 
@@ -1563,7 +1513,7 @@ test "issue only changes zero status" {
 }
 
 test "run fixture success and status passthrough" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Signals.Test } {
         let root = std.test.TempDir.with_prefix("raft-run-")?
         defer root.close_quiet()
         let (_, _, trace) = run_fixture_env(root)?
@@ -1601,7 +1551,7 @@ test "run fixture success and status passthrough" {
 }
 
 test "run fixture create and upload failures" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Signals.Test } {
         let root = std.test.TempDir.with_prefix("raft-run-")?
         defer root.close_quiet()
         let (_, _, trace) = run_fixture_env(root)?
@@ -1637,7 +1587,7 @@ test "run fixture create and upload failures" {
 }
 
 test "run fixture pulls and cleanup failures" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Signals.Test } {
         let root = std.test.TempDir.with_prefix("raft-run-")?
         defer root.close_quiet()
         let (_, _, trace) = run_fixture_env(root)?
@@ -1724,7 +1674,7 @@ test "run fixture pulls and cleanup failures" {
 }
 
 test "run fixture timeout and readiness" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Signals.Test } {
         let root = std.test.TempDir.with_prefix("raft-run-")?
         defer root.close_quiet()
         let (_, _, trace) = run_fixture_env(root)?
@@ -1851,7 +1801,7 @@ exit 0
 }
 
 test "run plugin branch" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Signals.Live } {
         let root = std.test.TempDir.with_prefix("raft-run-plugin-")?
         defer root.close_quiet()
         let (_, home, _) = run_fixture_env(root)?
@@ -1945,7 +1895,7 @@ test "creation guard and host scripts" {
 }
 
 test "run preflight validation" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Signals.Test } {
         let root = std.test.TempDir.with_prefix("raft-run-preflight-")?
         defer root.close_quiet()
         let (_, _, trace) = run_fixture_env(root)?
@@ -2021,7 +1971,7 @@ test "run preflight validation" {
 }
 
 test "run default cwd and pull destination resolution" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Signals.Test } {
         let root = std.test.TempDir.with_prefix("raft-run-cwd-")?
         defer root.close_quiet()
         let (_, _, trace) = run_fixture_env(root)?
@@ -2085,7 +2035,7 @@ test "run default cwd and pull destination resolution" {
 }
 
 test "run JSON mode events" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Signals.Test } {
         let root = std.test.TempDir.with_prefix("raft-run-json-")?
         defer root.close_quiet()
         let _ = run_fixture_env(root)?
@@ -2124,7 +2074,7 @@ test "run live plugin entrypoints" {
         std.sys.Fs.write(config, std.bytes.of_str("{\"cloud\": {\"plugin\": [\"/bin/sh\", \"${script}\", \"good\"]}}"))?
         let out = raft.output.Output { json: false }
         let args = raft.cli.RunArgs { location: .Some("cloud"), timeout: 60, command: ["--", "true"] }
-        assert run(out, args)? == 0
+        assert run_with_signals(out, args)? == 0
         assert std.sys.Fs.read_text(capture)?.contains("\"action\": \"run\"")
         assert !std.sys.Stdio.Capture.stderr_text()?.contains("raft run: finished")
     }
@@ -2150,12 +2100,12 @@ test "run fixture ignores signals during cleanup" {
 
 
 test "plugin cpu json types" {
-    assert cpu_json(.None) == "null"
-    assert cpu_json(.Some("shared")) == "\"shared\""
-    assert cpu_json(.Some("2")) == "2"
-    assert cpu_json(.Some("02")) == "2"
-    assert cpu_json(.Some("1.0")) == "1"
-    assert cpu_json(.Some("0.50")) == "0.5"
-    assert cpu_json(.Some("0.05")) == "0.05"
-    assert cpu_json(.Some("2.25")) == "2.25"
+    assert raft.core.cpu_json(.None) == "null"
+    assert raft.core.cpu_json(.Some("shared")) == "\"shared\""
+    assert raft.core.cpu_json(.Some("2")) == "2"
+    assert raft.core.cpu_json(.Some("02")) == "2"
+    assert raft.core.cpu_json(.Some("1.0")) == "1"
+    assert raft.core.cpu_json(.Some("0.50")) == "0.5"
+    assert raft.core.cpu_json(.Some("0.05")) == "0.05"
+    assert raft.core.cpu_json(.Some("2.25")) == "2.25"
 }

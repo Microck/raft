@@ -889,18 +889,6 @@ priv fn set_note_file(location: str, text: Option<str>) -> () needs { std.sys.En
     save_config_document(path, updated)?
 }
 
-pub fn set_note(location: str, text: Option<str>) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
-    if location.contains(":") {
-        fail .Operation { message: "Unknown location: $location" }
-    }
-    if text is .Some(v) {
-        let args = raft.cli.NoteArgs { target: location.clone(), text: Option.Some(v.clone()), clear: false }
-        let _ = note_command(raft.output.Output { json: false }, args)?
-    } else {
-        set_note_file(location, Option.None)?
-    }
-}
-
 priv fn plugin_entry_value(entry: raft.core.LocationEntry) -> std.json.Value {
     let parts: buf<std.json.Value> = std.buf.new()
     for part in entry.plugin {
@@ -932,6 +920,84 @@ priv fn remove_plugin_entry(document: std.json.Value, location: str) -> std.json
         fail .Operation { message: "$location is no longer a plugin location" }
     }
     object_remove(document, location)
+}
+
+/// One controller inventory edit applied under the configuration lock.
+pub enum ConfigEdit {
+    AddLocation { location: str, ssh: str, image: str }
+    RemoveLocation { location: str }
+    PinVmImage { location: str, ssh: str, old_vm_image: str, fingerprint: str }
+}
+
+priv fn field_string(value: std.json.Value, key: str) -> str {
+    match value {
+        .Object { keys, values } => {
+            for i in 0..std.buf.len(keys) {
+                if std.buf.get(keys, i) == key {
+                    match std.buf.get(values, i) {
+                        .Str { value: text } => return text.clone(),
+                        _ => return "",
+                    }
+                }
+            }
+            ""
+        }
+        _ => "",
+    }
+}
+
+pub fn edit_configuration(edit: ConfigEdit) -> () needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+    let path = raft.host.config_path()
+    match edit {
+        .AddLocation { location, ssh, image } => {
+            let lock = prepare_config(path)?
+            defer lock.release()
+            let document = load_config_document(path)?
+            if object_has_key(document, location) {
+                fail .Operation { message: "${location} was configured while onboarding ran" }
+            }
+            let entry_keys = std.buf.new<str>()
+            std.buf.push(mut entry_keys, "ssh")
+            std.buf.push(mut entry_keys, "image")
+            let entry_values = std.buf.new<std.json.Value>()
+            std.buf.push(mut entry_values, std.json.Value.Str { value: ssh.clone() })
+            std.buf.push(mut entry_values, std.json.Value.Str { value: image.clone() })
+            let updated = object_append(document, location, std.json.Value.Object { keys: entry_keys, values: entry_values })
+            save_config_document(path, updated)?
+        }
+        .RemoveLocation { location } => {
+            let exists = try {
+                std.sys.Fs.exists(path)?
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !exists { return () }
+            let lock = prepare_config(path)?
+            defer lock.release()
+            let document = load_config_document(path)?
+            let updated = object_remove(document, location)
+            if is_empty_object(updated) {
+                remove_config_file(path)
+            } else {
+                save_config_document(path, updated)?
+            }
+        }
+        .PinVmImage { location, ssh, old_vm_image, fingerprint } => {
+            let lock = prepare_config(path)?
+            defer lock.release()
+            let document = load_config_document(path)?
+            let entry_value = match find_object_key(document, location) {
+                .Some(v) => v,
+                .None => fail .Operation { message: "Location changed during image preparation. Inspect it before pinning the new image." },
+            }
+            if field_string(entry_value, "ssh") != ssh || field_string(entry_value, "vmImage") != old_vm_image {
+                fail .Operation { message: "Location changed during image preparation. Inspect it before pinning the new image." }
+            }
+            let updated_entry = object_set(entry_value, "vmImage", std.json.Value.Str { value: fingerprint.clone() })
+            let updated = object_set(document, location, updated_entry)
+            save_config_document(path, updated)?
+        }
+    }
 }
 
 pub fn edit_configuration_add_plugin(location: str, entry: raft.core.LocationEntry) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
@@ -1178,24 +1244,6 @@ pub fn require_note_host(location: str, note: Option<raft.core.BoxNote>, command
     require_note_with_policy(location, policy, note, command, hint)?
 }
 
-/// Compatibility shim for Wave 1A lifecycle.new, which does not declare std.sys.Process.
-/// Wave 3 must add std.sys.Process to lifecycle.new and call require_note_host instead.
-pub fn require_note(location: str, note: Option<raft.core.BoxNote>, command: str, hint: str) needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
-    let path = raft.host.config_path()
-    let exists = try {
-        std.sys.Fs.exists(path)?
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-    if !exists {
-        fail .Operation { message: "Cannot read $path" }
-    }
-    let _ = location
-    let _ = note
-    let _ = command
-    let _ = hint
-}
-
 priv fn check_worker_script() -> str {
     let code = "import runpy; worker = runpy.run_path('/usr/local/lib/raft/expire-worker'); \nif worker.get('PROTOCOL') != 2:\n raise SystemExit('Host expiry worker differs from this CLI; deploy the current Raft checkout first')"
     "python3 -c ${raft.core.shell_quote(code)}\n"
@@ -1378,7 +1426,7 @@ pub fn config_report(out: raft.output.Output, location: Option<str>) -> u8 needs
             raft.output.error(out, "operation", "${error_names[i]}: ${error_messages[i]}")
         }
         let _ = try {
-            raft.output.data_json(out, report)?
+            raft.output.data_json(out, raft.output.py_json_text(report))?
             true
         } catch {
             std.sys.IoError { .. } => false,
@@ -1555,7 +1603,7 @@ test "locations json mode" {
         std.sys.Fs.write("/home/tester/.config/raft/incus.json", std.bytes.of_str("{\"lab\":{\"ssh\":\"lab-host\"}}"))?
         let out = raft.output.Output { json: true }
         assert locations(out)? == 0
-        assert std.sys.Stdio.Capture.stdout_text()? == "{\"type\":\"data\",\"value\":{\"location\": \"lab\", \"default\": true, \"note\": \"\"}}\n"
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"type\": \"data\", \"value\": {\"location\": \"lab\", \"default\": true, \"note\": \"\"}}\n"
     }
 }
 
@@ -1564,14 +1612,15 @@ test "set note preserves order and unknown fields" {
         std.sys.Env.Test.set("HOME", "/home/tester")
         std.sys.Fs.make_dir_all("/home/tester/.config/raft")?
         std.sys.Fs.write("/home/tester/.config/raft/incus.json", std.bytes.of_str("{\"lab\":{\"ssh\":\"lab-host\",\"custom\":{\"b\":2,\"a\":1}},\"spare\":{\"ssh\":\"spare-host\"}}"))?
-        set_note("lab", Option.Some("  guidance  "))?
+        let out = raft.output.Output { json: false }
+        let _ = note_command(out, raft.cli.NoteArgs { target: "lab", text: Option.Some("  guidance  ") })?
         let text = std.sys.Fs.read_text("/home/tester/.config/raft/incus.json")?
         assert text == "{\n  \"lab\": {\n    \"ssh\": \"lab-host\",\n    \"custom\": {\n      \"b\": 2,\n      \"a\": 1\n    },\n    \"note\": \"guidance\"\n  },\n  \"spare\": {\n    \"ssh\": \"spare-host\"\n  }\n}\n"
-        set_note("lab", Option.None)?
+        let _ = note_command(out, raft.cli.NoteArgs { target: "lab", clear: true })?
         let cleared = std.sys.Fs.read_text("/home/tester/.config/raft/incus.json")?
         assert !cleared.contains("\"note\"")
         let unknown = try {
-            set_note("missing", Option.Some("x"))?
+            let _ = note_command(out, raft.cli.NoteArgs { target: "missing", text: Option.Some("x") })?
             false
         } catch {
             raft.core.RaftError.Operation { message } => message == "Unknown location: missing",
@@ -1579,7 +1628,7 @@ test "set note preserves order and unknown fields" {
         }
         assert unknown
         let empty = try {
-            set_note("lab", Option.Some("   "))?
+            let _ = note_command(out, raft.cli.NoteArgs { target: "lab", text: Option.Some("   ") })?
             false
         } catch {
             raft.core.RaftError.Operation { message } => message == "Use --clear to remove a note",
@@ -1619,7 +1668,7 @@ test "set default writes and removes config" {
         let out_json = raft.output.Output { json: true }
         set_default_out(out_json, "cpu", Option.Some("2"))?
         let encoded = std.enc.base64_str(std.bytes.of_str("defaults.cpu: built-in default -> 2\n"), .Standard)
-        assert std.sys.Stdio.Capture.stdout_text()?.ends_with("{\"type\":\"stdout\",\"encoding\":\"base64\",\"data\":\"$encoded\"}\n")
+        assert std.sys.Stdio.Capture.stdout_text()?.ends_with("{\"type\": \"stdout\", \"encoding\": \"base64\", \"data\": \"$encoded\"}\n")
     }
 }
 
@@ -1717,8 +1766,8 @@ test "config report host failure" {
         assert config_report(out_json, Option.Some("lab"))? == 1
         let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
         assert lines.len() == 2
-        assert lines[0].contains("\"type\":\"error\"") && lines[0].contains("lab: lab: host inspection failed")
-        assert lines[1].contains("\"type\":\"data\"") && lines[1].contains("\"errors\":{\"lab\":\"lab: host inspection failed\"}")
+        assert lines[0].contains("\"type\": \"error\"") && lines[0].contains("lab: lab: host probe returned no output")
+        assert lines[1].contains("\"type\": \"data\"") && lines[1].contains("\"errors\": {\"lab\": \"lab: host probe returned no output\"}")
     }
 }
 
@@ -1739,7 +1788,7 @@ test "note command validation and location notes" {
             (raft.cli.NoteArgs { target: "lab:rf-0123456789abcdef", text: Option.Some("x") }, "Describe boxes with --purpose, --owner and --next"),
             (raft.cli.NoteArgs { target: "lab:rf-0123456789abcdef" }, "Give --purpose (with optional --owner and --next) or --clear"),
             (raft.cli.NoteArgs { target: "lab:rf-0123456789abcdef", clear: true, purpose: Option.Some("x") }, "Give --purpose (with optional --owner and --next) or --clear"),
-            (raft.cli.NoteArgs { target: "lab:rf-0123456789abcdef", purpose: Option.Some("x"), owner: Option.Some("y") }, "lab: host inspection failed"),
+            (raft.cli.NoteArgs { target: "lab:rf-0123456789abcdef", purpose: Option.Some("x"), owner: Option.Some("y") }, "Invalid Incus list reply"),
         ]
         for i in 0..cases.len() {
             let (args, expected) = cases[i]

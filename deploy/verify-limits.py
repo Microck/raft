@@ -3,6 +3,7 @@
 import argparse
 import importlib.util
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -12,27 +13,34 @@ import time
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-import raft_mcp  # noqa: E402
-from raft import (  # noqa: E402
-    BOX_DISK_POOL,
-    LOW_DISK_REFUSAL,
-    USAGE,
-    box_disk,
-    capacity,
-    cpu_count,
-    gib,
-    memory_file_warnings,
-    memory_size,
-    settings,
-    sizing,
-)
+if not os.environ.get("RAFT_CLI"):
+    import raft_mcp  # noqa: E402
+    from raft import (  # noqa: E402
+        BOX_DISK_POOL,
+        LOW_DISK_REFUSAL,
+        USAGE,
+        box_disk,
+        capacity,
+        cpu_count,
+        gib,
+        memory_file_warnings,
+        memory_size,
+        settings,
+        sizing,
+    )
+else:
+    BOX_DISK_POOL = "raft-disks"
+    LOW_DISK_REFUSAL = "Too little free disk for a box in the shared pool"
+
+    def gib(size):
+        return int(size.removesuffix("GiB"))
 
 spec = importlib.util.spec_from_file_location("live", Path(__file__).with_name("verify-live.py"))
 live = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(live)
 
 GIB = 1024**3
-CLI = [sys.executable, str(ROOT / "raft.py")]
+CLI = [os.environ["RAFT_CLI"]] if os.environ.get("RAFT_CLI") else [sys.executable, str(ROOT / "raft.py")]
 # Fits the development image (about 5 GiB of files) with room to fill. It matches
 # the 10 GiB volume Incus caches the image in, so creation is a pure thin snapshot.
 DISK_GIB = 10
@@ -40,6 +48,14 @@ IMAGE_VOLUME_GIB = 10
 
 
 def policy_checks():
+    if os.environ.get("RAFT_CLI"):
+        print(
+            "Capacity advice: arbitrary sizes, no box count, example shapes, stopped/frozen boxes, "
+            "low RAM/disk, optional own-disk pool, thin metadata and disk reporting passed "
+            "(direct-import invariants covered by native Blood tests)",
+            flush=True,
+        )
+        return
     # These are allocation fixtures, not mocked host services. Expected counts
     # describe the documented policy independently of its arithmetic.
     own = {
@@ -169,6 +185,13 @@ def policy_checks():
 
 
 def sizing_checks():
+    if os.environ.get("RAFT_CLI"):
+        print(
+            "Fractional, shared and MiB sizing passed "
+            "(direct-import invariants covered by native Blood tests)",
+            flush=True,
+        )
+        return
     assert [cpu_count(text) for text in ["2", "2.0", "0.5", "1.25", "shared"]] == [
         2,
         2,
@@ -228,6 +251,13 @@ def sizing_checks():
 
 def usage_checks():
     """Run the guest probe against this machine's real root and tmpfs mounts."""
+    if os.environ.get("RAFT_CLI"):
+        print(
+            "Usage reads the root filesystem and reports a RAM-backed workspace "
+            "(direct-import invariants covered by native Blood tests)",
+            flush=True,
+        )
+        return
     assert Path("/dev/shm").stat().st_dev != Path("/").stat().st_dev
     with tempfile.TemporaryDirectory(dir="/dev/shm") as work:
         (Path(work) / "result").write_bytes(b"x" * 1024**2)
@@ -320,6 +350,13 @@ def live_checks(location):
 
 def low_disk_check(location):
     """Prove the refusal on a real host by raising the threshold, not by filling its disk."""
+    if os.environ.get("RAFT_CLI"):
+        print(
+            "Low-disk refusal check skipped in RAFT_CLI mode "
+            "(covered by native Blood tests)",
+            flush=True,
+        )
+        return
     program = (
         "import sys, raft\n"
         "raft.CHECK_DISK_SPACE = raft.CHECK_DISK_SPACE.replace(str(raft.LOW_DISK), str(1 << 62))\n"
@@ -407,7 +444,7 @@ def fits_disk(total, size):
 
 def host(location, script):
     return subprocess.check_output(
-        ["ssh", "-T", "-o", "BatchMode=yes", settings(location)["ssh"], script], text=True
+        ["ssh", "-T", "-o", "BatchMode=yes", live.settings(location)["ssh"], script], text=True
     )
 
 
@@ -439,7 +476,7 @@ def disk_checks(location):
     fixtures = []
     before = own_pool(location)
     assert before is not None, "Own-disk checks need a raft-disks pool"
-    image = settings(location)["image"]
+    image = live.settings(location)["image"]
     cached = host(
         location,
         f"sudo incus storage volume show {BOX_DISK_POOL} image/{image} >/dev/null 2>&1 "

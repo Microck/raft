@@ -219,15 +219,41 @@ priv fn describe_with_timeout(location: str, entry: raft.core.LocationEntry, tim
     parse_manifest(location, stdout_text)?
 }
 
-pub fn run(location: str, entry: raft.core.LocationEntry, action: str, args_json: str, wants_vm: bool) -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Signals } fails { raft.core.RaftError } {
-    run_plugin(location, entry, action, args_json, wants_vm, 0)?
+@derive(Copy)
+pub enum PluginOutcome {
+    Exited { code: u8 }
+    TimedOut
+    Signalled { number: u8 }
 }
 
-pub fn run_with_timeout(location: str, entry: raft.core.LocationEntry, action: str, args_json: str, wants_vm: bool, timeout_ns: u64) -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Signals } fails { raft.core.RaftError } {
+priv fn outcome_code(outcome: PluginOutcome) -> u8 {
+    match outcome {
+        .Exited { code } => code,
+        .TimedOut => 124,
+        .Signalled { number } => 128 + number,
+    }
+}
+
+pub fn run(location: str, entry: raft.core.LocationEntry, action: str, args_json: str, wants_vm: bool) -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Signals } fails { raft.core.RaftError } {
+    outcome_code(run_plugin(location, entry, action, args_json, wants_vm, 0)?)
+}
+
+pub fn run_out(out: raft.output.Output, location: str, entry: raft.core.LocationEntry, action: str, args_json: str, wants_vm: bool) -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Signals, std.sys.Stdio } fails { raft.core.RaftError } {
+    outcome_code(run_with_timeout_out(out, location, entry, action, args_json, wants_vm, 0)?)
+}
+
+pub fn run_with_timeout(location: str, entry: raft.core.LocationEntry, action: str, args_json: str, wants_vm: bool, timeout_ns: u64) -> PluginOutcome needs { std.sys.Process, std.sys.Env, std.sys.Signals } fails { raft.core.RaftError } {
     run_plugin(location, entry, action, args_json, wants_vm, timeout_ns)?
 }
 
-priv fn run_plugin(location: str, entry: raft.core.LocationEntry, action: str, args_json: str, wants_vm: bool, timeout_ns: u64) -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Signals } fails { raft.core.RaftError } {
+pub fn run_with_timeout_out(out: raft.output.Output, location: str, entry: raft.core.LocationEntry, action: str, args_json: str, wants_vm: bool, timeout_ns: u64) -> PluginOutcome needs { std.sys.Process, std.sys.Env, std.sys.Signals, std.sys.Stdio } fails { raft.core.RaftError } {
+    if !out.json {
+        return run_plugin(location, entry, action, args_json, wants_vm, timeout_ns)?
+    }
+    run_plugin_capture(out, location, entry, action, args_json, wants_vm, timeout_ns)?
+}
+
+priv fn plugin_manifest_ok(location: str, entry: raft.core.LocationEntry, action: str, wants_vm: bool) -> PluginManifest needs { std.sys.Process, std.sys.Env } fails { raft.core.RaftError } {
     let manifest = describe(location, entry)?
     let supported = false
     for i in 0..manifest.commands.len() {
@@ -239,6 +265,146 @@ priv fn run_plugin(location: str, entry: raft.core.LocationEntry, action: str, a
     if wants_vm && !manifest.vm {
         fail .Operation { message: "Plugin $location does not support --vm" }
     }
+    manifest
+}
+
+priv fn emit_plugin_chunk(out: raft.output.Output, bytes: [u8], is_stderr: bool) needs { std.sys.Stdio } {
+    if bytes.len() == 0 { return }
+    let _ = try {
+        if is_stderr {
+            raft.output.stderr_bytes(out, bytes)?
+        } else {
+            raft.output.stdout_bytes(out, bytes)?
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn drain_plugin_slice(out: raft.output.Output, mut child: std.sys.IoChild, slice_ns: u64) needs { std.sys.Stdio } {
+    let out_buf = std.bytes.Bytes.new()
+    let err_buf = std.bytes.Bytes.new()
+    let _ = try {
+        child.read_stdout_within(mut out_buf, slice_ns)?
+    } catch {
+        std.sys.IoError { .. } => 0u64,
+    }
+    let _ = try {
+        child.read_stderr_within(mut err_buf, slice_ns)?
+    } catch {
+        std.sys.IoError { .. } => 0u64,
+    }
+    if out_buf.len() > 0 {
+        emit_plugin_chunk(out, out_buf.into_vec(), false)
+    }
+    if err_buf.len() > 0 {
+        emit_plugin_chunk(out, err_buf.into_vec(), true)
+    }
+}
+
+priv fn drain_plugin_all(out: raft.output.Output, mut child: std.sys.IoChild) needs { std.sys.Stdio } {
+    let out_buf = std.bytes.Bytes.new()
+    let err_buf = std.bytes.Bytes.new()
+    let _ = try {
+        while child.read_stdout_some(mut out_buf)? > 0 {}
+        while child.read_stderr_some(mut err_buf)? > 0 {}
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if out_buf.len() > 0 {
+        emit_plugin_chunk(out, out_buf.into_vec(), false)
+    }
+    if err_buf.len() > 0 {
+        emit_plugin_chunk(out, err_buf.into_vec(), true)
+    }
+}
+
+priv fn run_plugin_capture(out: raft.output.Output, location: str, entry: raft.core.LocationEntry, action: str, args_json: str, wants_vm: bool, timeout_ns: u64) -> PluginOutcome needs { std.sys.Process, std.sys.Env, std.sys.Signals, std.sys.Stdio } fails { raft.core.RaftError } {
+    let _ = plugin_manifest_ok(location, entry, action, wants_vm)?
+    let env = environment(location, entry, args_json)
+    let argv = plugin_command_argv(entry, action)
+    let cmd = std.sys.command(argv[0])
+    for i in 1..argv.len() {
+        std.sys.arg(mut cmd, argv[i])
+    }
+    cmd.env = .Some(env)
+    let spawn_opts = std.sys.SpawnOptions {
+        stdin: .Inherit,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: false,
+    }
+    let watcher = try {
+        std.sys.Signals.open([.Int, .Term])?
+    } catch {
+        std.sys.IoError { .. } => fail .Operation { message: "Plugin $location failed to start" },
+    }
+    defer {
+        let _ = try {
+            std.sys.Signals.close(move watcher)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    let child = try {
+        std.sys.spawn_io(cmd, spawn_opts)?
+    } catch {
+        std.sys.IoError { .. } => fail .Operation { message: "Plugin $location failed to start" },
+    }
+    defer child.abort()
+    let pending: Option<std.sys.Signal> = try {
+        std.sys.Signals.try_recv(watcher)?
+    } catch {
+        std.sys.IoError { .. } => fail .Operation { message: "Plugin $location failed" },
+    }
+    if pending is .Some(sig) {
+        cancel_plugin(mut child, sig)
+        drain_plugin_all(out, mut child)
+        return .Signalled { number: std.sys.Signal.number(sig).to_u8() }
+    }
+    let slice_ns: u64 = 1_000_000
+    let max_slices: u64 = if timeout_ns == 0 {
+        std.u64.MAX
+    } else {
+        timeout_ns / slice_ns + (if timeout_ns % slice_ns == 0 { 0 } else { 1 })
+    }
+    let slices: u64 = 0
+    loop {
+        drain_plugin_slice(out, mut child, slice_ns)
+        let exited = try {
+            child.try_wait()?
+        } catch {
+            std.sys.IoError { .. } => fail .Operation { message: "Plugin $location failed" },
+        }
+        if exited is .Some(exit) {
+            drain_plugin_all(out, mut child)
+            return .Exited { code: raft.core.exit_code(exit) }
+        }
+        if slices >= max_slices {
+            timeout_plugin(mut child)
+            drain_plugin_all(out, mut child)
+            return .TimedOut
+        }
+        let sig: Option<std.sys.Signal> = try {
+            std.sys.Signals.wait(watcher, Option.Some(slice_ns))?
+        } catch {
+            std.sys.IoError { .. } => fail .Operation { message: "Plugin $location failed" },
+        }
+        if sig is .Some(s) {
+            cancel_plugin(mut child, s)
+            drain_plugin_all(out, mut child)
+            return .Signalled { number: std.sys.Signal.number(s).to_u8() }
+        }
+        slices += 1
+    }
+}
+
+priv fn run_plugin(location: str, entry: raft.core.LocationEntry, action: str, args_json: str, wants_vm: bool, timeout_ns: u64) -> PluginOutcome needs { std.sys.Process, std.sys.Env, std.sys.Signals } fails { raft.core.RaftError } {
+    let _ = plugin_manifest_ok(location, entry, action, wants_vm)?
     let env = environment(location, entry, args_json)
     let argv = plugin_command_argv(entry, action)
     let cmd = std.sys.command(argv[0])
@@ -278,7 +444,8 @@ priv fn run_plugin(location: str, entry: raft.core.LocationEntry, action: str, a
         std.sys.IoError { .. } => fail .Operation { message: "Plugin $location failed" },
     }
     if pending is .Some(sig) {
-        return cancel_plugin(mut child, sig)
+        cancel_plugin(mut child, sig)
+        return .Signalled { number: std.sys.Signal.number(sig).to_u8() }
     }
     let max_slices: u64 = if timeout_ns == 0 {
         std.u64.MAX
@@ -293,10 +460,11 @@ priv fn run_plugin(location: str, entry: raft.core.LocationEntry, action: str, a
             std.sys.IoError { .. } => fail .Operation { message: "Plugin $location failed" },
         }
         if exited is .Some(exit) {
-            return raft.core.exit_code(exit)
+            return .Exited { code: raft.core.exit_code(exit) }
         }
         if slices >= max_slices {
-            return timeout_plugin(mut child)
+            timeout_plugin(mut child)
+            return .TimedOut
         }
         let sig: Option<std.sys.Signal> = try {
             std.sys.Signals.wait(watcher, Option.Some(POLL_NS))?
@@ -304,22 +472,39 @@ priv fn run_plugin(location: str, entry: raft.core.LocationEntry, action: str, a
             std.sys.IoError { .. } => fail .Operation { message: "Plugin $location failed" },
         }
         if sig is .Some(s) {
-            return cancel_plugin(mut child, s)
+            cancel_plugin(mut child, s)
+            return .Signalled { number: std.sys.Signal.number(s).to_u8() }
         }
         slices += 1
     }
 }
 
-priv fn cancel_plugin(mut child: std.sys.IoChild, sig: std.sys.Signal) -> u8 needs { std.sys.Process } {
-    let pid = child.pid()
-    if pid > 0 {
+priv fn kill_plugin_group(pid: u32, sig: i32) needs { std.sys.Process } {
+    if pid == 0 { return }
+    if std.os.target() is .Windows {
         let _ = try {
-            std.sys.Process.kill(pid.to_u64(), 15)?
+            std.sys.Process.kill(pid.to_u64(), sig)?
             true
         } catch {
             std.os.Errno { .. } => false,
         }
+        return
     }
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "kill -${sig} -${pid}")
+    let _ = try {
+        std.sys.Process.run_status(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn cancel_plugin(mut child: std.sys.IoChild, sig: std.sys.Signal) needs { std.sys.Process } {
+    let _ = sig
+    let pid = child.pid()
+    kill_plugin_group(pid, 15)
     let waited: u64 = 0
     while waited < GRACE_SLICES {
         let exited = try {
@@ -332,21 +517,12 @@ priv fn cancel_plugin(mut child: std.sys.IoChild, sig: std.sys.Signal) -> u8 nee
         }
         waited += 1
     }
-    let number = std.sys.Signal.number(sig)
-    let code: u16 = 128 + number.to_u16()
-    code.to_u8()
+    kill_plugin_group(pid, 9)
 }
 
-priv fn timeout_plugin(mut child: std.sys.IoChild) -> u8 needs { std.sys.Process } {
+priv fn timeout_plugin(mut child: std.sys.IoChild) needs { std.sys.Process } {
     let pid = child.pid()
-    if pid > 0 {
-        let _ = try {
-            std.sys.Process.kill(pid.to_u64(), 15)?
-            true
-        } catch {
-            std.os.Errno { .. } => false,
-        }
-    }
+    kill_plugin_group(pid, 15)
     let waited: u64 = 0
     while waited < GRACE_SLICES {
         let exited = try {
@@ -359,7 +535,7 @@ priv fn timeout_plugin(mut child: std.sys.IoChild) -> u8 needs { std.sys.Process
         }
         waited += 1
     }
-    124
+    kill_plugin_group(pid, 9)
 }
 
 priv fn validate_location_name(location: str) -> () fails { raft.core.RaftError } {
@@ -465,7 +641,7 @@ pub fn plugin_command(out: raft.output.Output, args: raft.cli.PluginArgs) -> u8 
             let manifest = describe(location, entry)?
             if out.json {
                 let _ = try {
-                    raft.output.data_json(out, manifest.raw)?
+                    raft.output.data_json(out, raft.output.py_json_text(manifest.raw))?
                     true
                 } catch {
                     std.sys.IoError { .. } => false,
@@ -757,6 +933,8 @@ test "describe timeout kills helper process group" {
         }
         assert timed_out
         let pid = std.sys.Fs.read_text("${capture}.helper.pid")?
+        let wait_script = "while [ -r /proc/${pid}/stat ] && ! grep -q ') Z ' /proc/${pid}/stat; do :; done"
+        let _ = raft.host.run(["sh", "-c", wait_script], raft.host.RunOptions.capture())?
         let alive = try {
             let stat = std.sys.Fs.read_text("/proc/${pid}/stat")?
             !stat.contains(") Z ")
@@ -781,18 +959,18 @@ test "run plugin exit codes and environment" {
         std.sys.Env.Test.set("RAFT_TEST_INHERITED", "hello")
         std.sys.Env.Test.set("RAFT_PLUGIN_REQUEST", "old")
         let entry = raft.core.LocationEntry { plugin: ["/bin/sh", script.clone(), "good"], options_json: "{\"region\":\"eu\"}" }
-        let code = run_plugin("cloud", entry, "exec", "{\"action\":\"exec\",\"location\":\"cloud\",\"value\":\"beta\"}", false, 0)?
+        let code = outcome_code(run_plugin("cloud", entry, "exec", "{\"action\":\"exec\",\"location\":\"cloud\",\"value\":\"beta\"}", false, 0)?)
         assert code == 0
         let request = std.sys.Fs.read_text(capture)?
         assert request == "{\"protocol\":1,\"location\":\"cloud\",\"options\":{\"region\":\"eu\"},\"args\":{\"action\":\"exec\",\"location\":\"cloud\",\"value\":\"beta\"}}"
         assert std.sys.Fs.read_text("${capture}.inherited")? == "hello"
-        assert run_plugin("cloud", entry, "exec", "{}", true, 0)? == 0
+        assert outcome_code(run_plugin("cloud", entry, "exec", "{}", true, 0)?) == 0
         std.sys.Env.Test.set("RAFT_TEST_EXIT", "37")
-        assert run_plugin("cloud", entry, "exec", "{}", false, 0)? == 37
+        assert outcome_code(run_plugin("cloud", entry, "exec", "{}", false, 0)?) == 37
         let term_entry = fixture_entry(script, "self-term")
-        assert run_plugin("cloud", term_entry, "exec", "{}", false, 0)? == 143
+        assert outcome_code(run_plugin("cloud", term_entry, "exec", "{}", false, 0)?) == 143
         let int_entry = fixture_entry(script, "self-int")
-        assert run_plugin("cloud", int_entry, "exec", "{}", false, 0)? == 130
+        assert outcome_code(run_plugin("cloud", int_entry, "exec", "{}", false, 0)?) == 130
     }
 }
 
@@ -831,7 +1009,7 @@ test "run plugin timeout returns 124" {
         write_fixture(script, fixture_script())?
         std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
         let entry = fixture_entry(script, "sleep")
-        assert run_plugin("cloud", entry, "exec", "{}", false, 200_000_000)? == 124
+        assert outcome_code(run_plugin("cloud", entry, "exec", "{}", false, 200_000_000)?) == 124
     }
 }
 
@@ -845,7 +1023,7 @@ test "run plugin cancels on real SIGINT" {
         std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
         std.sys.Env.Test.set("RAFT_TEST_CAPTURE", capture)
         let entry = fixture_entry(script, "cancel-int")
-        assert run_plugin("cloud", entry, "exec", "{}", false, 0)? == 130
+        assert outcome_code(run_plugin("cloud", entry, "exec", "{}", false, 0)?) == 130
         assert std.sys.Fs.read_text("${capture}.ready")? == "ready"
     }
 }
@@ -860,7 +1038,7 @@ test "run plugin cancels on real SIGTERM" {
         std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
         std.sys.Env.Test.set("RAFT_TEST_CAPTURE", capture)
         let entry = fixture_entry(script, "cancel-term")
-        assert run_plugin("cloud", entry, "exec", "{}", false, 0)? == 143
+        assert outcome_code(run_plugin("cloud", entry, "exec", "{}", false, 0)?) == 143
         assert std.sys.Fs.read_text("${capture}.ready")? == "ready"
     }
 }
@@ -875,7 +1053,7 @@ test "run plugin cancellation kills helper group" {
         std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
         std.sys.Env.Test.set("RAFT_TEST_CAPTURE", capture)
         let entry = fixture_entry(script, "helper")
-        assert run_plugin("cloud", entry, "exec", "{}", false, 0)? == 130
+        assert outcome_code(run_plugin("cloud", entry, "exec", "{}", false, 0)?) == 130
         assert std.sys.Fs.read_text("${capture}.ready")? == "ready"
         let sleep_cmd = std.sys.command("/bin/sleep")
         std.sys.arg(mut sleep_cmd, "0.05")
@@ -909,8 +1087,8 @@ test "run plugin describes afresh every time" {
         std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
         std.sys.Env.Test.set("RAFT_TEST_CAPTURE", capture)
         let entry = fixture_entry(script, "count")
-        assert run_plugin("cloud", entry, "exec", "{}", false, 0)? == 0
-        assert run_plugin("cloud", entry, "exec", "{}", false, 0)? == 0
+        assert outcome_code(run_plugin("cloud", entry, "exec", "{}", false, 0)?) == 0
+        assert outcome_code(run_plugin("cloud", entry, "exec", "{}", false, 0)?) == 0
         assert std.sys.Fs.read_text("${capture}.count")? == "xx"
     }
 }
@@ -925,7 +1103,7 @@ test "run plugin discards repeated signals" {
         std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
         std.sys.Env.Test.set("RAFT_TEST_CAPTURE", capture)
         let entry = fixture_entry(script, "double")
-        assert run_plugin("cloud", entry, "exec", "{}", false, 0)? == 130
+        assert outcome_code(run_plugin("cloud", entry, "exec", "{}", false, 0)?) == 130
         assert std.sys.Fs.read_text("${capture}.ready")? == "ready"
     }
 }
@@ -973,7 +1151,7 @@ test "plugin command add info remove" {
         assert info.contains("\"protocol\": 1") && info.contains("\"commands\": [") && info.contains("\"exec\"")
         let out_json = raft.output.Output { json: true }
         assert plugin_command(out_json, raft.cli.PluginArgs { action: .Info { location: "cloud" } })? == 0
-        assert std.sys.Stdio.Capture.stdout_text()?.contains("{\"type\":\"data\",\"value\":{\"protocol\":1,")
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("{\"type\": \"data\", \"value\": {\"protocol\": 1,")
         assert plugin_command(out, raft.cli.PluginArgs { action: .Remove { location: "cloud" } })? == 0
         assert std.sys.Stdio.Capture.stdout_text()?.ends_with("Removed plugin registration cloud; provider resources were not changed\n")
         assert !(std.sys.Fs.exists(config) ?? false)

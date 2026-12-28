@@ -60,6 +60,50 @@ pub fn json_quote(text: str) -> str {
     out
 }
 
+priv fn py_json_into(v: std.json.Value, mut out: str) {
+    match v {
+        .Null => out.push("null")
+        .Bool { value } => out.push(if value { "true" } else { "false" })
+        .Number { value } => out.push(value.text)
+        .Str { value } => out.push(json_quote(value))
+        .List { items } => {
+            out.push("[")
+            for i in 0..std.buf.len(items) {
+                if i > 0 { out.push(", ") }
+                py_json_into(std.buf.get(items, i), mut out)
+            }
+            out.push("]")
+        }
+        .Object { keys, values } => {
+            out.push("{")
+            for i in 0..std.buf.len(keys) {
+                if i > 0 { out.push(", ") }
+                out.push(json_quote(std.buf.get(keys, i)))
+                out.push(": ")
+                py_json_into(std.buf.get(values, i), mut out)
+            }
+            out.push("}")
+        }
+    }
+}
+
+/// Encode a JSON value exactly as Python's json.dumps does by default (spaced, ensure_ascii).
+pub fn py_json(value: std.json.Value) -> str {
+    let out = ""
+    py_json_into(value, mut out)
+    out
+}
+
+/// Re-encode a JSON document string with Python's default spacing; invalid input is returned as-is.
+pub fn py_json_text(text: str) -> str {
+    let parsed = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return text.clone(),
+    }
+    py_json(parsed)
+}
+
 /// Emit one `data` event (JSON mode) or one JSON document line (text mode).
 pub fn data_json(out: Output, json_text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
     if out.json {
@@ -72,7 +116,7 @@ pub fn data_json(out: Output, json_text: str) needs { std.sys.Stdio } fails { st
 }
 
 pub fn data<T: std.Json>(out: Output, value: T) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let text = std.json.encode(value)
+    let text = py_json_text(std.json.encode(value))
     data_json(out, text)?
 }
 
@@ -167,6 +211,35 @@ test "text events" {
         finish(out, 0)
         assert std.sys.Stdio.Capture.stdout_text()? == "{\"a\":1}\nhi\n"
         assert std.sys.Stdio.Capture.stderr_text()? == "raft: boom\n"
+    }
+}
+
+test "json events encode arbitrary bytes" {
+    provide { std.sys.Stdio.Capture } {
+        let out = Output { json: true }
+        let bytes: Vec<u8> = []
+        for i in 0..256 {
+            bytes.push(i.to_u8())
+        }
+        stdout_bytes(out, bytes)?
+        stderr_bytes(out, bytes)?
+        finish(out, 7)
+        let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+        assert lines.len() == 3
+        let first = std.json.Value.parse(lines[0])?
+        let first_value = first.get("data") ?? std.json.Value.Null
+        let first_data = first_value.as_str() ?? ""
+        let decoded = std.enc.base64_decode_vec(std.bytes.of_str(first_data), .Standard)?
+        assert decoded.len() == 256
+        for i in 0..256 {
+            assert decoded[i] == i.to_u8()
+        }
+        let second = std.json.Value.parse(lines[1])?
+        let second_value = second.get("data") ?? std.json.Value.Null
+        let second_data = second_value.as_str() ?? ""
+        let decoded_err = std.enc.base64_decode_vec(std.bytes.of_str(second_data), .Standard)?
+        assert decoded_err.len() == 256 && decoded_err[255] == 255
+        assert lines[2] == "{\"type\": \"exit\", \"code\": 7}"
     }
 }
 

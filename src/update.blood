@@ -810,7 +810,7 @@ test "command skips notice" {
     assert command_skips_notice(.Mcp { args: raft.cli.McpArgs {} })
     assert command_skips_notice(.SelfUpdate { args: raft.cli.SelfUpdateArgs {} })
     assert !command_skips_notice(.Locations)
-    assert !command_skips_notice(.List { location: .None })
+    assert !command_skips_notice(.List { location: .None, all_projects: false })
     assert !command_skips_notice(.Note { args: raft.cli.NoteArgs { target: "lab", text: .None } })
 }
 

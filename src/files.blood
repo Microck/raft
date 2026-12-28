@@ -1506,7 +1506,7 @@ priv fn upload_tree(box: raft.core.BoxHandle, args: raft.cli.TransferArgs) -> ()
         fail .Operation { message: "Guest file path must be absolute" }
     }
     let destination = normpath(args.destination)
-    let archive = pack_directory(args.source, Option.None)?
+    let archive = pack_directory(args.source, args.include)?
     let size = archive.len()
     let argv = upload_tree_argv(box, destination, size)
     let result = run_remote_stream(box.location, argv, archive.view_of(), false)?
@@ -1659,6 +1659,10 @@ pub fn sync_plan(req: SyncPlan) -> (Vec<str>, Vec<u8>) needs { std.sys.Env, std.
 pub fn sync(out: raft.output.Output, args: raft.cli.SyncArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { raft.core.RaftError } {
     let box = raft.transport.parse_handle(args.handle)?
     let _ = raft.transport.instance(box.location, box.name)?
+    sync_at(out, args, box.location, box.name)?
+}
+
+pub fn sync_at(out: raft.output.Output, args: raft.cli.SyncArgs, location: str, name: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { raft.core.RaftError } {
     let rsync_path = match raft.host.which("rsync") {
         .Some(value) => value,
         .None => fail .Operation { message: "sync requires rsync on the controller; install rsync first" },
@@ -1678,9 +1682,9 @@ pub fn sync(out: raft.output.Output, args: raft.cli.SyncArgs) -> u8 needs { std.
     let selected: Option<Vec<str>> = if args.all {
         Option.None
     } else {
-        Option.Some(raft.run.git_files(resolved)?)
+        Option.Some(raft.run.git_files_with(resolved, "--all")?)
     }
-    let (command, filters) = sync_plan(SyncPlan { location: box.location.clone(), name: box.name.clone(), source: resolved, destination, selected, dry_run: args.dry_run })?
+    let (command, filters) = sync_plan(SyncPlan { location: location.clone(), name: name.clone(), source: resolved, destination, selected, dry_run: args.dry_run })?
     command[0] = rsync_path
     let result = run_process_stream(command, filters)?
     let _ = try {
@@ -1701,6 +1705,16 @@ pub fn sync(out: raft.output.Output, args: raft.cli.SyncArgs) -> u8 needs { std.
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+priv fn write_fake_ssh(bin: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let box = "{\"name\":\"rf-0123456789abcdef\",\"status\":\"Running\",\"type\":\"container\",\"config\":{\"user.raft\":\"true\"}}"
+    let content = "#!/bin/sh\nprintf '[%s]' '${box}'\n"
+    let path = join_path(bin, "ssh")
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o755)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(content))?
+    path
+}
 
 priv fn test_temp_dir(prefix: str) -> str needs { std.sys.Fs } fails { raft.core.RaftError } {
     make_unique_dir("/tmp", prefix)?
@@ -2221,11 +2235,17 @@ test "sync plan builds filters and argv" {
 }
 
 test "sync validation errors" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Stdio.Capture } {
-        std.sys.Env.Test.set("HOME", "/home/tester")
-        std.sys.Env.Test.set("PATH", "/nonexistent")
-        std.sys.Fs.make_dir_all("/home/tester/.config/raft")?
-        std.sys.Fs.write("/home/tester/.config/raft/incus.json", std.bytes.of_str("{\"lab\":{\"ssh\":\"lab-host\"}}"))?
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Stdio.Capture } {
+        let root = test_temp_dir("raft-files-sync-err-")?
+        defer cleanup_tree(root)
+        let home = join_path(root, "home")
+        std.sys.Fs.make_dir_all(join_path(home, ".config/raft"))?
+        std.sys.Fs.write(join_path(home, ".config/raft/incus.json"), std.bytes.of_str("{\"lab\":{\"ssh\":\"lab-host\"}}"))?
+        let bin = join_path(root, "bin")
+        std.sys.Fs.create_dir_mode(bin, 0o755)?
+        let _ = write_fake_ssh(bin)?
+        std.sys.Env.Test.set("HOME", home)
+        std.sys.Env.Test.set("PATH", bin)
         let out = raft.output.Output { json: false }
         let args = raft.cli.SyncArgs { handle: "lab:rf-0123456789abcdef", source: "/tmp/missing", destination: "/workspace/out" }
         let missing_rsync = try {
@@ -2239,14 +2259,18 @@ test "sync validation errors" {
     }
 }
 
-
-
-
 test "transfer validation errors" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.SystemProcess } {
-        std.sys.Env.Test.set("HOME", "/home/tester")
-        std.sys.Fs.make_dir_all("/home/tester/.config/raft")?
-        std.sys.Fs.write("/home/tester/.config/raft/incus.json", std.bytes.of_str("{\"lab\":{\"ssh\":\"lab-host\"}}"))?
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess } {
+        let root = test_temp_dir("raft-files-transfer-err-")?
+        defer cleanup_tree(root)
+        let home = join_path(root, "home")
+        std.sys.Fs.make_dir_all(join_path(home, ".config/raft"))?
+        std.sys.Fs.write(join_path(home, ".config/raft/incus.json"), std.bytes.of_str("{\"lab\":{\"ssh\":\"lab-host\"}}"))?
+        let bin = join_path(root, "bin")
+        std.sys.Fs.create_dir_mode(bin, 0o755)?
+        let _ = write_fake_ssh(bin)?
+        std.sys.Env.Test.set("HOME", home)
+        std.sys.Env.Test.set("PATH", bin)
         let out = raft.output.Output { json: false }
         let handle = "lab:rf-0123456789abcdef"
         let upload_args = raft.cli.TransferArgs { handle: handle.clone(), source: "/tmp/source", destination: "relative", recursive: false }
@@ -2306,12 +2330,13 @@ test "sync runs rsync with filters and forwards output" {
         std.sys.Fs.write(join_path(home, ".config/raft/incus.json"), std.bytes.of_str("{\"lab\":{\"ssh\":\"lab-host\"}}"))?
         let bin = join_path(root, "bin")
         std.sys.Fs.create_dir_mode(bin, 0o755)?
+        let _ = write_fake_ssh(bin)?
         let args_path = join_path(root, "rsync-args")
         let stdin_path = join_path(root, "rsync-stdin")
         let script = "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"${args_path}\"\ncat > \"${stdin_path}\"\nprintf 'rsync-out\\n'\nprintf 'rsync-err\\n' >&2\nexit 0\n"
         write_extracted_file(join_path(bin, "rsync"), std.bytes.of_str(script), 0o755, 0)?
         std.sys.Env.Test.set("HOME", home)
-        std.sys.Env.Test.set("PATH", bin)
+        std.sys.Env.Test.set("PATH", "${bin}:/usr/bin:/bin")
         let source = join_path(root, "source")
         std.sys.Fs.create_dir_mode(source, 0o755)?
         std.sys.Fs.write(join_path(source, "file"), std.bytes.of_str("first"))?

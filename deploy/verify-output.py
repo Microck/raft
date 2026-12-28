@@ -6,14 +6,17 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
+CLI = [os.environ["RAFT_CLI"]] if os.environ.get("RAFT_CLI") else [sys.executable, str(ROOT / "raft.py")]
 sys.path.insert(0, str(ROOT))
-import raft  # noqa: E402
-import raft_output  # noqa: E402
+if not os.environ.get("RAFT_CLI"):
+    import raft  # noqa: E402
+    import raft_output  # noqa: E402
 
 
 def events(command, env):
@@ -31,7 +34,7 @@ def stream(records, kind):
 def verify():
     with tempfile.TemporaryDirectory(prefix="raft-output-") as directory:
         env = {**os.environ, "HOME": directory, "RAFT_NO_UPDATE_CHECK": "1"}
-        command = [sys.executable, str(ROOT / "raft.py"), "--json"]
+        command = [*CLI, "--json"]
         response, records = events(command + ["--help"], env)
         assert response.returncode == 0 and b"usage:" in stream(records, "stdout")
         for arguments in [["invalid"], ["new", "--ttl", "no"], ["new", "--unknown"]]:
@@ -45,7 +48,7 @@ def verify():
         assert failures[0]["code"] == "operation" and "incus.json" in failures[0]["message"]
         assert b"raft run: finished" in stream(records, "stderr"), records
         plain = subprocess.run(
-            [sys.executable, str(ROOT / "raft.py"), "run", "--", "true"],
+            [*CLI, "run", "--", "true"],
             env=env,
             capture_output=True,
         )
@@ -61,23 +64,44 @@ def verify():
         }
         # Real subprocess descriptors, including binary bytes and more than a pipe
         # buffer on both channels. Reconstruction must be exact and cannot hang.
-        program = """
-import os, subprocess, sys
-import raft_output
-out = raft_output.JsonOutput().start()
-subprocess.run([sys.executable, '-c', 'import os; os.write(1, bytes(range(256))*512); os.write(2,b"error"*32768)'], check=True)
-out.finish(7)
-sys.exit(7)
-"""
-        response, records = events(
-            [sys.executable, "-c", program], {**env, "PYTHONPATH": str(ROOT)}
+        provider = Path(directory) / "binary-provider.py"
+        provider.write_text(
+            "import json, os, subprocess, sys\n"
+            "action = sys.argv[1]\n"
+            "request = json.loads(os.environ['RAFT_PLUGIN_REQUEST'])\n"
+            "if action == 'describe':\n"
+            "    print(json.dumps({'protocol': 1, 'commands': ['exec']}))\n"
+            "    sys.exit(0)\n"
+            "if action == 'exec':\n"
+            "    sys.exit(subprocess.run(request['args']['command']).returncode)\n"
+            "sys.exit(1)\n"
         )
-        assert response.returncode == 7
+        subprocess.run(
+            [*CLI, "plugin", "add", "binary", "--", sys.executable, str(provider)],
+            env=env,
+            capture_output=True,
+            check=True,
+        )
+        response, records = events(
+            [
+                *CLI,
+                "--json",
+                "exec",
+                "binary:job-1",
+                "--",
+                sys.executable,
+                "-c",
+                'import os; os.write(1, bytes(range(256))*512); os.write(2,b"error"*32768)',
+            ],
+            env,
+        )
+        assert response.returncode == 0
         assert stream(records, "stdout") == bytes(range(256)) * 512
         assert stream(records, "stderr") == b"error" * 32768
-        for number in (9, 15):
-            # The event and shell status must agree after real child termination.
-            signalled = f"""
+        if not os.environ.get("RAFT_CLI"):
+            for number in (9, 15):
+                # The event and shell status must agree after real child termination.
+                signalled = f"""
 import subprocess, sys
 import raft, raft_output
 out = raft_output.JsonOutput().start()
@@ -86,35 +110,35 @@ status = raft.exit_status(child.returncode)
 out.finish(status)
 sys.exit(status)
 """
-            response, records = events(
-                [sys.executable, "-c", signalled], {**env, "PYTHONPATH": str(ROOT)}
-            )
-            assert response.returncode == 128 + number, records
-        parser = raft.parser()
-        parser.add_argument("--future-flag", action="store_true")
-        assert raft_output.candidates(parser, ["--future"]) == ["--future-flag"]
-        assert "--location" in raft_output.candidates(parser, ["new", "--lo"])
-        assert "set" in raft_output.candidates(parser, ["config", ""])
-        assert raft_output.candidates(parser, ["exec", "box", "--", ""]) == []
-        assert raft_output.candidates(parser, ["completions", "z"]) == ["zsh"]
+                response, records = events(
+                    [sys.executable, "-c", signalled], {**env, "PYTHONPATH": str(ROOT)}
+                )
+                assert response.returncode == 128 + number, records
+            parser = raft.parser()
+            parser.add_argument("--future-flag", action="store_true")
+            assert raft_output.candidates(parser, ["--future"]) == ["--future-flag"]
+            assert "--location" in raft_output.candidates(parser, ["new", "--lo"])
+            assert "set" in raft_output.candidates(parser, ["config", ""])
+            assert raft_output.candidates(parser, ["exec", "box", "--", ""]) == []
+            assert raft_output.candidates(parser, ["completions", "z"]) == ["zsh"]
+        scripts = {}
         for shell in ("bash", "zsh", "fish"):
             script = subprocess.run(
-                [sys.executable, str(ROOT / "raft.py"), "completions", shell],
+                [*CLI, "completions", shell],
                 env=env,
                 capture_output=True,
                 check=True,
             )
             assert b"_complete" in script.stdout and not script.stderr
-        setup = raft_output.completions("bash")
+            scripts[shell] = script.stdout
+        setup = scripts["bash"].decode()
         completed = subprocess.run(
             [
                 "bash",
                 "-c",
                 setup
                 + "\nraft() { "
-                + sys.executable
-                + " "
-                + str(ROOT / "raft.py")
+                + " ".join(shlex.quote(part) for part in CLI)
                 + ' "$@"; }\nCOMP_WORDS=(raft config ""); COMP_CWORD=2; _raft_complete; printf "%s\\n" "${COMPREPLY[@]}"',
             ],
             env=env,
@@ -145,8 +169,7 @@ def native(location):
         live.wait_running(box)
         response, records = events(
             [
-                sys.executable,
-                str(ROOT / "raft.py"),
+                *CLI,
                 "--json",
                 "exec",
                 box,
@@ -162,14 +185,13 @@ def native(location):
             records
         )
         response, records = events(
-            [sys.executable, str(ROOT / "raft.py"), "--json", "info", box], live.CONTROLLER_ENV
+            [*CLI, "--json", "info", box], live.CONTROLLER_ENV
         )
         assert records[0]["value"]["name"] == box.partition(":")[2], records
         with tempfile.TemporaryDirectory(prefix="raft-output-artifacts-") as artifacts:
             response, records = events(
                 [
-                    sys.executable,
-                    str(ROOT / "raft.py"),
+                    *CLI,
                     "--json",
                     "run",
                     "--location",

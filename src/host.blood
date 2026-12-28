@@ -8,6 +8,7 @@ pub bundle Host = {
     std.sys.SystemEnv,
     std.sys.SystemStdio,
     std.sys.Clock.Live,
+    std.sys.Signals.Live,
 }
 
 @derive(Copy, Eq)

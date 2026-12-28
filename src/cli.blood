@@ -148,6 +148,7 @@ pub struct TransferArgs {
     pub source: str
     pub destination: str
     pub recursive: bool = false
+    pub include: Option<Vec<str>> = .None
 }
 
 pub struct ForwardArgs {
@@ -190,7 +191,7 @@ pub enum Command {
     Note { args: NoteArgs }
     Plugin { args: PluginArgs }
     Host { args: HostArgs }
-    List { location: Option<str> }
+    List { location: Option<str>, all_projects: bool }
     Capacity { location: Option<str>, json: bool, disk: bool }
     Doctor { location: Option<str> }
     Gc { location: Option<str> }
@@ -854,7 +855,7 @@ options:
 """
 
 priv const HELP_LIST: str = """
-usage: raft list [-h] [--location LOCATION]
+usage: raft list [-h] [--location LOCATION] [--all-projects]
 
 List boxes as JSONL. Read note before using a box; deleteAt is its stopped-box
 deletion deadline, or empty when none is due.
@@ -862,6 +863,9 @@ deletion deadline, or empty when none is due.
 options:
   -h, --help           show this help message and exit
   --location LOCATION
+  --all-projects       List every Incus instance on the --location host, in
+                       any project, by name, type and state only. Fails rather
+                       than print a partial list
 
 """
 
@@ -1602,7 +1606,10 @@ priv fn spec_for(path: str) -> Spec {
     } else if path == "host vm-image" {
         actions.push(pos("location"))
         actions.push(value_val("--image-archive", "image_archive", .Path))
-    } else if path == "list" || path == "doctor" || path == "gc" {
+    } else if path == "list" {
+        actions.push(value("--location", "location"))
+        actions.push(flag("--all-projects", "all_projects"))
+    } else if path == "doctor" || path == "gc" {
         actions.push(value("--location", "location"))
     } else if path == "capacity" {
         actions.push(value("--location", "location"))
@@ -2649,7 +2656,7 @@ priv fn build_command(ns: Namespace) -> Command fails { raft.core.RaftError } {
         }
         return .Host { args: HostArgs { action: parsed_action } }
     }
-    if action == "list" { return .List { location: ns_opt_str(ns, "location") } }
+    if action == "list" { return .List { location: ns_opt_str(ns, "location"), all_projects: ns_bool(ns, "all_projects") } }
     if action == "capacity" { return .Capacity { location: ns_opt_str(ns, "location"), json: ns_bool(ns, "json"), disk: ns_bool(ns, "disk") } }
     if action == "doctor" { return .Doctor { location: ns_opt_str(ns, "location") } }
     if action == "gc" { return .Gc { location: ns_opt_str(ns, "location") } }
@@ -2753,6 +2760,11 @@ pub fn parse(args: Vec<str>) -> Parsed fails { raft.core.RaftError } {
         fail usage_error(root.prog, root.usage, "unrecognized arguments: ${join_strings(state.extras, " ")}")
     }
     let command = build_command(state.ns)?
+    if command is .List { location, all_projects } {
+        if all_projects && location is .None {
+            fail usage_error(root.prog, root.usage, "list --all-projects requires --location")
+        }
+    }
     let final_command = match command {
         .Exec { args: exec_args } => {
             let detach = exec_args.detach
@@ -2975,10 +2987,7 @@ pub fn plugin_new_args_json(ns: Namespace, location: str, configured: raft.core.
                     if has_template {
                         out.push("null")
                     } else {
-                        match configured.cpu {
-                            .Some(v) => out.push(raft.output.json_quote(v)),
-                            .None => out.push("null"),
-                        }
+                        out.push(raft.core.cpu_json(configured.cpu))
                     }
                 }
                 other => out.push(jval_json(other)),

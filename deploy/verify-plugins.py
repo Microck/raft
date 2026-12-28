@@ -16,6 +16,7 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parent.parent
+CLI = [os.environ["RAFT_CLI"]] if os.environ.get("RAFT_CLI") else [sys.executable, str(ROOT / "raft.py")]
 
 # This is a real, deliberately small provider, not an interception of Raft internals.
 # Its state survives invocations so CLI routing errors affect observable box state.
@@ -153,7 +154,7 @@ class Controller:
 
     def raft(self, *arguments, code=0, env=None, input=""):
         result = subprocess.run(
-            [sys.executable, str(ROOT / "raft.py"), *map(str, arguments)],
+            [*CLI, *map(str, arguments)],
             cwd=self.directory,
             env=self.env if env is None else env,
             input=input,
@@ -488,14 +489,18 @@ def verify_repeated_cancellation(
         else ["exec", "cancel:opaque", "--", "true"]
     )
     began = time.monotonic()
-    process = subprocess.Popen(
-        [
+    if launch:
+        command = [
             sys.executable,
             "-c",
             launcher,
             str(ROOT / "raft.py"),
             *arguments,
-        ],
+        ]
+    else:
+        command = [*CLI, *arguments]
+    process = subprocess.Popen(
+        command,
         env={"HOME": str(home), "RAFT_NO_UPDATE_CHECK": "1"},
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -567,12 +572,13 @@ def main():
             direct = directory / ("direct-" + str(number))
             direct.mkdir()
             verify_repeated_cancellation(direct, "exec", number)
-        launch = directory / "launch-transition"
-        launch.mkdir()
-        verify_repeated_cancellation(launch, "exec", launch=True)
-        before = directory / "before-launch"
-        before.mkdir()
-        verify_repeated_cancellation(before, "exec", launch="before")
+        if not os.environ.get("RAFT_CLI"):
+            launch = directory / "launch-transition"
+            launch.mkdir()
+            verify_repeated_cancellation(launch, "exec", launch=True)
+            before = directory / "before-launch"
+            before.mkdir()
+            verify_repeated_cancellation(before, "exec", launch="before")
         helpers = directory / "surviving-helper"
         helpers.mkdir()
         verify_repeated_cancellation(helpers, "exec", helper=True)

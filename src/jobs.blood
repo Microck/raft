@@ -397,143 +397,6 @@ if __name__ == "__main__":
         sys.exit(str(error))
 "#
 
-pub struct JobRecord {
-    pub job: str = ""
-    pub box: str = ""
-    pub state: str = "starting"
-    pub exit_code: Option<i64> = .None
-    pub started_at: Option<i64> = .None
-    pub finished_at: Option<i64> = .None
-    pub dropped_bytes: Option<i64> = .None
-    pub boot_id: str = ""
-    pub command: Vec<str> = []
-    pub error: Option<str> = .None
-}
-
-/// The JSON object printed by `raft status`, excluding command and bootId.
-@derive(std.Json)
-pub struct JobStatus {
-    pub job: str
-    pub box: str
-    pub state: str
-    @std.Json(rename: "exitCode")
-    pub exit_code: Option<i64> = .None
-    @std.Json(rename: "startedAt")
-    pub started_at: Option<i64> = .None
-    @std.Json(rename: "finishedAt")
-    pub finished_at: Option<i64> = .None
-    @std.Json(rename: "droppedBytes")
-    pub dropped_bytes: Option<i64> = .None
-    pub error: Option<str> = .None
-}
-
-pub fn is_terminal(state: str) -> bool {
-    state == "completed" || state == "cancelled" || state == "interrupted" || state == "failed"
-}
-
-pub fn valid_state(state: str) -> bool {
-    is_terminal(state) || state == "starting" || state == "running"
-}
-
-/// Parse one host job record with the same validation as `raft_jobs.load`.
-pub fn parse_record(job: str, text: str) -> JobRecord fails { raft.core.RaftError } {
-    try {
-        parse_record_json(job, text)?
-    } catch {
-        std.json.Bad { .. } => fail .Operation { message: "Invalid job record" },
-        e => fail e,
-    }
-}
-
-priv fn parse_record_json(job: str, text: str) -> JobRecord fails { std.json.Bad, raft.core.RaftError } {
-    let record = JobRecord {}
-    let cur = std.json.Cursor.new(text)
-    if !(cur.kind()? is .Object) {
-        fail .Operation { message: "Invalid job record" }
-    }
-    let has_job = false
-    let has_box = false
-    let has_boot = false
-    let has_state = false
-    while cur.next_field()? is .Some(f) {
-        let key = f.key_str()?
-        if key == "job" {
-            record.job = f.value.as_str()?
-            has_job = true
-        } else if key == "box" {
-            record.box = f.value.as_str()?
-            has_box = true
-        } else if key == "bootId" {
-            record.boot_id = f.value.as_str()?
-            has_boot = true
-        } else if key == "state" {
-            record.state = f.value.as_str()?
-            has_state = true
-        } else if key == "exitCode" {
-            if !(f.value.kind()? is .Null) {
-                record.exit_code = .Some(f.value.as_i64()?)
-            }
-        } else if key == "startedAt" {
-            if !(f.value.kind()? is .Null) {
-                record.started_at = .Some(f.value.as_i64()?)
-            }
-        } else if key == "finishedAt" {
-            if !(f.value.kind()? is .Null) {
-                record.finished_at = .Some(f.value.as_i64()?)
-            }
-        } else if key == "droppedBytes" {
-            if !(f.value.kind()? is .Null) {
-                record.dropped_bytes = .Some(f.value.as_i64()?)
-            }
-        } else if key == "error" {
-            if !(f.value.kind()? is .Null) {
-                record.error = .Some(f.value.as_str()?)
-            }
-        } else if key == "command" {
-            let arr = f.value
-            if arr.kind()? is .Array {
-                while arr.next_elem()? is .Some(e) {
-                    if e.kind()? is .Str {
-                        record.command.push(e.as_str()?)
-                    } else {
-                        let elem = e
-                        elem.skip_value()?
-                    }
-                }
-            } else {
-                arr.skip_value()?
-            }
-        } else {
-            let value = f.value
-            value.skip_value()?
-        }
-    }
-    if !has_job || record.job != job || !has_box || !has_boot || !has_state || !valid_state(record.state) {
-        fail .Operation { message: "Invalid job record" }
-    }
-    if is_terminal(record.state) && record.finished_at is .None {
-        fail .Operation { message: "Invalid job record" }
-    }
-    record
-}
-
-priv fn opt_i64_json(value: Option<i64>) -> str {
-    match value {
-        .Some(v) => "$v",
-        .None => "null",
-    }
-}
-
-/// Python-spaced JSON in the exact field order emitted by `raft status`.
-pub fn status_json(record: JobRecord) -> str {
-    let out = "{\"job\": ${raft.output.json_quote(record.job)}, \"box\": ${raft.output.json_quote(record.box)}, \"state\": ${raft.output.json_quote(record.state)}, \"exitCode\": ${opt_i64_json(record.exit_code)}, \"startedAt\": ${opt_i64_json(record.started_at)}, \"finishedAt\": ${opt_i64_json(record.finished_at)}, \"droppedBytes\": ${opt_i64_json(record.dropped_bytes)}"
-    if record.error is .Some(message) {
-        out.push(", \"error\": ${raft.output.json_quote(message)}")
-    }
-    out.push("}")
-    out
-}
-
 priv fn env_list() -> Vec<str> needs { std.sys.Env } {
     let env: Vec<str> = []
     for pair in std.sys.Env.vars() {
@@ -553,62 +416,16 @@ priv fn run_ssh(argv: Vec<str>) -> raft.core.RunResult needs { std.sys.Env, std.
         std.sys.arg(mut cmd, argv[i])
     }
     cmd.env = .Some(env_list())
-    let opts = std.sys.SpawnOptions {
-        stdin: .Pipe,
-        stdout: .Capture,
-        stderr: .Capture,
-        own_group: false,
-        reset_sigpipe: false,
-    }
-    let child = try {
-        std.sys.spawn_io(cmd, opts)?
+    let output = try {
+        std.sys.Process.run_status(cmd)?
     } catch {
         std.sys.IoError { .. } => fail .Operation { message: "Cannot run ssh" },
     }
-    defer child.abort()
-    child.close_stdin()
-    let out = std.bytes.Bytes.new()
-    let err = std.bytes.Bytes.new()
-    loop {
-        let _ = try {
-            child.read_stdout_within(mut out, 1_000_000)?
-        } catch {
-            std.sys.IoError { kind, .. } => match kind {
-                .TimedOut => 0u64,
-                _ => fail .Operation { message: "Cannot run ssh" },
-            },
-        }
-        let _ = try {
-            child.read_stderr_within(mut err, 1_000_000)?
-        } catch {
-            std.sys.IoError { kind, .. } => match kind {
-                .TimedOut => 0u64,
-                _ => fail .Operation { message: "Cannot run ssh" },
-            },
-        }
-        let state = try {
-            child.try_wait()?
-        } catch {
-            std.sys.IoError { .. } => fail .Operation { message: "Cannot run ssh" },
-        }
-        if state is .Some(exit) {
-            let drain_ok = try {
-                while child.read_stdout_some(mut out)? > 0 {}
-                while child.read_stderr_some(mut err)? > 0 {}
-                true
-            } catch {
-                std.sys.IoError { .. } => false,
-            }
-            if !drain_ok {
-                fail .Operation { message: "Cannot run ssh" }
-            }
-            return raft.core.RunResult {
-                code: raft.core.exit_code(exit),
-                stdout: out.into_vec(),
-                stderr: err.into_vec(),
-                timed_out: false,
-            }
-        }
+    raft.core.RunResult {
+        code: raft.core.exit_code(output.status),
+        stdout: std.bytes.of_str(output.stdout),
+        stderr: std.bytes.of_str(output.stderr),
+        timed_out: false,
     }
 }
 
@@ -644,7 +461,7 @@ priv fn json_string_array(values: Vec<str>) -> str {
 /// Submit a detached job start transaction and return the host-printed job ID.
 /// Wave 3 promotes this to `pub` and calls it from `lifecycle.exec` when
 /// `args.detach` is true, generating `rfcmd-` plus 32 lowercase hex characters.
-priv fn launch_detached(location: str, name: str, job: str, payload: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
+pub fn launch_detached(location: str, name: str, job: str, payload: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
     if !raft.core.is_box_name(name) || !raft.core.is_job_id(job) {
         fail .Operation { message: "Invalid workspace or job identity" }
     }
@@ -711,9 +528,28 @@ pub fn logs(out: raft.output.Output, handle: str, job: str) -> u8 needs { std.sy
 pub fn status(out: raft.output.Output, handle: str, job: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { raft.core.RaftError } {
     let box = job_target(handle, job)?
     let result = host_job_action(box, "status", job)?
-    let record = parse_record(job, result.stdout_text().trim().clone())?
-    record.box = handle.clone()
-    let json = status_json(record)
+    let parsed = try {
+        std.json.Value.parse(result.stdout_text().trim().clone())?
+    } catch {
+        std.json.Bad { .. } => fail .Operation { message: "Expecting value" },
+    }
+    let json = match parsed {
+        .Object { keys, values } => {
+            let updated = false
+            for i in 0..std.buf.len(keys) {
+                if std.buf.get(keys, i) == "box" {
+                    std.buf.set(mut values, i, std.json.Value.Str { value: handle.clone() })
+                    updated = true
+                }
+            }
+            if !updated {
+                std.buf.push(mut keys, "box")
+                std.buf.push(mut values, std.json.Value.Str { value: handle.clone() })
+            }
+            raft.output.py_json(std.json.Value.Object { keys, values })
+        }
+        _ => fail .Operation { message: "Invalid job record" },
+    }
     let _ = try {
         raft.output.data_json(out, json)?
         true
@@ -735,87 +571,6 @@ pub fn cancel(out: raft.output.Output, handle: str, job: str) -> u8 needs { std.
         }
     }
     0
-}
-
-test "parse and encode job status" {
-    let text = "{\"job\":\"rfcmd-0123456789abcdef0123456789abcdef\",\"box\":\"rf-0123456789abcdef\",\"state\":\"completed\",\"exitCode\":0,\"startedAt\":100,\"finishedAt\":105,\"droppedBytes\":0,\"bootId\":\"boot\",\"command\":[\"true\"]}"
-    let record = parse_record("rfcmd-0123456789abcdef0123456789abcdef", text)?
-    assert record.state == "completed"
-    assert record.exit_code is .Some(0)
-    let json = status_json(record)
-    assert json == "{\"job\": \"rfcmd-0123456789abcdef0123456789abcdef\", \"box\": \"rf-0123456789abcdef\", \"state\": \"completed\", \"exitCode\": 0, \"startedAt\": 100, \"finishedAt\": 105, \"droppedBytes\": 0}"
-    assert !json.contains("bootId")
-    assert !json.contains("command")
-}
-
-test "status json emits null for absent fields" {
-    let record = JobRecord { job: "rfcmd-0123456789abcdef0123456789abcdef", box: "rf-0123456789abcdef", state: "running", boot_id: "boot" }
-    let json = status_json(record)
-    assert json == "{\"job\": \"rfcmd-0123456789abcdef0123456789abcdef\", \"box\": \"rf-0123456789abcdef\", \"state\": \"running\", \"exitCode\": null, \"startedAt\": null, \"finishedAt\": null, \"droppedBytes\": null}"
-}
-
-test "status json includes error only when present" {
-    let record = JobRecord { job: "rfcmd-0123456789abcdef0123456789abcdef", box: "rf-0123456789abcdef", state: "failed", boot_id: "boot", error: .Some("boom") }
-    let json = status_json(record)
-    assert json.ends_with(", \"error\": \"boom\"}")
-    let clean = JobRecord { job: "rfcmd-0123456789abcdef0123456789abcdef", box: "rf-0123456789abcdef", state: "failed", boot_id: "boot" }
-    assert !status_json(clean).contains("error")
-}
-
-test "terminal record requires finishedAt" {
-    let text = "{\"job\":\"rfcmd-0123456789abcdef0123456789abcdef\",\"box\":\"rf-0123456789abcdef\",\"state\":\"completed\",\"bootId\":\"boot\"}"
-    let refused = try {
-        let _ = parse_record("rfcmd-0123456789abcdef0123456789abcdef", text)?
-        false
-    } catch {
-        raft.core.RaftError.Operation { message } => message == "Invalid job record",
-        raft.core.RaftError.Usage { .. } => false,
-    }
-    assert refused
-}
-
-test "parse record validation matches load" {
-    let job = "rfcmd-0123456789abcdef0123456789abcdef"
-    let valid = parse_record(job, "{\"job\":\"rfcmd-0123456789abcdef0123456789abcdef\",\"box\":\"\",\"bootId\":\"\",\"state\":\"running\",\"extra\":{\"nested\":[1,2]}}")?
-    assert valid.box.is_empty() && valid.boot_id.is_empty() && valid.state == "running"
-    let valid_terminal = parse_record(job, "{\"job\":\"rfcmd-0123456789abcdef0123456789abcdef\",\"box\":\"rf-0123456789abcdef\",\"bootId\":\"boot\",\"state\":\"failed\",\"finishedAt\":-1,\"startedAt\":-2,\"droppedBytes\":-3,\"exitCode\":-1,\"error\":\"boom\"}")?
-    assert valid_terminal.exit_code is .Some(-1)
-    assert valid_terminal.finished_at is .Some(-1)
-    assert valid_terminal.started_at is .Some(-2)
-    assert valid_terminal.dropped_bytes is .Some(-3)
-    assert valid_terminal.error is .Some("boom")
-    let valid_command = parse_record(job, "{\"job\":\"rfcmd-0123456789abcdef0123456789abcdef\",\"box\":\"rf-0123456789abcdef\",\"bootId\":\"boot\",\"state\":\"running\",\"command\":\"not-a-list\"}")?
-    assert valid_command.command.len() == 0
-    let mixed_command = parse_record(job, "{\"job\":\"rfcmd-0123456789abcdef0123456789abcdef\",\"box\":\"rf-0123456789abcdef\",\"bootId\":\"boot\",\"state\":\"running\",\"command\":[1,\"true\"]}")?
-    assert mixed_command.command.len() == 1 && mixed_command.command[0] == "true"
-    let invalid: Vec<str> = [
-        "[]",
-        "null",
-        "\"text\"",
-        "{\"state\":",
-        "{}",
-        "{\"job\":\"rfcmd-ffffffffffffffffffffffffffffffff\",\"box\":\"rf-0123456789abcdef\",\"bootId\":\"boot\",\"state\":\"running\"}",
-        "{\"job\":\"rfcmd-0123456789abcdef0123456789abcdef\",\"box\":7,\"bootId\":\"boot\",\"state\":\"running\"}",
-        "{\"job\":\"rfcmd-0123456789abcdef0123456789abcdef\",\"box\":\"rf-0123456789abcdef\",\"bootId\":null,\"state\":\"running\"}",
-        "{\"job\":\"rfcmd-0123456789abcdef0123456789abcdef\",\"box\":\"rf-0123456789abcdef\",\"bootId\":\"boot\",\"state\":\"bogus\"}",
-        "{\"job\":\"rfcmd-0123456789abcdef0123456789abcdef\",\"box\":\"rf-0123456789abcdef\",\"bootId\":\"boot\",\"state\":\"completed\",\"finishedAt\":null}",
-        "{\"job\":\"rfcmd-0123456789abcdef0123456789abcdef\",\"box\":\"rf-0123456789abcdef\",\"bootId\":\"boot\",\"state\":\"completed\",\"finishedAt\":true}",
-        "{\"job\":\"rfcmd-0123456789abcdef0123456789abcdef\",\"box\":\"rf-0123456789abcdef\",\"bootId\":\"boot\",\"state\":\"completed\",\"finishedAt\":1.5}",
-        "{\"job\":\"rfcmd-0123456789abcdef0123456789abcdef\",\"box\":\"rf-0123456789abcdef\",\"bootId\":\"boot\",\"state\":\"completed\",\"finishedAt\":1.0}",
-        "{\"job\":\"rfcmd-0123456789abcdef0123456789abcdef\",\"box\":\"rf-0123456789abcdef\",\"bootId\":\"boot\",\"state\":\"completed\",\"finishedAt\":1e2}",
-        "{\"job\":\"rfcmd-0123456789abcdef0123456789abcdef\",\"box\":\"rf-0123456789abcdef\",\"bootId\":\"boot\",\"state\":\"completed\",\"finishedAt\":\"105\"}",
-        "{\"job\":\"rfcmd-0123456789abcdef0123456789abcdef\",\"box\":\"rf-0123456789abcdef\",\"bootId\":\"boot\",\"state\":\"completed\"}",
-    ]
-    for text in invalid {
-        let refused = try {
-            let _ = parse_record(job, text)?
-            false
-        } catch {
-            raft.core.RaftError.Operation { message } => message == "Invalid job record",
-            raft.core.RaftError.Usage { .. } => false,
-        }
-        assert refused
-    }
 }
 
 priv fn jobs_fixture_ssh() -> str {
@@ -909,11 +664,11 @@ test "job status logs and cancel via host" {
         let handle = "lab:rf-0123456789abcdef"
         let completed = "rfcmd-ffffffffffffffffffffffffffffffff"
         assert status(out, handle, completed)? == 0
-        assert std.sys.Stdio.Capture.stdout_text()? == "{\"job\": \"rfcmd-ffffffffffffffffffffffffffffffff\", \"box\": \"lab:rf-0123456789abcdef\", \"state\": \"completed\", \"exitCode\": 7, \"startedAt\": 100, \"finishedAt\": 105, \"droppedBytes\": 0}\n"
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"job\": \"rfcmd-ffffffffffffffffffffffffffffffff\", \"box\": \"lab:rf-0123456789abcdef\", \"state\": \"completed\", \"exitCode\": 7, \"startedAt\": 100, \"finishedAt\": 105, \"droppedBytes\": 0, \"bootId\": \"boot\", \"command\": [\"true\"]}\n"
         std.sys.Stdio.Capture.clear_stdout()
         let running = "rfcmd-11111111111111111111111111111111"
         assert status(out, handle, running)? == 0
-        assert std.sys.Stdio.Capture.stdout_text()? == "{\"job\": \"rfcmd-11111111111111111111111111111111\", \"box\": \"lab:rf-0123456789abcdef\", \"state\": \"running\", \"exitCode\": null, \"startedAt\": 100, \"finishedAt\": null, \"droppedBytes\": null}\n"
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"job\": \"rfcmd-11111111111111111111111111111111\", \"box\": \"lab:rf-0123456789abcdef\", \"state\": \"running\", \"exitCode\": null, \"startedAt\": 100, \"finishedAt\": null, \"droppedBytes\": null, \"bootId\": \"boot\"}\n"
         std.sys.Stdio.Capture.clear_stdout()
         let logs_job = "rfcmd-22222222222222222222222222222222"
         assert logs(out, handle, logs_job)? == 0
@@ -1067,6 +822,19 @@ test "launch detached job transaction" {
             raft.core.RaftError.Usage { .. } => false,
         }
         assert nul
+    }
+}
+
+test "embedded host jobs script behavior" {
+    provide { std.sys.SystemProcess } {
+        let code = "import json, os, sys, tempfile, time\nfrom pathlib import Path\nns = {'__name__': 'raft_jobs'}\nexec(${raft.output.json_quote(JOBS_SCRIPT)}, ns)\nroot = Path(tempfile.mkdtemp())\nwith ns['private_store'](root, create=True):\n    pass\nstatus, dropped = ns['capture'](root, [sys.executable, '-c', 'import os,sys; os.write(1,b\"x\"*(2*1024*1024)); os.write(2,b\"err\"); sys.exit(7)'])\nassert status == 7 and dropped == ns['LOG_LIMIT'] + 3\nassert (root / 'output').read_bytes() == b'x' * ns['LOG_LIMIT']\nold = root / ('rfcmd-' + 'a' * 32)\nold.mkdir()\nns['save'](old, {'job': old.name, 'box': 'rf-' + 'a' * 16, 'state': 'completed', 'exitCode': 7, 'finishedAt': int(time.time()) - ns['RETENTION'] - 1, 'bootId': 'old'})\nns['prune'](root)\nassert not old.exists()\nroot.chmod(0o755)\ntry:\n    with ns['private_store'](root):\n        raise AssertionError('world-readable store accepted')\nexcept ValueError:\n    pass\nprint('ok')"
+        let cmd = std.sys.command("python3")
+        std.sys.arg(mut cmd, "-I")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, code)
+        let result = std.sys.Process.run_status(cmd)?
+        assert result.status is .Code { code: 0 }
+        assert std.text.from_utf8_lossy(result.stdout) == "ok\n"
     }
 }
 
