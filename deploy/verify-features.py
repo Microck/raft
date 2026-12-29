@@ -584,6 +584,7 @@ def verify_exec_stdin(create):
 def verify_note_policy(location, create, listed_note, fixtures):
     """Require note fields on the host, prove every note path honors it, then clear it."""
     source = create("--memory", "1GiB", "--purpose", "Policy fork source")
+    live.wait_running(source)
     live.raft("stop", source)
     changed = live.raft("policy", location, "--require", "purpose,owner")
     try:
@@ -640,6 +641,9 @@ def verify_retention(location, create, exists, worker):
     kept = create("--memory", "1GiB", "--purpose", "Retention: recently stopped box")
     expired = create("--memory", "1GiB", "--purpose", "Retention: long stopped box")
     unrecorded = create("--memory", "1GiB", "--purpose", "Retention: box stopped outside Raft")
+    live.wait_running(kept)
+    live.wait_running(expired)
+    live.wait_running(unrecorded)
     live.raft("stop", kept)
     live.raft("stop", expired)
     # A native stop records no stop time; the worker starts that box's clock.
@@ -957,6 +961,7 @@ def verify(location, isolated_worker=False):
             fork_args.append("--disposable")
         fork = live.raft(*fork_args).stdout.strip()
         fixtures.append(fork)
+        live.wait_running(fork)
         assert metadata(fork)["expanded_config"]["limits.memory"] == "1GiB"
         assert listed_note(fork) == {"purpose": "Feature verification"}, "fork lost the note"
         assert metadata(fork)["expanded_config"]["limits.cpu"] == "1"
@@ -1012,6 +1017,8 @@ def verify(location, isolated_worker=False):
         assert not exists(disposable)
         recent = create("--memory", "1GiB")
         old = create("--memory", "1GiB")
+        live.wait_running(recent)
+        live.wait_running(old)
         live.raft("stop", recent)
         live.raft("stop", old)
         _, old_name = parse_handle(old)
