@@ -1,6 +1,6 @@
 Package {
     name: "raft"
-    version: "0.15.0"
+    version: "0.15.1"
     entry: "raft.main"
     toolchain: "0.0.26"
     ffi: Ffi { symbols: ["syscall", "renamex_np", "MoveFileExW", "GetLastError"] }

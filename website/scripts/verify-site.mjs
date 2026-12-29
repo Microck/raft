@@ -81,6 +81,7 @@ try {
     '/docs/releases/0.12.1',
     '/docs/releases/0.13.0',
     '/docs/releases/0.14.0',
+    '/docs/releases/0.15.1',
     '/docs/releases/0.15.0',
   ];
   const targets = new Set();

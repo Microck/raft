@@ -1,7 +1,7 @@
 /// Shared constants, data types, validation and formatting for the Raft CLI.
 namespace raft.core
 
-pub const VERSION: str = "0.15.0"
+pub const VERSION: str = "0.15.1"
 pub const PROJECT: str = "raft"
 pub const MIB: u64 = 1_048_576
 pub const GIB: u64 = 1_073_741_824

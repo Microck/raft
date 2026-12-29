@@ -12,12 +12,13 @@ import sys
 
 # Disallow x86-64-v3 (AVX/AVX2/BMI1/BMI2/FMA/F16C/MOVBE/LZCNT) instructions so
 # binaries run cleanly on older x86-64 CPUs such as Intel Sandy Bridge-E (i7-3820).
+# LLVM's AT&T output adds a size suffix that GNU objdump omits (andnl, shlxq).
 # Note: GNU objdump prints baseline x86-64 `rep bsf` (f3 0f bc) as `tzcnt`; pre-BMI1
 # CPUs ignore the f3 prefix and execute `bsf` identically for non-zero inputs.
 X86_V3_MNEMONIC = re.compile(
     r"^\s*[0-9a-f]+:\s+(?:[0-9a-f]{2}\s+)+"
     r"\s*(v(?!err\b|erw\b)[a-z0-9]+|andn|bextr|blsi|blsmsk|blsr|bzhi|"
-    r"mulx|pdep|pext|rorx|sarx|shlx|shrx|lzcnt|movbe|fma[a-z0-9]*)\b"
+    r"mulx|pdep|pext|rorx|sarx|shlx|shrx|lzcnt|movbe|fma[a-z0-9]*)[wlq]?\b"
 )
 INSTRUCTION = re.compile(r"^\s*[0-9a-f]+:\s+[0-9a-f]{2}", re.MULTILINE)
 ARM64_DOTPROD_MNEMONIC = re.compile(r"^\s*[0-9a-f]+:\s+[0-9a-f]{8}\s+(?:udot|sdot)\b")
