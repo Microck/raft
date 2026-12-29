@@ -2101,7 +2101,8 @@ priv fn write_fake_ssh(bin: str) -> str needs { std.sys.Fs } fails { std.sys.IoE
 }
 
 priv fn test_temp_dir(prefix: str) -> str needs { std.sys.Fs } fails { raft.core.RaftError } {
-    make_unique_dir("/tmp", prefix)?
+    let dir = make_unique_dir("/tmp", prefix)?
+    resolve_allow_missing(dir)?
 }
 
 test "transfer reader counts physical bytes" {
