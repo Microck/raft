@@ -924,6 +924,7 @@ def verify(location, isolated_worker=False):
         assert metadata(box)["config"].get("user.raft.stopped-at")
         live.raft("snapshot", box, "prepared")
         live.raft("resume", box, "--ttl", "1800", "--cpu", "2", "--memory", "4GiB")
+        live.wait_running(box)
         resized = metadata(box)
         assert resized["expanded_config"]["limits.cpu"] == "2"
         assert resized["expanded_config"]["limits.memory"] == "4GiB"

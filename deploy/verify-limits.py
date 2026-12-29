@@ -484,6 +484,7 @@ def disk_checks(location):
         reserved = own_pool(location)["reservedBytes"] - before["reservedBytes"]
         assert reserved == (2 * DISK_GIB + image_gib) * GIB, reserved
         command("resume", recovered, "--ttl", "600")
+        live.wait_running(recovered)
         assert disk_size(recovered)[0] == total
         print(
             f"{location}: own disk kept by fork, template, snapshot and backup/recover", flush=True

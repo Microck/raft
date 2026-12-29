@@ -212,8 +212,8 @@ def verify(source, target, directory, development_image=False):
             assert not metadata["config"].get("user.raft.expires")
             assert "checkpoint" in live.raft("snapshots", restored).stdout
             live.raft("resume", restored, "--ttl", "600")
+            live.wait_running(restored)
             if development_image:
-                live.wait_running(restored)
                 assert (
                     live.execute(
                         restored,
@@ -238,11 +238,13 @@ def verify(source, target, directory, development_image=False):
             live.raft("stop", restored)
             live.raft("restore", restored, "checkpoint")
             live.raft("resume", restored, "--ttl", "600")
+            live.wait_running(restored)
             assert live.execute(restored, "cat", "/workspace/proof") == "raft-backup-proof"
             restored_config = json.loads(live.raft("info", restored).stdout)["config"]
             assert restored_config["volatile.eth0.hwaddr"] != source_config["volatile.eth0.hwaddr"]
             if source == target:
                 live.raft("resume", box, "--ttl", "600")
+                live.wait_running(box)
                 original_ip = wait_address(box)
                 recovered_ip = wait_address(restored)
                 assert original_ip != recovered_ip

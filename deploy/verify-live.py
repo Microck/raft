@@ -1033,6 +1033,7 @@ def verify(location, extended=False, restart_incus=False, reboot_host=False):
         else:
             raise RuntimeError("Automatic host expiry did not stop the child")
         raft("resume", child, "--ttl", "300")
+        wait_running(child)
         assert execute(child, "cat", "/workspace/persistent") == "saved"
         print(f"{location}: scheduled TTL stop retained disk and resumed successfully", flush=True)
         incus(
@@ -1046,6 +1047,7 @@ def verify(location, extended=False, restart_incus=False, reboot_host=False):
         raft("gc")
         assert json.loads(raft("info", child).stdout)["status"] == "Stopped"
         raft("resume", child, "--ttl", "2592000")
+        wait_running(child)
         assert execute(child, "cat", "/workspace/persistent") == "saved"
         assert (
             int(json.loads(raft("info", child).stdout)["config"]["user.raft.expires"])
