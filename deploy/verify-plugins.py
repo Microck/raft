@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parent.parent
 
 def resolve_cli():
     if os.environ.get("RAFT_CLI"):
-        return [os.environ["RAFT_CLI"]]
+        return [str(Path(os.environ["RAFT_CLI"]).resolve())]
     built = ROOT / "dist/raft"
     if built.exists():
         return [str(built)]

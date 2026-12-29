@@ -670,15 +670,6 @@ priv fn lock_config(path: str) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { s
     std.sys.Fs.lock_path(path, .Exclusive)?
 }
 
-priv fn remove_file_if_exists(path: str) -> () needs { std.sys.Fs } {
-    let _ = try {
-        std.sys.Fs.remove(path)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-}
-
 priv fn prepare_config(path: str) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { raft.core.RaftError } {
     try {
         ensure_parent_dir(path)?
@@ -700,8 +691,14 @@ priv fn save_config_document(path: str, document: std.json.Value) -> () needs { 
     }
 }
 
-priv fn remove_config_file(path: str) -> () needs { std.sys.Fs } {
-    remove_file_if_exists(path)
+priv fn remove_config_file(path: str) -> () needs { std.sys.Fs } fails { raft.core.RaftError } {
+    let _ = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => false,
+        std.sys.IoError { .. } => fail .Operation { message: "Cannot remove $path" },
+    }
 }
 
 priv fn pretty_json(value: std.json.Value) -> str {
@@ -816,7 +813,7 @@ pub fn set_default_out(out: raft.output.Output, key: str, value: Option<str>) ->
     let document = load_defaults_document(path, Option.Some(key.clone()))?
     let (updated, previous) = update_defaults_document(document, key, normalized)
     if is_empty_object(updated) {
-        remove_config_file(path)
+        remove_config_file(path)?
     } else {
         save_config_document(path, updated)?
     }
@@ -977,7 +974,7 @@ pub fn edit_configuration(edit: ConfigEdit) -> () needs { std.sys.Env, std.sys.F
             let document = load_config_document(path)?
             let updated = object_remove(document, location)
             if is_empty_object(updated) {
-                remove_config_file(path)
+                remove_config_file(path)?
             } else {
                 save_config_document(path, updated)?
             }
@@ -1020,7 +1017,7 @@ pub fn edit_configuration_remove_plugin(location: str) -> () needs { std.sys.Env
     let document = load_config_document(path)?
     let updated = remove_plugin_entry(document, location)?
     if is_empty_object(updated) {
-        remove_config_file(path)
+        remove_config_file(path)?
     } else {
         save_config_document(path, updated)?
     }
@@ -1173,11 +1170,29 @@ priv fn parse_host_policy_value(location: str, value: std.json.Value) -> raft.co
             let hours_opt: Option<u64> = .None
             let since_opt: Option<u64> = .None
             if !hours.is_empty() {
+                let policy_label = "$location: host policy ${raft.core.RETENTION_KEY}=${python_repr_str(hours)} (${raft.core.RETENTION_SINCE_KEY}=${python_repr_str(since)})"
+                let fix_hint = "fix it with raft policy $location --delete-stopped-after HOURS or --delete-stopped-after never"
                 if !is_positive_whole_number(hours) || !is_whole_number(since) {
-                    fail .Operation { message: "$location: host policy ${raft.core.RETENTION_KEY}=${python_repr_str(hours)} (${raft.core.RETENTION_SINCE_KEY}=${python_repr_str(since)}) is not a whole number of hours; fix it with raft policy $location --delete-stopped-after HOURS or --delete-stopped-after never" }
+                    fail .Operation { message: "${policy_label} is not a whole number of hours; ${fix_hint}" }
                 }
-                hours_opt = .Some(std.num.parse_u64(hours) ?? 0)
-                since_opt = .Some(std.num.parse_u64(since) ?? 0)
+                let parsed_hours = try {
+                    std.num.parse_u64(hours)?
+                } catch {
+                    std.Malformed { .. } => fail .Operation { message: "${policy_label} is not a whole number of hours; ${fix_hint}" },
+                    std.Overflow { .. } => fail .Operation { message: "${policy_label} is too large; ${fix_hint}" },
+                }
+                let parsed_since = try {
+                    std.num.parse_u64(since)?
+                } catch {
+                    std.Malformed { .. } => fail .Operation { message: "${policy_label} is not a whole number of hours; ${fix_hint}" },
+                    std.Overflow { .. } => fail .Operation { message: "${policy_label} is too large; ${fix_hint}" },
+                }
+                let max_hours = (std.u64.MAX - parsed_since) / 3600
+                if parsed_hours > max_hours {
+                    fail .Operation { message: "${policy_label} retention deadline overflows; ${fix_hint}" }
+                }
+                hours_opt = .Some(parsed_hours)
+                since_opt = .Some(parsed_since)
             }
             raft.core.HostPolicy {
                 required,
@@ -1583,6 +1598,52 @@ test "parse host policy" {
         raft.core.RaftError.Usage { .. } => false,
     }
     assert malformed
+}
+
+test "parse host policy rejects overflowing retention" {
+    let too_large = try {
+        let _ = parse_host_policy("lab", "{\"user.raft.delete-stopped-after\":\"18446744073709551616\",\"user.raft.delete-stopped-after.since\":\"0\"}")?
+        false
+    } catch {
+        raft.core.RaftError.Operation { message } => message.contains("is too large"),
+        raft.core.RaftError.Usage { .. } => false,
+    }
+    assert too_large
+    let since_too_large = try {
+        let _ = parse_host_policy("lab", "{\"user.raft.delete-stopped-after\":\"48\",\"user.raft.delete-stopped-after.since\":\"18446744073709551616\"}")?
+        false
+    } catch {
+        raft.core.RaftError.Operation { message } => message.contains("is too large"),
+        raft.core.RaftError.Usage { .. } => false,
+    }
+    assert since_too_large
+    let overflow = try {
+        let _ = parse_host_policy("lab", "{\"user.raft.delete-stopped-after\":\"18446744073709551615\",\"user.raft.delete-stopped-after.since\":\"1\"}")?
+        false
+    } catch {
+        raft.core.RaftError.Operation { message } => message.contains("retention deadline overflows"),
+        raft.core.RaftError.Usage { .. } => false,
+    }
+    assert overflow
+}
+
+test "remove config file propagates removal errors" {
+    provide { std.sys.Env.Test, std.sys.SystemFs } {
+        let t = std.test.TempDir.with_prefix("raft-config-remove")?
+        defer t.close_quiet()
+        let path = std.path.join(t.path(), "config.json")
+        remove_config_file(path)?
+        std.sys.Fs.create_dir_mode(path, 0o700)?
+        std.sys.Fs.write(std.path.join(path, "child"), std.bytes.of_str("x"))?
+        let failed = try {
+            remove_config_file(path)?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message == "Cannot remove $path",
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert failed
+    }
 }
 
 test "locations output" {

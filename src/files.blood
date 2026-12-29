@@ -4,6 +4,26 @@ namespace raft.files
 pub const GUEST_PROTOCOL: str = "raft-files/1"
 pub const DOWNLOAD_PREFIX: str = ".raft-"
 pub const TREE_PREFIX: str = ".raft-tree-"
+pub const TRANSFER_TIMED_OUT: str = "Transfer timed out"
+pub const TRANSFER_INTERRUPTED_PREFIX: str = "Transfer interrupted: "
+
+priv fn check_transfer(deadline_ns: u64, poll: () -> Option<u8>) needs { std.sys.Clock } fails { raft.core.RaftError } {
+    if poll() is .Some(sig) {
+        fail .Operation { message: "${TRANSFER_INTERRUPTED_PREFIX}${sig}" }
+    }
+    if deadline_ns != std.u64.MAX && std.sys.Clock.now() >= deadline_ns {
+        fail .Operation { message: TRANSFER_TIMED_OUT }
+    }
+}
+
+priv fn transfer_abort_outcome(message: str) -> Option<raft.host.StepOutcome> {
+    if message == TRANSFER_TIMED_OUT { return .Some(.TimedOut) }
+    if message.starts_with(TRANSFER_INTERRUPTED_PREFIX) {
+        let sig = std.num.parse_u8(message[TRANSFER_INTERRUPTED_PREFIX.len()..].trim()) ?? 1
+        return .Some(.Signalled { number: sig })
+    }
+    .None
+}
 
 /// Counts physical bytes read from a transfer stream, including tar padding.
 @derive(Copy)
@@ -112,6 +132,14 @@ if [ -e "$dest" ] || [ -L "$dest" ]; then
   exit 1
 fi
 if ! mv -n -T -- "$staged" "$dest" 2>/dev/null; then
+  if [ -e "$dest" ] || [ -L "$dest" ]; then
+    echo "Recursive destination already exists: $dest" >&2
+  else
+    echo "Cannot publish $dest" >&2
+  fi
+  exit 1
+fi
+if [ -e "$staged" ] || [ -L "$staged" ]; then
   if [ -e "$dest" ] || [ -L "$dest" ]; then
     echo "Recursive destination already exists: $dest" >&2
   else
@@ -355,8 +383,15 @@ priv fn fs_set_file_mode(fd: std.os.Fd, mode: u32, path: str) needs { std.sys.Fs
     }
 }
 
+priv fn mtime_ns(mtime: i64) -> i64 {
+    let max_sec = std.i64.MAX / 1_000_000_000
+    let min_sec = std.i64.MIN / 1_000_000_000
+    let bounded = if mtime > max_sec { max_sec } else if mtime < min_sec { min_sec } else { mtime }
+    bounded * 1_000_000_000
+}
+
 priv fn fs_set_times_fd(fd: std.os.Fd, mtime: i64, path: str) needs { std.sys.Fs } fails { raft.core.RaftError } {
-    let ts = std.time.Timestamp { ns: mtime * 1_000_000_000 }
+    let ts = std.time.Timestamp { ns: mtime_ns(mtime) }
     try {
         std.sys.Fs.set_times_fd(fd, .At { value: ts }, .At { value: ts })?
     } catch {
@@ -365,7 +400,7 @@ priv fn fs_set_times_fd(fd: std.os.Fd, mtime: i64, path: str) needs { std.sys.Fs
 }
 
 priv fn fs_set_times(path: str, mtime: i64) needs { std.sys.Fs } fails { raft.core.RaftError } {
-    let ts = std.time.Timestamp { ns: mtime * 1_000_000_000 }
+    let ts = std.time.Timestamp { ns: mtime_ns(mtime) }
     try {
         std.sys.Fs.set_times(path, .At { value: ts }, .At { value: ts })?
     } catch {
@@ -505,25 +540,21 @@ pub fn safe_member(member: TarMember, destination: str) -> TarMember needs { std
             let m = if (mode & 0o100) == 0 { mode & 0o666 } else { mode }
             m | 0o600
         }
-        .Dir | .Symlink => 0,
+        .Dir => 0o755,
+        .Symlink => 0o644,
         .Special => 0,
     }
     let linkname = member.linkname.clone()
-    let mut_link = linkname
     if member.kind is .Symlink || member.kind is .Hardlink {
-        if mut_link.starts_with("/") {
-            fail .Operation { message: "${mut_name} has an absolute link target '${mut_link}'" }
-        }
-        let normalized = normpath(mut_link)
-        if normalized != mut_link {
-            mut_link = normalized
+        if linkname.starts_with("/") {
+            fail .Operation { message: "${mut_name} has an absolute link target '${linkname}'" }
         }
         let link_target = if member.kind is .Symlink {
             let link_dir = dirname(mut_name)
             let base = if link_dir.is_empty() { dest_path.clone() } else { join_path(dest_path, link_dir) }
-            resolve_allow_missing(join_path(base, mut_link))?
+            resolve_allow_missing(join_path(base, linkname))?
         } else {
-            resolve_allow_missing(join_path(dest_path, mut_link))?
+            resolve_allow_missing(join_path(dest_path, linkname))?
         }
         if !within(dest_path, link_target) {
             fail .Operation { message: "${mut_name} would link to '${link_target}', which is outside the destination" }
@@ -532,7 +563,7 @@ pub fn safe_member(member: TarMember, destination: str) -> TarMember needs { std
     TarMember {
         name: mut_name,
         kind: member.kind,
-        linkname: mut_link,
+        linkname: linkname,
         mode: filtered_mode,
         size: member.size,
         mtime: member.mtime,
@@ -687,10 +718,11 @@ priv fn write_member_fd(fd: std.os.Fd, path: str, member: TarMember, data: [u8])
     }
 }
 
-priv fn write_file_member_fd(fd: std.os.Fd, path: str, member: TarMember, source_fd: std.os.Fd, source_path: str) needs { std.sys.Fs } fails { raft.core.RaftError } {
+priv fn write_file_member_fd(fd: std.os.Fd, path: str, member: TarMember, source_fd: std.os.Fd, source_path: str, deadline_ns: u64, poll: () -> Option<u8>) needs { std.sys.Fs, std.sys.Clock } fails { raft.core.RaftError } {
     write_member_header_fd(fd, path, member)?
     let total: u64 = 0
     while total < member.size {
+        check_transfer(deadline_ns, poll)?
         let remaining = member.size - total
         let want = if remaining > 65_536 { 65_536 } else { remaining }
         let chunk = std.bytes.Bytes.with_capacity(want)
@@ -818,8 +850,9 @@ priv fn add_allowed_parents(mut allowed: Map<str, bool>, path: str) {
     }
 }
 
-priv fn pack_dir(fd: std.os.Fd, archive_path: str, source_root: str, move dir: std.os.DirFd, name: str, allowed: Option<Map<str, bool>>, exclude: Option<(u64, u64)>, mut inodes: Map<str, str>) needs { std.sys.Fs, std.os.Libc } fails { raft.core.RaftError } {
+priv fn pack_dir(fd: std.os.Fd, archive_path: str, source_root: str, move dir: std.os.DirFd, name: str, allowed: Option<Map<str, bool>>, exclude: Option<(u64, u64)>, mut inodes: Map<str, str>, deadline_ns: u64, poll: () -> Option<u8>) needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { raft.core.RaftError } {
     defer std.os.DirFd.close_quiet(move dir)
+    check_transfer(deadline_ns, poll)?
     if allowed is .Some(map) {
         let normalized_name = normpath(name)
         if !map.contains(normalized_name) {
@@ -842,8 +875,8 @@ priv fn pack_dir(fd: std.os.Fd, archive_path: str, source_root: str, move dir: s
         size: 0,
         mtime,
     }
-    let _ = safe_member(member, source_root)?
-    write_member_fd(fd, archive_path, member, [])?
+    let filtered = safe_member(member, source_root)?
+    write_member_fd(fd, archive_path, filtered, [])?
     let raw = dir.raw_fd()
     let listing = if (std.os.target() is .Linux) || (std.os.target() is .MacOs) {
         let fd_path = if std.os.target() is .Linux { "/proc/self/fd/${raw}" } else { "/dev/fd/${raw}" }
@@ -870,6 +903,7 @@ priv fn pack_dir(fd: std.os.Fd, archive_path: str, source_root: str, move dir: s
     }
     children.sort()
     for child in children {
+        check_transfer(deadline_ns, poll)?
         let child_name = if name == "." { "./${child}" } else { "${name}/${child}" }
         if allowed is .Some(map) {
             let normalized_child = normpath(child_name)
@@ -905,8 +939,8 @@ priv fn pack_dir(fd: std.os.Fd, archive_path: str, source_root: str, move dir: s
                     size: 0,
                     mtime: 0,
                 }
-                let _ = safe_member(member, source_root)?
-                write_member_fd(fd, archive_path, member, [])?
+                let filtered = safe_member(member, source_root)?
+                write_member_fd(fd, archive_path, filtered, [])?
             }
             .Dir => {
                 let child_bytes = std.bytes.of_str(child)
@@ -928,7 +962,7 @@ priv fn pack_dir(fd: std.os.Fd, archive_path: str, source_root: str, move dir: s
                     fail .Operation { message: "Directory transfer escaped source tree: $child_name" }
                 }
                 let child_dir = std.os.DirFd.from_raw(std.os.into_raw(move child_fd))
-                pack_dir(fd, archive_path, source_root, move child_dir, child_name, allowed, exclude, mut inodes)?
+                pack_dir(fd, archive_path, source_root, move child_dir, child_name, allowed, exclude, mut inodes, deadline_ns, poll)?
             }
             .File => {
                 let child_bytes = std.bytes.of_str(child)
@@ -959,8 +993,8 @@ priv fn pack_dir(fd: std.os.Fd, archive_path: str, source_root: str, move dir: s
                                 size: 0,
                                 mtime,
                             }
-                            let _ = safe_member(member, source_root)?
-                            write_member_fd(fd, archive_path, member, [])?
+                            let filtered = safe_member(member, source_root)?
+                            write_member_fd(fd, archive_path, filtered, [])?
                             continue
                         }
                         .None => {}
@@ -976,8 +1010,8 @@ priv fn pack_dir(fd: std.os.Fd, archive_path: str, source_root: str, move dir: s
                     size: cst.len,
                     mtime,
                 }
-                let _ = safe_member(member, source_root)?
-                write_file_member_fd(fd, archive_path, member, child_fd, child_name)?
+                let filtered = safe_member(member, source_root)?
+                write_file_member_fd(fd, archive_path, filtered, child_fd, child_name, deadline_ns, poll)?
             }
             .Other => {
                 fail .Operation { message: "Directory transfers reject special files: $child_name" }
@@ -986,8 +1020,9 @@ priv fn pack_dir(fd: std.os.Fd, archive_path: str, source_root: str, move dir: s
     }
 }
 
-/// Pack a directory into an uncompressed PAX/USTAR tar archive file.
-pub fn pack_directory_file(source: str, include: Option<Vec<str>>, archive_path: str) -> () needs { std.sys.Fs, std.os.Libc } fails { raft.core.RaftError } {
+/// Pack a directory into an uncompressed PAX/USTAR tar archive file while honoring a deadline and cancellation poll.
+pub fn pack_directory_file_with(source: str, include: Option<Vec<str>>, archive_path: str, deadline_ns: u64, poll: () -> Option<u8>) -> () needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { raft.core.RaftError } {
+    check_transfer(deadline_ns, poll)?
     let resolved = resolve_allow_missing(source)?
     let st = match try_stat(resolved) {
         .Some(value) => value,
@@ -1027,13 +1062,13 @@ pub fn pack_directory_file(source: str, include: Option<Vec<str>>, archive_path:
         std.os.Errno { .. } => fail .Operation { message: "Cannot open $resolved" },
     }
     let inodes: Map<str, str> = Map.new()
-    pack_dir(fd, archive_path, resolved, move root_dir, ".", allowed, exclude, mut inodes)?
+    pack_dir(fd, archive_path, resolved, move root_dir, ".", allowed, exclude, mut inodes, deadline_ns, poll)?
     let zero = std.Vec.zeroed_u8(1024)
     write_all_fd(fd, zero.view_of(), archive_path)?
 }
 
 /// Pack a directory into an uncompressed PAX/USTAR tar archive.
-priv fn pack_directory(source: str, include: Option<Vec<str>>) -> Vec<u8> needs { std.sys.Fs, std.os.Libc } fails { raft.core.RaftError } {
+priv fn pack_directory(source: str, include: Option<Vec<str>>) -> Vec<u8> needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { raft.core.RaftError } {
     let dir = make_unique_dir("/tmp", "raft-pack-")?
     defer cleanup_tree(dir)
     let archive_path = join_path(dir, "archive.tar")
@@ -1043,7 +1078,7 @@ priv fn pack_directory(source: str, include: Option<Vec<str>>) -> Vec<u8> needs 
         std.sys.IoError { .. } => fail .Operation { message: "Cannot create temporary archive" },
     }
     std.sys.Fs.close_quiet(move fd)
-    pack_directory_file(source, include, archive_path)?
+    pack_directory_file_with(source, include, archive_path, std.u64.MAX, { => Option.None })?
     fs_read(archive_path)?
 }
 
@@ -1073,14 +1108,23 @@ priv fn cstr_field(block: [u8], start: u64, len: u64) -> str fails { raft.core.R
 priv fn parse_tar_number(block: [u8], start: u64, len: u64) -> i64 fails { raft.core.RaftError } {
     let first = block[start]
     if (first & 0x80) != 0 {
-        let first7: i64 = if (first & 0x40) != 0 {
+        let negative = (first & 0x40) != 0
+        let mut_value: i64 = if negative {
             (first & 0x7f).to_i64() - 128
         } else {
             (first & 0x7f).to_i64()
         }
-        let mut_value = first7
+        let min_div = std.i64.MIN / 256
         for i in 1..len {
-            mut_value = mut_value * 256 + block[start + i].to_i64()
+            let digit = block[start + i].to_i64()
+            if mut_value >= 0 {
+                if mut_value > (std.i64.MAX - digit) / 256 {
+                    fail .Operation { message: "Tar numeric field overflows" }
+                }
+            } else if mut_value < min_div {
+                fail .Operation { message: "Tar numeric field overflows" }
+            }
+            mut_value = mut_value * 256 + digit
         }
         return mut_value
     }
@@ -1090,8 +1134,8 @@ priv fn parse_tar_number(block: [u8], start: u64, len: u64) -> i64 fails { raft.
         mut_start += 1
     }
     if mut_start >= end { return 0 }
-    let value: u64 = 0
-    let mut_value = value
+    let max_i64 = std.i64.MAX.to_u64()
+    let mut_value: u64 = 0
     let mut_i = mut_start
     while mut_i < end {
         let b = block[mut_i]
@@ -1099,7 +1143,11 @@ priv fn parse_tar_number(block: [u8], start: u64, len: u64) -> i64 fails { raft.
         if b < '0' || b > '7' {
             fail .Operation { message: "Invalid tar numeric field" }
         }
-        mut_value = mut_value * 8 + (b - '0').to_u64()
+        let digit = (b - '0').to_u64()
+        if mut_value > (max_i64 - digit) / 8 {
+            fail .Operation { message: "Tar numeric field overflows" }
+        }
+        mut_value = mut_value * 8 + digit
         mut_i += 1
     }
     mut_value.to_i64()
@@ -1283,7 +1331,8 @@ priv fn ensure_parent_dirs(path: str) needs { std.sys.Fs } fails { raft.core.Raf
     fs_make_dir_all(parent)?
 }
 
-priv fn extract_member(fd: std.os.Fd, cursor: TarCursor, member: TarMember, staged: str, mut dirs: Vec<DirFixup>, total_size: u64, archive_path: str) -> TarCursor needs { std.sys.Fs } fails { raft.core.RaftError } {
+priv fn extract_member(fd: std.os.Fd, cursor: TarCursor, member: TarMember, staged: str, mut dirs: Vec<DirFixup>, total_size: u64, archive_path: str, deadline_ns: u64, poll: () -> Option<u8>) -> TarCursor needs { std.sys.Fs, std.sys.Clock } fails { raft.core.RaftError } {
+    check_transfer(deadline_ns, poll)?
     let filtered = safe_member(member, staged)?
     let target_raw = if filtered.name == "." || filtered.name.is_empty() {
         staged.clone()
@@ -1309,6 +1358,7 @@ priv fn extract_member(fd: std.os.Fd, cursor: TarCursor, member: TarMember, stag
             defer std.sys.Fs.close_quiet(move dest_fd)
             let copied: u64 = 0
             while copied < filtered.size {
+                check_transfer(deadline_ns, poll)?
                 let want = if filtered.size - copied > 65_536 { 65_536 } else { filtered.size - copied }
                 let chunk = try {
                     std.sys.Fs.read_exact_at(fd, cursor.offset + copied, want)?
@@ -1378,8 +1428,9 @@ priv fn extract_member(fd: std.os.Fd, cursor: TarCursor, member: TarMember, stag
     }
 }
 
-/// Unpack a tar archive file into a new destination directory without replacing it.
-pub fn unpack_directory_file(archive_path: str, destination: str, expected_size: u64) -> () needs { std.sys.Fs, std.mem.Arena, PublishSys } fails { raft.core.RaftError } {
+/// Unpack a tar archive file into a new destination directory without replacing it while honoring a deadline and cancellation poll.
+pub fn unpack_directory_file_with(archive_path: str, destination: str, expected_size: u64, deadline_ns: u64, poll: () -> Option<u8>) -> () needs { std.sys.Fs, std.mem.Arena, PublishSys, std.sys.Clock } fails { raft.core.RaftError } {
+    check_transfer(deadline_ns, poll)?
     let absolute = if destination.starts_with("/") {
         normpath(destination)
     } else {
@@ -1433,6 +1484,7 @@ pub fn unpack_directory_file(archive_path: str, destination: str, expected_size:
     let mut_longlink = pending_longlink
     let mut_dirs = dirs
     while true {
+        check_transfer(deadline_ns, poll)?
         if mut_cursor.offset >= total_size {
             if mut_longname is .Some(_) || mut_longlink is .Some(_) {
                 fail .Operation { message: "empty header" }
@@ -1536,7 +1588,7 @@ pub fn unpack_directory_file(archive_path: str, destination: str, expected_size:
         mut_pax = []
         mut_longname = Option.None
         mut_longlink = Option.None
-        mut_cursor = extract_member(fd, mut_cursor, mut_member, staged, mut mut_dirs, total_size, archive_path)?
+        mut_cursor = extract_member(fd, mut_cursor, mut_member, staged, mut mut_dirs, total_size, archive_path, deadline_ns, poll)?
     }
     let remaining = total_size - mut_cursor.offset
     mut_cursor.bytes_read += remaining
@@ -1562,17 +1614,18 @@ pub fn unpack_directory_file(archive_path: str, destination: str, expected_size:
             }
         }
     }
+    check_transfer(deadline_ns, poll)?
     publish(staged, resolved_dest)?
 }
 
 /// Unpack a tar archive into a new destination directory without replacing it.
-priv fn unpack_directory(data: [u8], destination: str, expected_size: u64) -> () needs { std.sys.Fs, std.mem.Arena, PublishSys } fails { raft.core.RaftError } {
+priv fn unpack_directory(data: [u8], destination: str, expected_size: u64) -> () needs { std.sys.Fs, std.mem.Arena, PublishSys, std.sys.Clock } fails { raft.core.RaftError } {
     if data.len() == 0 {
         fail .Operation { message: "empty file" }
     }
     let temp = write_temp_file("/tmp", "raft-unpack-", data, 0o600)?
     defer cleanup_file(temp)
-    unpack_directory_file(temp, destination, expected_size)?
+    unpack_directory_file_with(temp, destination, expected_size, std.u64.MAX, { => Option.None })?
 }
 
 // ---------------------------------------------------------------------------
@@ -1743,7 +1796,19 @@ priv fn upload_tree(box: raft.core.BoxHandle, args: raft.cli.TransferArgs, deadl
     let destination = normpath(args.destination)
     let temp = create_temp_file(std.sys.temp_dir(), TREE_PREFIX, 0o600)?
     defer cleanup_file(temp)
-    pack_directory_file(args.source, args.include, temp)?
+    let pack_abort: Option<raft.host.StepOutcome> = try {
+        pack_directory_file_with(args.source, args.include, temp, deadline_ns, poll)?
+        Option.None
+    } catch {
+        raft.core.RaftError.Operation { message } => {
+            match transfer_abort_outcome(message) {
+                .Some(outcome) => Option.Some(outcome),
+                .None => fail .Operation { message },
+            }
+        }
+        raft.core.RaftError.Usage { message } => fail .Operation { message },
+    }
+    if pack_abort is .Some(outcome) { return outcome }
     let st = match try_stat(temp) {
         .Some(value) => value,
         .None => fail .Operation { message: "Cannot inspect temporary archive" },
@@ -1796,7 +1861,19 @@ priv fn download_tree(box: raft.core.BoxHandle, args: raft.cli.TransferArgs, dea
         .Some(value) => value,
         .None => fail .Operation { message: "Cannot inspect temporary archive" },
     }
-    unpack_directory_file(temp, args.destination, st.len)?
+    let unpack_abort: Option<raft.host.StepOutcome> = try {
+        unpack_directory_file_with(temp, args.destination, st.len, deadline_ns, poll)?
+        Option.None
+    } catch {
+        raft.core.RaftError.Operation { message } => {
+            match transfer_abort_outcome(message) {
+                .Some(outcome) => Option.Some(outcome),
+                .None => fail .Operation { message },
+            }
+        }
+        raft.core.RaftError.Usage { message } => fail .Operation { message },
+    }
+    if unpack_abort is .Some(outcome) { return outcome }
     .Done { code: 0, stdout: [], stderr: [] }
 }
 
@@ -2072,26 +2149,26 @@ test "safe member rejects traversal and escaping links" {
     }
 }
 
-test "safe member normalizes links and sanitizes modes" {
+test "safe member preserves links and sanitizes modes" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/tmp/work")?
         let link = safe_member(TarMember { name: "./link", kind: .Symlink, linkname: "./a", mode: 0o777 }, "/tmp/work")?
-        assert link.linkname == "a"
-        assert link.mode == 0
+        assert link.linkname == "./a"
+        assert link.mode == 0o644
         let hard = safe_member(TarMember { name: "./hard", kind: .Hardlink, linkname: "./a", mode: 0o777 }, "/tmp/work")?
-        assert hard.linkname == "a"
+        assert hard.linkname == "./a"
         assert hard.mode == 0o755
         let file = safe_member(TarMember { name: "./run", kind: .File, mode: 0o777 }, "/tmp/work")?
         assert file.mode == 0o755
         let no_exec = safe_member(TarMember { name: "./data", kind: .File, mode: 0o400 }, "/tmp/work")?
         assert no_exec.mode == 0o600
         let dir = safe_member(TarMember { name: "./dir", kind: .Dir, mode: 0o777 }, "/tmp/work")?
-        assert dir.mode == 0
+        assert dir.mode == 0o755
     }
 }
 
 test "publish refuses existing destination" {
-    provide { PublishSys, std.mem.Arena, std.sys.SystemFs } {
+    provide { PublishSys, std.mem.Arena, std.sys.SystemFs, std.sys.Clock.Fixed } {
         let root = test_temp_dir("raft-files-publish-")?
         defer cleanup_tree(root)
         let source = join_path(root, "source")
@@ -2113,7 +2190,7 @@ test "publish refuses existing destination" {
 }
 
 test "pack and unpack round trip preserves tree metadata" {
-    provide { PublishSys, std.mem.Arena, std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+    provide { PublishSys, std.mem.Arena, std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Fixed } {
         let root = test_temp_dir("raft-files-tree-")?
         defer cleanup_tree(root)
         let source = join_path(root, "source")
@@ -2142,7 +2219,7 @@ test "pack and unpack round trip preserves tree metadata" {
 }
 
 test "pack include filter keeps selected paths and parents" {
-    provide { PublishSys, std.mem.Arena, std.os.Libc, std.sys.SystemFs } {
+    provide { PublishSys, std.mem.Arena, std.os.Libc, std.sys.SystemFs, std.sys.Clock.Fixed } {
         let root = test_temp_dir("raft-files-filter-")?
         defer cleanup_tree(root)
         let source = join_path(root, "source")
@@ -2174,7 +2251,7 @@ test "pack include filter keeps selected paths and parents" {
 }
 
 test "pack rejects missing source, special files and escaping links" {
-    provide { PublishSys, std.mem.Arena, std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+    provide { PublishSys, std.mem.Arena, std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Fixed } {
         let root = test_temp_dir("raft-files-reject-")?
         defer cleanup_tree(root)
         let missing = try {
@@ -2230,7 +2307,7 @@ test "pack rejects missing source, special files and escaping links" {
 }
 
 test "pack excludes archive staged inside source" {
-    provide { PublishSys, std.mem.Arena, std.os.Libc, std.sys.SystemFs } {
+    provide { PublishSys, std.mem.Arena, std.os.Libc, std.sys.SystemFs, std.sys.Clock.Fixed } {
         let root = test_temp_dir("raft-files-self-")?
         defer cleanup_tree(root)
         let source = join_path(root, "source")
@@ -2239,7 +2316,7 @@ test "pack excludes archive staged inside source" {
         let archive_path = join_path(source, "archive.tar")
         let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(archive_path), .CreateNew, 0o600)?
         std.sys.Fs.close_quiet(move fd)
-        pack_directory_file(source, Option.None, archive_path)?
+        pack_directory_file_with(source, Option.None, archive_path, std.u64.MAX, { => Option.None })?
         let archive = fs_read(archive_path)?
         let destination = join_path(root, "out")
         unpack_directory(archive, destination, archive.len())?
@@ -2249,7 +2326,7 @@ test "pack excludes archive staged inside source" {
 }
 
 test "pack handles long and non-ASCII names with PAX headers" {
-    provide { PublishSys, std.mem.Arena, std.os.Libc, std.sys.SystemFs } {
+    provide { PublishSys, std.mem.Arena, std.os.Libc, std.sys.SystemFs, std.sys.Clock.Fixed } {
         let root = test_temp_dir("raft-files-pax-")?
         defer cleanup_tree(root)
         let source = join_path(root, "source")
@@ -2274,7 +2351,7 @@ test "pack handles long and non-ASCII names with PAX headers" {
 }
 
 test "unpack rejects unsafe archives and leaves no staging" {
-    provide { PublishSys, std.mem.Arena, std.sys.SystemFs } {
+    provide { PublishSys, std.mem.Arena, std.sys.SystemFs, std.sys.Clock.Fixed } {
         let root = test_temp_dir("raft-files-unsafe-")?
         defer cleanup_tree(root)
         let cases: Vec<TarMember> = [
@@ -2327,7 +2404,7 @@ test "unpack rejects unsafe archives and leaves no staging" {
 }
 
 test "unpack normalizes traversal names and reads legacy headers" {
-    provide { PublishSys, std.mem.Arena, std.sys.SystemFs } {
+    provide { PublishSys, std.mem.Arena, std.sys.SystemFs, std.sys.Clock.Fixed } {
         let root = test_temp_dir("raft-files-legacy-")?
         defer cleanup_tree(root)
         let traversal_archive: Vec<u8> = []
@@ -2405,7 +2482,7 @@ test "unpack normalizes traversal names and reads legacy headers" {
 }
 
 test "unpack rejects truncated archives and existing destinations" {
-    provide { PublishSys, std.mem.Arena, std.os.Libc, std.sys.SystemFs } {
+    provide { PublishSys, std.mem.Arena, std.os.Libc, std.sys.SystemFs, std.sys.Clock.Fixed } {
         let root = test_temp_dir("raft-files-trunc-")?
         defer cleanup_tree(root)
         let source = join_path(root, "source")
@@ -2442,7 +2519,7 @@ test "unpack rejects truncated archives and existing destinations" {
 }
 
 test "unpack rejects destination symlink without following it" {
-    provide { PublishSys, std.mem.Arena, std.sys.SystemFs } {
+    provide { PublishSys, std.mem.Arena, std.sys.SystemFs, std.sys.Clock.Fixed } {
         let root = test_temp_dir("raft-files-symlink-")?
         defer cleanup_tree(root)
         let outside = join_path(root, "outside")
@@ -2711,3 +2788,170 @@ test "transfer argv uses guest protocol" {
     assert GUEST_PACK_SCRIPT.contains("Directory transfers reject special files")
 }
 
+
+test "safe member preserves link target while resolving symlinks" {
+    provide { std.sys.SystemFs } {
+        let root = test_temp_dir("raft-files-link-")?
+        defer cleanup_tree(root)
+        let dest = join_path(root, "dest")
+        std.sys.Fs.create_dir_mode(dest, 0o755)?
+        std.sys.Fs.create_dir_mode(join_path(dest, "sub"), 0o755)?
+        std.sys.Fs.create_dir_mode(join_path(dest, "sub/nested"), 0o755)?
+        std.sys.Fs.symlink("sub/nested", join_path(dest, "a"))?
+        let link = safe_member(TarMember { name: "./link", kind: .Symlink, linkname: "a/../file" }, dest)?
+        assert link.linkname == "a/../file"
+        std.sys.Fs.create_dir_mode(join_path(root, "outside"), 0o755)?
+        std.sys.Fs.symlink("../outside", join_path(dest, "escape"))?
+        let escaped = try {
+            let _ = safe_member(TarMember { name: "./bad", kind: .Symlink, linkname: "escape/../file" }, dest)?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message.contains("outside the destination"),
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert escaped
+    }
+}
+
+test "tar numbers and mtimes handle overflow safely" {
+    let positive = std.Vec.zeroed_u8(12)
+    positive[0] = 0x80
+    for i in 1..12 { positive[i] = 0xff }
+    let pos_over = try {
+        let _ = parse_tar_number(positive.view_of(), 0, 12)?
+        false
+    } catch {
+        raft.core.RaftError.Operation { message } => message == "Tar numeric field overflows",
+        raft.core.RaftError.Usage { .. } => false,
+    }
+    assert pos_over
+    let negative = std.Vec.zeroed_u8(12)
+    negative[0] = 0xC0
+    let neg_over = try {
+        let _ = parse_tar_number(negative.view_of(), 0, 12)?
+        false
+    } catch {
+        raft.core.RaftError.Operation { message } => message == "Tar numeric field overflows",
+        raft.core.RaftError.Usage { .. } => false,
+    }
+    assert neg_over
+    let octal = std.Vec.zeroed_u8(24)
+    for i in 0..24 { octal[i] = '7' }
+    let oct_over = try {
+        let _ = parse_tar_number(octal.view_of(), 0, 24)?
+        false
+    } catch {
+        raft.core.RaftError.Operation { message } => message == "Tar numeric field overflows",
+        raft.core.RaftError.Usage { .. } => false,
+    }
+    assert oct_over
+    assert mtime_ns(10_000_000_000) == (std.i64.MAX / 1_000_000_000) * 1_000_000_000
+    assert mtime_ns(std.i64.MIN) == (std.i64.MIN / 1_000_000_000) * 1_000_000_000
+}
+
+test "pack filters setuid setgid sticky and world-write modes" {
+    provide { PublishSys, std.mem.Arena, std.os.Libc, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let root = test_temp_dir("raft-files-modes-")?
+        defer cleanup_tree(root)
+        let source = join_path(root, "source")
+        std.sys.Fs.create_dir_mode(source, 0o7777)?
+        let exec_path = join_path(source, "exec")
+        std.sys.Fs.write(exec_path, std.bytes.of_str("x"))?
+        let exec_fd = std.sys.Fs.open(exec_path, .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move exec_fd)
+        std.sys.set_file_mode(exec_fd, 0o6777)?
+        let data_path = join_path(source, "data")
+        std.sys.Fs.write(data_path, std.bytes.of_str("y"))?
+        let data_fd = std.sys.Fs.open(data_path, .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move data_fd)
+        std.sys.set_file_mode(data_fd, 0o4666)?
+        std.sys.Fs.symlink("data", join_path(source, "link"))?
+        let archive = pack_directory(source, Option.None)?
+        let modes: Map<str, u32> = Map.new()
+        let offset: u64 = 0
+        while offset + 512 <= archive.len() {
+            let block = archive.view_of()[offset..offset + 512]
+            if all_zero(block) { break }
+            let header = parse_tar_header(block)?
+            modes.insert(header.name.clone(), header.mode)
+            let padded = ((header.size + 511) / 512) * 512
+            offset += 512 + padded
+        }
+        assert modes.lookup(".") == .Some(0o755)
+        assert modes.lookup("./exec") == .Some(0o755)
+        assert modes.lookup("./data") == .Some(0o644)
+        assert modes.lookup("./link") == .Some(0o644)
+    }
+}
+
+test "guest unpack rejects a no-op move and cleans staging" {
+    provide { PublishSys, std.mem.Arena, std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Fixed } {
+        let root = test_temp_dir("raft-files-guest-")?
+        defer cleanup_tree(root)
+        let source = join_path(root, "source")
+        std.sys.Fs.create_dir_mode(source, 0o755)?
+        std.sys.Fs.write(join_path(source, "file.txt"), std.bytes.of_str("payload"))?
+        let archive = pack_directory(source, Option.None)?
+        let parent = join_path(root, "dest-parent")
+        std.sys.Fs.create_dir_mode(parent, 0o755)?
+        let fake_bin = join_path(root, "bin")
+        std.sys.Fs.create_dir_mode(fake_bin, 0o755)?
+        write_extracted_file(join_path(fake_bin, "mv"), std.bytes.of_str("#!/bin/sh\nexit 0\n"), 0o755, 0)?
+        let destination = join_path(parent, "out")
+        let script = "PATH=${fake_bin}:/usr/bin:/bin\n${GUEST_UNPACK_SCRIPT}"
+        let argv: Vec<str> = ["/bin/sh", "-c", script, "sh", "unpack", destination.clone(), "${archive.len()}"]
+        let result = raft.host.run(argv, raft.host.RunOptions { stdin: .Pipe, input: archive.clone(), stdout: .Capture, stderr: .Capture })?
+        assert result.code != 0
+        assert result.stderr_text().contains("Cannot publish")
+        assert !std.sys.Fs.exists(destination)?
+        let listing = std.sys.Fs.list_lossless(parent)?
+        for entry in listing.entries {
+            assert !entry.name.starts_with(".raft-tree-")
+            assert !entry.name.starts_with(".raft-archive-")
+        }
+    }
+}
+
+test "recursive transfers honor deadline and poll" {
+    provide { PublishSys, std.mem.Arena, std.os.Libc, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let root = test_temp_dir("raft-files-deadline-")?
+        defer cleanup_tree(root)
+        let source = join_path(root, "source")
+        std.sys.Fs.create_dir_mode(source, 0o755)?
+        std.sys.Fs.write(join_path(source, "file"), std.bytes.of_str("x"))?
+        let archive_path = join_path(root, "archive.tar")
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(archive_path), .CreateNew, 0o600)?
+        std.sys.Fs.close_quiet(move fd)
+        let timed_out = try {
+            pack_directory_file_with(source, Option.None, archive_path, 0, { => Option.None })?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message == TRANSFER_TIMED_OUT,
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert timed_out
+        let interrupted = try {
+            pack_directory_file_with(source, Option.None, archive_path, std.u64.MAX, { => Option.Some(15) })?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message == "Transfer interrupted: 15",
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert interrupted
+        let abort = transfer_abort_outcome("Transfer interrupted: 15")
+        assert abort is .Some(.Signalled { number: 15 })
+        let timeout_abort = transfer_abort_outcome(TRANSFER_TIMED_OUT)
+        assert timeout_abort is .Some(.TimedOut)
+        pack_directory_file_with(source, Option.None, archive_path, std.u64.MAX, { => Option.None })?
+        let destination = join_path(root, "out")
+        let unpack_timed_out = try {
+            unpack_directory_file_with(archive_path, destination, 1024, 0, { => Option.None })?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message == TRANSFER_TIMED_OUT,
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert unpack_timed_out
+        assert !std.sys.Fs.exists(destination)?
+    }
+}

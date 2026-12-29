@@ -491,16 +491,31 @@ pub fn run_stream(argv: Vec<str>, stdin_spec: StdinSpec, stdout_spec: SinkSpec, 
     if !stdout_done {
         let drain_failed = false
         while true {
+            if poll() is .Some(sig) {
+                return .Signalled { number: sig }
+            }
+            let wait = if deadline_ns != std.u64.MAX {
+                let now = std.sys.Clock.now()
+                if now >= deadline_ns { return .TimedOut }
+                let remaining = deadline_ns - now
+                if remaining < wait_ns { remaining } else { wait_ns }
+            } else {
+                wait_ns
+            }
             let chunk = std.bytes.Bytes.new()
             let n: u64 = 0
             let read_ok = true
+            let read_timed_out = false
             let _: u64 = try {
-                n = child.read_stdout_some(mut chunk)?
+                n = child.read_stdout_within(mut chunk, wait)?
                 0
             } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => { read_timed_out = true; 0 },
                 std.sys.IoError { .. } => { read_ok = false; 0 },
             }
-            if !read_ok || n == 0 { break }
+            if !read_ok { break }
+            if read_timed_out { continue }
+            if n == 0 { break }
             let data = chunk.into_vec()
             if stdout_mode == 3 {
                 let wrote = try {
@@ -529,26 +544,43 @@ pub fn run_stream(argv: Vec<str>, stdin_spec: StdinSpec, stdout_spec: SinkSpec, 
         }
     }
     if !stderr_done {
-        let _: u64 = try {
-            while true {
-                let chunk = std.bytes.Bytes.new()
-                let n = child.read_stderr_some(mut chunk)?
-                if n == 0 { break }
-                let data = chunk.into_vec()
-                if stderr_emit {
-                    let _: u64 = try {
-                        raft.output.stderr_bytes(stderr_out, data.view_of())?
-                        0
-                    } catch {
-                        std.sys.IoError { .. } => 0,
-                    }
-                } else {
-                    err_bytes.push_bytes(data.view_of())
-                }
+        while true {
+            if poll() is .Some(sig) {
+                return .Signalled { number: sig }
             }
-            0
-        } catch {
-            std.sys.IoError { .. } => 0,
+            let wait = if deadline_ns != std.u64.MAX {
+                let now = std.sys.Clock.now()
+                if now >= deadline_ns { return .TimedOut }
+                let remaining = deadline_ns - now
+                if remaining < wait_ns { remaining } else { wait_ns }
+            } else {
+                wait_ns
+            }
+            let chunk = std.bytes.Bytes.new()
+            let n: u64 = 0
+            let read_ok = true
+            let read_timed_out = false
+            let _: u64 = try {
+                n = child.read_stderr_within(mut chunk, wait)?
+                0
+            } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => { read_timed_out = true; 0 },
+                std.sys.IoError { .. } => { read_ok = false; 0 },
+            }
+            if !read_ok { break }
+            if read_timed_out { continue }
+            if n == 0 { break }
+            let data = chunk.into_vec()
+            if stderr_emit {
+                let _: u64 = try {
+                    raft.output.stderr_bytes(stderr_out, data.view_of())?
+                    0
+                } catch {
+                    std.sys.IoError { .. } => 0,
+                }
+            } else {
+                err_bytes.push_bytes(data.view_of())
+            }
         }
     }
     let code = match exit {
@@ -697,5 +729,17 @@ test "run captures output and status" {
         assert piped.stdout_text() == "hello"
         let merged = run(["sh", "-c", "printf a; printf b >&2"], RunOptions { stdout: .Capture, stderr: .MergeStdout })?
         assert merged.stdout_text() == "ab"
+    }
+}
+
+test "run stream drain honors deadline" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+        let deadline = std.sys.Clock.now() + 100_000_000
+        let outcome = run_capture(["sh", "-c", "sleep 2 & exit 0"], deadline, { => Option.None }, 10_000_000, false)
+        match outcome {
+            .TimedOut => assert true,
+            _ => assert false,
+        }
     }
 }

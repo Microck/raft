@@ -1282,7 +1282,7 @@ pub fn host_inventory(location: str) -> (raft.core.HostPolicy, Vec<raft.core.Box
     let (policy, boxes) = host_inventory_raw(location)?
     let rows: Vec<raft.core.BoxRow> = []
     for box in boxes {
-        let deletion = raft.core.delete_at(box.status, box.stopped_at, policy)
+        let deletion = raft.core.delete_at(box.status, box.stopped_at, policy)?
         let delete_at = match deletion {
             .Some(value) => "$value",
             .None => "",
@@ -1905,7 +1905,13 @@ pub fn print_capacity_value(out: raft.output.Output, report: std.json.Value) -> 
                 let item = usage.at_view(i) ?? std.json.Value.Null
                 let box = field_str_view(item, "box")
                 let limit_value = item.get_view("cpuLimit") ?? std.json.Value.Null
-                let limit_text = if limit_value.as_str_view() is .Some(text) { text.to_owned() } else { "${limit_value.as_u64() ?? 0}" }
+                let limit_text = if limit_value.as_str_view() is .Some(text) {
+                    text.to_owned()
+                } else if limit_value.as_f64() is .Some(value) {
+                    fmt_num(value)
+                } else {
+                    "0"
+                }
                 let limits = if limit_text == "shared" { "shared CPUs" } else { "limit ${limit_text} CPUs" }
                 let memory_limit = field_u64(item, "memoryLimitBytes")
                 let limits_full = "${limits}, ${raft.core.format_one_decimal(memory_limit.to_f64() / gib)} GiB"
@@ -2331,17 +2337,19 @@ pub fn create_box_outcome(location: str, name: str, setup: str, arguments: Vec<s
         }
     }
     let full = "${setup}; ${start}"
-    match admission_outcome(location, full, arguments, deadline_ns, poll, poll_ns)? {
-        .Done { code, stderr, .. } => {
-            if code == 0 {
-                return .Done { code: 0, stdout: [], stderr: [] }
-            }
-            let message = std.text.from_utf8_lossy(stderr).trim().clone()
+    let outcome = try {
+        admission_outcome(location, full, arguments, deadline_ns, poll, poll_ns)?
+    } catch {
+        raft.core.RaftError.Operation { message } => {
             if opts.rollback {
                 fail .Operation { message: "${message}\nVM creation handle: ${handle}" }
             }
-            fail .Operation { message: message }
+            fail .Operation { message }
         }
+        raft.core.RaftError.Usage { message } => fail .Operation { message },
+    }
+    match outcome {
+        .Done { .. } => .Done { code: 0, stdout: [], stderr: [] },
         .TimedOut => .TimedOut,
         .Signalled { number } => .Signalled { number: number },
         .Failed { message } => .Failed { message: message },
@@ -2894,6 +2902,47 @@ pub fn desktop_out(out: raft.output.Output, location: str, name: str, local: u16
     forward_out(out, location, name, port, local)?
 }
 
+priv fn cleanup_backup_dir(path: str) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.remove_tree(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn create_private_backup_dir(parent: str) -> str needs { std.sys.Fs } fails { raft.core.RaftError } {
+    let (pid, seed) = std.sys.Fs.temp_seed("backup")
+    let attempt: u64 = 0
+    while attempt < 1000 {
+        let candidate = std.path.join(parent, ".raft-backup-${pid}-${seed + attempt}")
+        let created = try {
+            std.sys.Fs.create_dir_mode(candidate, 0o700)?
+            true
+        } catch {
+            std.sys.IoError { kind: .Exists, .. } => false,
+            std.sys.IoError { .. } => fail .Operation { message: "Cannot create backup archive in ${parent}" },
+        }
+        if created {
+            let st = try {
+                std.sys.Fs.stat(candidate)?
+            } catch {
+                std.sys.IoError { .. } => {
+                    cleanup_backup_dir(candidate)
+                    fail .Operation { message: "Cannot inspect backup archive" }
+                }
+            }
+            if !(st.kind is .Dir) || (st.mode & 0o077) != 0 {
+                cleanup_backup_dir(candidate)
+                fail .Operation { message: "Backup storage must support private file permissions" }
+            }
+            return candidate
+        }
+        attempt += 1
+    }
+    fail .Operation { message: "Cannot create backup archive in ${parent}" }
+}
+
 pub fn backup_out(out: raft.output.Output, args: raft.cli.TransferArgs, location: str, name: str) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { raft.core.RaftError } {
     let destination = try {
         std.sys.Fs.resolve(args.destination)?
@@ -2909,7 +2958,9 @@ pub fn backup_out(out: raft.output.Output, args: raft.cli.TransferArgs, location
         fail .Operation { message: "Backup destination already exists; choose a new path" }
     }
     let parent = std.path.parent(destination) ?? ""
-    let temp = std.path.join(parent, ".raft-${random_hex(16)}")
+    let staging = create_private_backup_dir(parent)?
+    defer cleanup_backup_dir(staging)
+    let temp = std.path.join(staging, "backup.tar.gz")
     let fd = try {
         std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .ReadWriteCreateNew, 0o600)?
     } catch {
@@ -2925,40 +2976,36 @@ pub fn backup_out(out: raft.output.Output, args: raft.cli.TransferArgs, location
     }
     std.sys.Fs.close_quiet(move fd)
     if (stat.mode & 0o077) != 0 {
-        let _ = try { std.sys.Fs.remove(temp)?; true } catch { std.sys.IoError { .. } => false }
         fail .Operation { message: "Backup storage must support private file permissions" }
     }
     let script = "${REQUIRE_STOPPED}exec incus --project raft export \"$1\" - --compression gzip"
     let ssh = try {
         transaction_argv(location, script, [name.clone()])?
     } catch {
-        raft.core.RaftError.Operation { message } => {
-            let _ = try { std.sys.Fs.remove(temp)?; true } catch { std.sys.IoError { .. } => false }
-            fail .Operation { message }
-        }
-        raft.core.RaftError.Usage { message } => {
-            let _ = try { std.sys.Fs.remove(temp)?; true } catch { std.sys.IoError { .. } => false }
-            fail .Operation { message }
-        }
+        raft.core.RaftError.Operation { message } => fail .Operation { message },
+        raft.core.RaftError.Usage { message } => fail .Operation { message },
     }
     let outcome = raft.host.run_to_file(ssh, temp, std.u64.MAX, { => Option.None }, 20_000_000, true)
     let failure = match outcome {
-        .Done { code, stderr, .. } => if code == 0 { "" } else { std.text.from_utf8_lossy(stderr).trim().clone() },
+        .Done { code, stderr, .. } => {
+            if code == 0 {
+                ""
+            } else {
+                let detail = std.text.from_utf8_lossy(stderr).trim().clone()
+                if detail.is_empty() { "Backup failed" } else { detail }
+            }
+        }
         .TimedOut => "Backup timed out",
         .Signalled { .. } => "Backup interrupted",
         .Failed { message } => message,
     }
     if !failure.is_empty() {
-        let _ = try { std.sys.Fs.remove(temp)?; true } catch { std.sys.IoError { .. } => false }
         fail .Operation { message: failure }
     }
     let sync_fd = try {
         std.sys.Fs.open(temp, .ReadWrite)?
     } catch {
-        std.sys.IoError { .. } => {
-            let _ = try { std.sys.Fs.remove(temp)?; true } catch { std.sys.IoError { .. } => false }
-            fail .Operation { message: "Cannot write backup archive" }
-        }
+        std.sys.IoError { .. } => fail .Operation { message: "Cannot write backup archive" },
     }
     let write_result = try {
         std.sys.Fs.sync(sync_fd, .Stable)?
@@ -2968,18 +3015,13 @@ pub fn backup_out(out: raft.output.Output, args: raft.cli.TransferArgs, location
     }
     std.sys.Fs.close_quiet(move sync_fd)
     if !write_result {
-        let _ = try { std.sys.Fs.remove(temp)?; true } catch { std.sys.IoError { .. } => false }
         fail .Operation { message: "Cannot write backup archive" }
     }
     try {
         std.sys.Fs.link_os(std.path.OsPath.from_str(temp), std.path.OsPath.from_str(destination))?
     } catch {
-        std.sys.IoError { .. } => {
-            let _ = try { std.sys.Fs.remove(temp)?; true } catch { std.sys.IoError { .. } => false }
-            fail .Operation { message: "Cannot publish backup archive" }
-        }
+        std.sys.IoError { .. } => fail .Operation { message: "Cannot publish backup archive" },
     }
-    let _ = try { std.sys.Fs.remove(temp)?; true } catch { std.sys.IoError { .. } => false }
     let _ = try {
         raft.output.print_line(out, destination)?
         true
@@ -3578,7 +3620,10 @@ priv fn build_image(out: raft.output.Output, host: str, alias: str, image_type: 
         let deadline = std.sys.Clock.now() + 120_000_000_000
         while true {
             let now = std.sys.Clock.now()
-            let remaining = if deadline > now { deadline - now } else { 0 }
+            if deadline <= now {
+                fail .Operation { message: "Incus agent did not become ready in ${builder}" }
+            }
+            let remaining = deadline - now
             let ready = try {
                 let _ = remote_host_timeout(host, "${prefix} exec ${builder} -- true", remaining)?
                 true
@@ -5844,5 +5889,127 @@ esac
             raft.core.RaftError.Usage { .. } => false,
         }
         assert old_changed
+    }
+}
+
+test "backup stages in a private directory and cleans up" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.os.Libc, std.mem.Arena, raft.files.PublishSys } {
+        let t = std.test.TempDir.with_prefix("raft-backup-stage")?
+        defer t.close_quiet()
+        let home = t.path()
+        std.sys.Env.Test.set("HOME", home)
+        let body = r#"case "$1" in
+  *"incus --project raft export"*) printf 'archive-bytes' ;;
+  *) printf 'ok\n' ;;
+esac
+"#
+        let ssh = script_fixture(home, body)?
+        config_with_ssh(home, ssh)?
+        let parent = std.path.join(home, "backups")
+        std.sys.Fs.create_dir_mode(parent, 0o777)?
+        let staging = create_private_backup_dir(parent)?
+        let st = std.sys.Fs.stat(staging)?
+        assert st.kind is .Dir && (st.mode & 0o077) == 0
+        cleanup_backup_dir(staging)
+        let destination = std.path.join(parent, "backup.tar.gz")
+        let out = raft.output.Output { json: false }
+        backup_out(out, raft.cli.TransferArgs { handle: "lab:rf-0123456789abcdef", source: "", destination: destination.clone(), recursive: false }, "lab", "rf-shared")?
+        assert std.sys.Fs.read_text(destination)? == "archive-bytes"
+        let listing = std.sys.Fs.list_lossless(parent)?
+        for entry in listing.entries {
+            assert !entry.name.starts_with(".raft-backup-")
+        }
+    }
+}
+
+test "backup fails when export exits nonzero with empty stderr" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.os.Libc, std.mem.Arena, raft.files.PublishSys } {
+        let t = std.test.TempDir.with_prefix("raft-backup-fail")?
+        defer t.close_quiet()
+        let home = t.path()
+        std.sys.Env.Test.set("HOME", home)
+        let body = r#"case "$1" in
+  *"incus --project raft export"*) exit 1 ;;
+  *) printf 'ok\n' ;;
+esac
+"#
+        let ssh = script_fixture(home, body)?
+        config_with_ssh(home, ssh)?
+        let parent = std.path.join(home, "backups")
+        std.sys.Fs.create_dir_mode(parent, 0o755)?
+        let destination = std.path.join(parent, "backup.tar.gz")
+        let out = raft.output.Output { json: false }
+        let failed = try {
+            backup_out(out, raft.cli.TransferArgs { handle: "lab:rf-0123456789abcdef", source: "", destination: destination.clone(), recursive: false }, "lab", "rf-shared")?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message == "Backup failed",
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert failed
+        assert !std.sys.Fs.exists(destination)?
+        let listing = std.sys.Fs.list_lossless(parent)?
+        for entry in listing.entries {
+            assert !entry.name.starts_with(".raft-backup-")
+        }
+    }
+}
+
+test "vm image build fails at expired agent deadline" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Test, std.os.Libc, std.mem.Arena, raft.files.PublishSys } {
+        let t = std.test.TempDir.with_prefix("raft-vm-deadline")?
+        defer t.close_quiet()
+        let home = t.path()
+        std.sys.Env.Test.set("HOME", home)
+        let deploy_root = std.path.join(home, "deploy-root")
+        make_deploy_root(deploy_root)?
+        std.sys.Env.Test.set("RAFT_DEPLOY_ROOT", deploy_root)
+        let ssh = script_fixture(home, vm_image_fixture_body())?
+        write_config(home, "{\"lab\":{\"ssh\":${raft.output.json_quote(ssh)},\"image\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}}")?
+        std.sys.Clock.Test.set_step(std.time.Duration { ns: 120_000_000_000 })
+        let out = raft.output.Output { json: false }
+        let failed = try {
+            let _ = build_image(out, ssh, "raft-vm-test", "virtual-machine")?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message.starts_with("Incus agent did not become ready in raft-vm-builder-"),
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert failed
+        let calls = fixture_calls(home)?
+        assert !calls.contains("exec raft-vm-builder-")
+    }
+}
+
+test "capacity prints fractional CPU limits" {
+    provide { std.sys.Stdio.Capture } {
+        let report = std.json.Value.parse("{\"host\":{\"cpus\":4,\"memoryTotalBytes\":8589934592,\"memoryAvailableBytes\":4294967296,\"busyCpus\":0.0,\"sharedPool\":{\"freeBytes\":0,\"totalBytes\":0},\"hostDiskFreeBytes\":0},\"location\":\"lab\",\"notice\":\"Advisory estimate only\",\"note\":\"\",\"boxes\":1,\"activeBoxes\":1,\"allocated\":{\"cpus\":0.5,\"memoryBytes\":1073741824},\"reserve\":{\"cpus\":1,\"memoryBytes\":2147483648},\"limitHeadroom\":{\"cpus\":0.0,\"memoryBytes\":0},\"headroom\":{\"cpus\":0.0,\"memoryBytes\":0},\"effectiveWritableDiskBytes\":0,\"activeBoxUsage\":[{\"box\":\"lab:rf-fixture\",\"cpuLimit\":0.5,\"memoryLimitBytes\":1073741824,\"memoryBytes\":null}],\"poolUsage\":null}")?
+        print_capacity_value(raft.output.Output { json: false }, report)
+        let printed = std.sys.Stdio.Capture.stdout_text()?
+        assert printed.contains("  lab:rf-fixture: live use unavailable (limit 0.5 CPUs, 1.0 GiB)\n")
+    }
+}
+
+test "vm creation outcome preserves handle on admission failure" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.os.Libc, std.mem.Arena, raft.files.PublishSys } {
+        let t = std.test.TempDir.with_prefix("raft-vm-admission")?
+        defer t.close_quiet()
+        let home = t.path()
+        std.sys.Env.Test.set("HOME", home)
+        let body = r#"case "$1" in
+  *"incus --project raft init"*) printf 'admission refused\n' >&2; exit 1 ;;
+  *) printf 'ok\n' ;;
+esac
+"#
+        let ssh = script_fixture(home, body)?
+        config_with_ssh(home, ssh)?
+        let failed = try {
+            let _ = create_box_outcome("lab", "rf-0123456789abcdef", "incus --project raft init x", [], CreateOptions { expires_on_init: false, rollback: true }, std.u64.MAX, { => Option.None }, 20_000_000)?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message == "admission refused\nVM creation handle: lab:rf-0123456789abcdef",
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert failed
     }
 }

@@ -521,18 +521,27 @@ pub fn note_problem(location: str, required: Vec<str>, note: Option<BoxNote>, co
     .Some("location $location requires $flags (host policy).$hint Add $pronoun: raft $command $usage")
 }
 
-pub fn delete_at(status: str, stopped_at: str, policy: HostPolicy) -> Option<u64> {
+pub fn delete_at(status: str, stopped_at: str, policy: HostPolicy) -> Option<u64> fails { raft.core.RaftError } {
     let hours = match policy.delete_stopped_after_hours {
         .Some(h) => h,
         .None => return .None,
     }
     if status != "Stopped" || stopped_at.is_empty() { return .None }
-    let stopped = std.num.parse_u64(stopped_at) ?? 0
+    let stopped = try {
+        std.num.parse_u64(stopped_at)?
+    } catch {
+        std.Malformed { .. } => fail .Operation { message: "Invalid stopped-at timestamp: $stopped_at" },
+        std.Overflow { .. } => fail .Operation { message: "Invalid stopped-at timestamp: $stopped_at" },
+    }
     let since = match policy.delete_stopped_after_since {
         .Some(s) => s,
         .None => 0,
     }
     let start = if stopped > since { stopped } else { since }
+    let max_hours = (std.u64.MAX - start) / 3600
+    if hours > max_hours {
+        fail .Operation { message: "Stopped-box retention deadline overflows" }
+    }
     .Some(start + hours * 3600)
 }
 
@@ -634,8 +643,25 @@ test "core validation" {
     let satisfied = note_problem("lab", ["purpose"], .Some(BoxNote { purpose: "x" }), "new", "")
     assert satisfied is .None
     let policy = HostPolicy { required: ["purpose"], delete_stopped_after_hours: .Some(24), delete_stopped_after_since: .Some(100) }
-    assert delete_at("Stopped", "200", policy) is .Some(86_600)
-    assert delete_at("Running", "200", policy) is .None
+    assert delete_at("Stopped", "200", policy)? is .Some(86_600)
+    assert delete_at("Running", "200", policy)? is .None
+    let bad_stamp = try {
+        let _ = delete_at("Stopped", "not-a-number", policy)?
+        false
+    } catch {
+        raft.core.RaftError.Operation { message } => message == "Invalid stopped-at timestamp: not-a-number",
+        raft.core.RaftError.Usage { .. } => false,
+    }
+    assert bad_stamp
+    let overflow_policy = HostPolicy { required: [], delete_stopped_after_hours: .Some(std.u64.MAX), delete_stopped_after_since: .Some(0) }
+    let overflow = try {
+        let _ = delete_at("Stopped", "1", overflow_policy)?
+        false
+    } catch {
+        raft.core.RaftError.Operation { message } => message == "Stopped-box retention deadline overflows",
+        raft.core.RaftError.Usage { .. } => false,
+    }
+    assert overflow
     assert box_disk_from_root("raft-disks", "20GiB") == "20GiB"
     assert box_disk_from_root("raft-data", "20GiB") == "shared"
     assert format_gib(2 * GIB) == "2.0"

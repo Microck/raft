@@ -96,6 +96,17 @@ jobs:
           export PATH="$HOME/.blood/bin:$PATH"
           blood --version
           blood build --release -o dist/raft
+      - name: Stage native CLI artifact
+        run: |
+          case '${{ matrix.architecture }}' in
+            amd64) cp dist/raft dist/raft-linux-x64 ;;
+            arm64) cp dist/raft dist/raft-linux-arm64 ;;
+          esac
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: raft-cli-${{ matrix.architecture }}
+          path: dist/raft-linux-*
+          retention-days: 7
       - name: Build native development image
         run: python3 deploy/build-image.py --location lab
       - &pin-container
@@ -257,16 +268,24 @@ jobs:
           pattern: raft-dev-*
           merge-multiple: true
           path: release-assets
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: raft-cli-*
+          merge-multiple: true
+          path: cli-assets
       - name: Verify assets and prepare release notes
         shell: bash
         run: |
           set -euo pipefail
           cp dist/raft-linux-* dist/microck-raft-*.tgz dist/SHA256SUMS release-assets/
+          cp cli-assets/raft-linux-arm64 release-assets/
+          chmod 755 release-assets/raft-linux-arm64
+          test -s release-assets/raft-linux-arm64
           cd release-assets
           sha256sum -c SHA256SUMS
           sha256sum -c SHA256SUMS-arm64
           sha256sum -c SHA256SUMS-amd64
-          sha256sum raft-linux-* microck-raft-*.tgz manifest-*.json packages-*.tsv npm-packages-*.json boot-*.json voxl-* > SHA256SUMS
+          sha256sum raft-linux-* microck-raft-*.tgz raft-dev-* manifest-*.json packages-*.tsv npm-packages-*.json boot-*.json voxl-* > SHA256SUMS
           cd ..
           python3 - <<'PY'
           import os
@@ -289,4 +308,4 @@ jobs:
           git config user.email "$(git show -s --format=%ae "$GITHUB_SHA")"
           git tag -a "$RELEASE_TAG" "$GITHUB_SHA" -F release-notes.md
           git push origin "refs/tags/$RELEASE_TAG"
-          gh release create "$RELEASE_TAG" release-assets/raft-linux-* release-assets/microck-raft-*.tgz release-assets/SHA256SUMS release-assets/manifest-*.json release-assets/packages-*.tsv release-assets/npm-packages-*.json release-assets/boot-*.json release-assets/voxl-* --verify-tag --title "Raft $RELEASE_TAG" --notes-file release-notes.md --latest
+          gh release create "$RELEASE_TAG" release-assets/raft-linux-* release-assets/microck-raft-*.tgz release-assets/raft-dev-* release-assets/SHA256SUMS release-assets/manifest-*.json release-assets/packages-*.tsv release-assets/npm-packages-*.json release-assets/boot-*.json release-assets/voxl-* --verify-tag --title "Raft $RELEASE_TAG" --notes-file release-notes.md --latest

@@ -1745,6 +1745,14 @@ priv fn ns_int(ns: Namespace, key: str) -> i64 {
     }
 }
 
+priv fn ns_port(ns: Namespace, key: str) -> u16 fails { raft.core.RaftError } {
+    let value = ns_int(ns, key)
+    if value < 1 || value > 65535 {
+        fail .Operation { message: "Ports must be between 1 and 65535" }
+    }
+    value.to_u16()
+}
+
 priv fn ns_opt_u64(ns: Namespace, key: str) -> Option<u64> {
     match ns_get(ns, key) {
         .Some(JVal.Int { value }) => .Some(value.to_u64()),
@@ -1833,7 +1841,8 @@ priv fn parse_py_int(text: str) -> Option<i64> {
         start = 1
     }
     if start >= t.len() { return .None }
-    let value: i64 = 0
+    let limit: u64 = if negative { 9223372036854775808 } else { 9223372036854775807 }
+    let value: u64 = 0
     let count: u64 = 0
     let prev_underscore = false
     for i in start..t.len() {
@@ -1842,7 +1851,9 @@ priv fn parse_py_int(text: str) -> Option<i64> {
             if count == 0 || prev_underscore { return .None }
             prev_underscore = true
         } else if raft.core.is_ascii_digit(b) {
-            value = value * 10 + (b - '0').to_i64()
+            let digit = (b - '0').to_u64()
+            if value > (limit - digit) / 10 { return .None }
+            value = value * 10 + digit
             count += 1
             prev_underscore = false
         } else {
@@ -1850,7 +1861,11 @@ priv fn parse_py_int(text: str) -> Option<i64> {
         }
     }
     if count == 0 || prev_underscore { return .None }
-    .Some(if negative { -value } else { value })
+    if negative {
+        if value == 9223372036854775808 { return .Some(std.i64.MIN) }
+        return .Some(-(value.to_i64()))
+    }
+    .Some(value.to_i64())
 }
 
 priv fn is_negative_number(arg: str) -> bool {
@@ -1922,7 +1937,7 @@ priv fn parse_optional(spec: Spec, arg: str) -> OptMatch {
     }
     if arg.starts_with("--") {
         // allow_abbrev=False: long option prefixes are unknown options.
-    } else if arg.len() >= 2 {
+    } else if arg.len() >= 2 && arg.byte(1) < 128 {
         let short_prefix = arg[0..2].clone()
         let short_explicit = arg[2..].clone()
         for i in 0..spec.actions.len() {
@@ -2729,14 +2744,14 @@ priv fn build_command(ns: Namespace) -> Command fails { raft.core.RaftError } {
     if action == "forward" {
         return .Forward { args: ForwardArgs {
             handle: ns_str(ns, "box"),
-            remote: ns_int(ns, "remote").to_u16(),
-            local: ns_int(ns, "local").to_u16(),
+            remote: ns_port(ns, "remote")?,
+            local: ns_port(ns, "local")?,
         } }
     }
     if action == "desktop" {
         return .Desktop { args: DesktopArgs {
             handle: ns_str(ns, "box"),
-            local: ns_int(ns, "local").to_u16(),
+            local: ns_port(ns, "local")?,
             backend: ns_str(ns, "backend"),
         } }
     }
@@ -3333,4 +3348,24 @@ test "completions edge cases" {
     assert complete_cmd == ["--help", "-h"]
     let key = complete(["config", "set", "t"])
     assert key == ["ttl"]
+}
+
+test "argparse guards integer overflow and non-ASCII short options" {
+    assert parse_py_int("9223372036854775807") is .Some(9223372036854775807)
+    assert parse_py_int("9223372036854775808") is .None
+    assert parse_py_int("-9223372036854775808") is .Some(std.i64.MIN)
+    assert parse_py_int("-9223372036854775809") is .None
+    assert parse_error_message(["new", "--ttl", "9223372036854775808"]) == "argument --ttl: invalid ttl value: '9223372036854775808'"
+    assert parse_error_message(["new", "--ttl", "-9223372036854775808"]) == "argument --ttl: TTL must be 60 seconds to 30 days"
+    assert parse_error_message(["new", "--ttl", "9223372036854775807"]) == "argument --ttl: TTL must be 60 seconds to 30 days"
+    assert parse_error_message(["new", "-é"]) == "unrecognized arguments: -é"
+    assert parse_error_message(["forward", "box", "--remote", "65537", "--local", "8080"]) == "operation: Ports must be between 1 and 65535"
+    assert parse_error_message(["forward", "box", "--remote", "8080", "--local", "70000"]) == "operation: Ports must be between 1 and 65535"
+    assert parse_error_message(["desktop", "box", "--local", "65536"]) == "operation: Ports must be between 1 and 65535"
+    let valid = parse(["forward", "box", "--remote", "65535", "--local", "1"])?
+    if valid.command is .Forward { args } {
+        assert args.remote == 65535 && args.local == 1
+    } else {
+        assert false
+    }
 }
