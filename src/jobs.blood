@@ -397,14 +397,6 @@ if __name__ == "__main__":
         sys.exit(str(error))
 "#
 
-priv fn env_list() -> Vec<str> needs { std.sys.Env } {
-    let env: Vec<str> = []
-    for pair in std.sys.Env.vars() {
-        env.push("${pair.0}=${pair.1}")
-    }
-    env
-}
-
 /// Run one SSH command with the controller environment, capturing both streams.
 priv fn run_ssh(argv: Vec<str>) -> raft.core.RunResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
     let program = match raft.host.which("ssh") {
@@ -415,17 +407,17 @@ priv fn run_ssh(argv: Vec<str>) -> raft.core.RunResult needs { std.sys.Env, std.
     for i in 1..argv.len() {
         std.sys.arg(mut cmd, argv[i])
     }
-    cmd.env = .Some(env_list())
+    cmd.env = .Some(raft.host.env_list())
     let output = try {
-        std.sys.Process.run_status(cmd)?
+        std.sys.run_bytes(cmd, 0)?
     } catch {
         std.sys.IoError { .. } => fail .Operation { message: "Cannot run ssh" },
     }
     raft.core.RunResult {
         code: raft.core.exit_code(output.status),
-        stdout: std.bytes.of_str(output.stdout),
-        stderr: std.bytes.of_str(output.stderr),
-        timed_out: false,
+        stdout: output.stdout,
+        stderr: output.stderr,
+        timed_out: output.timed_out,
     }
 }
 

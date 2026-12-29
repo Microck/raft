@@ -2,6 +2,7 @@
 
 import argparse
 import base64
+import importlib.util
 import json
 import os
 import re
@@ -32,15 +33,13 @@ def resolve_cli():
 CLI = resolve_cli()
 
 
+spec = importlib.util.spec_from_file_location("live", Path(__file__).with_name("verify-live.py"))
+live = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(live)
+
+
 def inventory(location):
-    result = subprocess.run(
-        [*CLI, "list", "--location", location],
-        env={**os.environ, "RAFT_NO_UPDATE_CHECK": "1"},
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    return [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+    return live.inventory(location)
 
 
 def location_entry(location):
@@ -167,16 +166,25 @@ def native(location):
             "Delete after verification",
         ]
 
-        def remember(stderr):
-            for handle in re.findall(r"^raft run: allocated (.+)$", stderr, re.MULTILINE):
-                if handle.partition(":")[0] == location:
-                    owned.add(handle)
+        def remember(output):
+            texts = [output]
+            for line in output.splitlines():
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    continue
+                if record.get("type") == "stderr" and record.get("encoding") == "base64":
+                    texts.append(base64.b64decode(record["data"]).decode(errors="replace"))
+            for text in texts:
+                for handle in re.findall(r"^raft run: allocated (.+)$", text, re.MULTILINE):
+                    if handle.partition(":")[0] == location:
+                        owned.add(handle)
 
         def cli(*args):
             result = subprocess.run(
                 [*command, *args], env=environment, capture_output=True, text=True, timeout=150
             )
-            remember(result.stderr)
+            remember(result.stderr + result.stdout)
             return result
 
         source = root / "source"
@@ -204,6 +212,33 @@ def native(location):
                 assert result.stdout == "payload-output", result.stdout
                 assert (output / "result.txt").read_text() == "source arrived"
                 assert "cleanup confirmed" in result.stderr, result.stderr
+            result = cli(
+                "--json",
+                "run",
+                *options,
+                "--timeout",
+                "60",
+                "--",
+                "bash",
+                "-lc",
+                "printf payload-output; printf payload-error >&2",
+            )
+            assert result.returncode == 0, result.stderr
+            records = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+            assert records[-1] == {"type": "exit", "code": 0}, records
+            stdout = b"".join(
+                base64.b64decode(record["data"])
+                for record in records
+                if record["type"] == "stdout"
+            )
+            stderr = b"".join(
+                base64.b64decode(record["data"])
+                for record in records
+                if record["type"] == "stderr"
+            )
+            assert stdout == b"payload-output", records
+            assert b"payload-error" in stderr, records
+            assert b"cleanup confirmed" in stderr, records
             subprocess.run(["git", "init", "-q", str(source)], check=True)
             (source / ".gitignore").write_text(".env\n")
             (source / ".env").write_text("fixture-not-a-real-secret")

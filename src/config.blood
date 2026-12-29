@@ -1758,10 +1758,22 @@ test "config report plugin" {
 }
 
 test "config report host failure" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
-        std.sys.Env.Test.set("HOME", "/home/tester")
-        std.sys.Fs.make_dir_all("/home/tester/.config/raft")?
-        std.sys.Fs.write("/home/tester/.config/raft/incus.json", std.bytes.of_str("{\"lab\":{\"ssh\":\"lab-host\"}}"))?
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Stdio.Capture } {
+        let t = std.test.TempDir.with_prefix("raft-config-host")?
+        defer t.close_quiet()
+        let home = t.path()
+        std.sys.Env.Test.set("HOME", home)
+        let bin = std.path.join(home, "bin")
+        std.sys.Fs.make_dir_all(bin)?
+        let ssh_path = std.path.join(bin, "ssh")
+        {
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(ssh_path), .CreateNew, 0o755)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, std.bytes.of_str("#!/bin/sh\nexit 0\n"))?
+        }
+        std.sys.Env.Test.set("PATH", "${bin}:/usr/bin:/bin")
+        std.sys.Fs.make_dir_all("${home}/.config/raft")?
+        std.sys.Fs.write("${home}/.config/raft/incus.json", std.bytes.of_str("{\"lab\":{\"ssh\":\"lab-host\"}}"))?
         let out_json = raft.output.Output { json: true }
         assert config_report(out_json, Option.Some("lab"))? == 1
         let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
@@ -1772,15 +1784,27 @@ test "config report host failure" {
 }
 
 test "note command validation and location notes" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
-        std.sys.Env.Test.set("HOME", "/home/tester")
-        std.sys.Fs.make_dir_all("/home/tester/.config/raft")?
-        std.sys.Fs.write("/home/tester/.config/raft/incus.json", std.bytes.of_str("{\"lab\":{\"ssh\":\"lab-host\"}}"))?
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Stdio.Capture } {
+        let t = std.test.TempDir.with_prefix("raft-config-note")?
+        defer t.close_quiet()
+        let home = t.path()
+        std.sys.Env.Test.set("HOME", home)
+        let bin = std.path.join(home, "bin")
+        std.sys.Fs.make_dir_all(bin)?
+        let ssh_path = std.path.join(bin, "ssh")
+        {
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(ssh_path), .CreateNew, 0o755)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, std.bytes.of_str("#!/bin/sh\nprintf 'not json'\n"))?
+        }
+        std.sys.Env.Test.set("PATH", "${bin}:/usr/bin:/bin")
+        std.sys.Fs.make_dir_all("${home}/.config/raft")?
+        std.sys.Fs.write("${home}/.config/raft/incus.json", std.bytes.of_str("{\"lab\":{\"ssh\":\"lab-host\"}}"))?
         let out = raft.output.Output { json: false }
         assert note_command(out, raft.cli.NoteArgs { target: "lab", text: Option.Some("  guidance  ") })? == 0
-        assert std.sys.Fs.read_text("/home/tester/.config/raft/incus.json")?.contains("\"note\": \"guidance\"")
+        assert std.sys.Fs.read_text("${home}/.config/raft/incus.json")?.contains("\"note\": \"guidance\"")
         assert note_command(out, raft.cli.NoteArgs { target: "lab", clear: true })? == 0
-        assert !std.sys.Fs.read_text("/home/tester/.config/raft/incus.json")?.contains("\"note\"")
+        assert !std.sys.Fs.read_text("${home}/.config/raft/incus.json")?.contains("\"note\"")
         let cases: [(raft.cli.NoteArgs, str); 7] = [
             (raft.cli.NoteArgs { target: "lab", text: Option.Some("x"), clear: true }, "Give the location note TEXT or --clear"),
             (raft.cli.NoteArgs { target: "lab" }, "Give the location note TEXT or --clear"),

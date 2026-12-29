@@ -3325,15 +3325,46 @@ priv fn read_stdin_chunk(fd: std.os.Fd, mut chunk: std.bytes.Bytes) -> ReadStatu
     }
 }
 
-priv fn current_command() -> Vec<str> needs { std.sys.Env } {
+priv fn current_command() -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let self_path: Option<str> = try {
+        Option.Some(std.sys.Process.self_path()?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    if self_path is .Some(path) {
+        let resolved = try {
+            std.sys.Fs.resolve(path)?
+        } catch {
+            std.sys.IoError { .. } => path.clone(),
+        }
+        if std.path.OsPath.from_str(resolved).is_absolute() {
+            return [resolved]
+        }
+    }
     match std.os.argv0_bytes() {
         .Some(bytes) => {
             let path = try { bytes.to_str()? } catch {
                 std.Malformed { .. } => "raft"
             }
-            [path]
+            if std.path.OsPath.from_str(path).is_absolute() {
+                return [path]
+            }
+            if path.contains("/") || path.contains("\\") {
+                let resolved = try {
+                    std.sys.Fs.resolve(path)?
+                } catch {
+                    std.sys.IoError { .. } => path.clone(),
+                }
+                if std.path.OsPath.from_str(resolved).is_absolute() {
+                    return [resolved]
+                }
+            }
+            match raft.host.which(path) {
+                .Some(found) => [found],
+                .None => [path],
+            }
         }
-        .None => ["raft"]
+        .None => ["raft"],
     }
 }
 
@@ -5379,6 +5410,14 @@ test "mcp harness paths and entries" {
         let droid_entry = harness_entry("droid", "/bin/raft", ["mcp"])
         assert obj_get_str(droid_entry, "type") == .Some("stdio")
         assert obj_get_bool(droid_entry, "disabled") == .Some(false)
+    }
+}
+
+test "current command resolves to an absolute path" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test } {
+        let command = current_command()
+        assert command.len() == 1
+        assert std.path.OsPath.from_str(command[0]).is_absolute()
     }
 }
 

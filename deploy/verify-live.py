@@ -135,6 +135,15 @@ def incus(location, *argv, locked=False):
         raise RuntimeError(response.stderr.decode(errors="replace").strip())
     return response.stdout.decode()
 
+
+def inventory(location):
+    """Return native Incus records for Raft's boxes on the host."""
+    return [
+        box
+        for box in json.loads(incus(location, "list", "--fast", "--format", "json"))
+        if box["config"].get("user.raft") == "true"
+    ]
+
 # Suites run the CLI in a private HOME that holds only the location inventory, so
 # this controller's defaults for new (config.json) never reach them: a disposable
 # default would delete boxes a suite stops and expects to keep, and size defaults

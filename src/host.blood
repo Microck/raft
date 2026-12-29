@@ -154,6 +154,399 @@ pub fn run_ssh(target: str, remote_command: str, opts: RunOptions) -> raft.core.
     run(argv, opts)?
 }
 
+pub enum StepOutcome {
+    Done { code: u8, stdout: Vec<u8>, stderr: Vec<u8> }
+    TimedOut
+    Signalled { number: u8 }
+    Failed { message: str }
+}
+
+pub enum ExecOutcome {
+    Done { code: u8 }
+    TimedOut
+    Signalled { number: u8 }
+    Failed { message: str }
+}
+
+pub enum StdinSpec {
+    Null
+    Inherit
+    Bytes { data: Vec<u8> }
+    File { path: str }
+}
+
+pub enum SinkSpec {
+    Capture
+    Inherit
+    Null
+    Emit { out: raft.output.Output }
+    File { path: str }
+}
+
+pub fn env_list() -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = []
+    for pair in std.sys.Env.vars() {
+        env.push("${pair.0}=${pair.1}")
+    }
+    env
+}
+
+/// Run one child process while streaming stdin, stdout and stderr, enforcing a
+/// wall-clock deadline and a cancellation poll without buffering whole files.
+pub fn run_stream(argv: Vec<str>, stdin_spec: StdinSpec, stdout_spec: SinkSpec, stderr_spec: SinkSpec, deadline_ns: u64, poll: () -> Option<u8>, poll_ns: u64, own_group: bool) -> StepOutcome needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    if argv.len() == 0 {
+        return .Failed { message: "Empty command" }
+    }
+    if poll() is .Some(sig) {
+        return .Signalled { number: sig }
+    }
+    if deadline_ns != std.u64.MAX && std.sys.Clock.now() >= deadline_ns {
+        return .TimedOut
+    }
+    let stdin_kind: u8 = match stdin_spec {
+        .Null => 0
+        .Inherit => 3
+        .Bytes { .. } => 1
+        .File { .. } => 2
+    }
+    let stdin_bytes: Vec<u8> = match stdin_spec {
+        .Bytes { data } => data
+        _ => []
+    }
+    let stdin_path: str = match stdin_spec {
+        .File { path } => path
+        _ => ""
+    }
+    let stdout_mode: u8 = match stdout_spec {
+        .Capture => 0
+        .Inherit => 1
+        .Null => 2
+        .Emit { .. } => 0
+        .File { .. } => 3
+    }
+    let stdout_emit: bool = stdout_spec is .Emit { .. }
+    let stdout_out: raft.output.Output = match stdout_spec {
+        .Emit { out } => out
+        _ => raft.output.Output {}
+    }
+    let stdout_path: str = match stdout_spec {
+        .File { path } => path
+        _ => ""
+    }
+    let stderr_mode: u8 = match stderr_spec {
+        .Capture => 0
+        .Inherit => 1
+        .Null => 2
+        .Emit { .. } => 0
+        .File { .. } => 3
+    }
+    let stderr_emit: bool = stderr_spec is .Emit { .. }
+    let stderr_out: raft.output.Output = match stderr_spec {
+        .Emit { out } => out
+        _ => raft.output.Output {}
+    }
+    let stderr_path: str = match stderr_spec {
+        .File { path } => path
+        _ => ""
+    }
+    let null_path = if std.os.target() is .Windows { "NUL" } else { "/dev/null" }
+    let stdin_open_path = if stdin_kind == 2 { stdin_path } else { null_path }
+    let opened_stdin = try {
+        std.sys.Fs.open(stdin_open_path, .Read)?
+    } catch {
+        std.sys.IoError { .. } => return .Failed { message: if stdin_kind == 2 { "Cannot read $stdin_path" } else { "Cannot open stdin" } },
+    }
+    let stdin_fd = opened_stdin
+    defer std.sys.Fs.close_quiet(move stdin_fd)
+    let program = match which(argv[0]) {
+        .Some(path) => path,
+        .None => argv[0].clone(),
+    }
+    let cmd = std.sys.command(program)
+    for i in 1..argv.len() {
+        std.sys.arg(mut cmd, argv[i])
+    }
+    cmd.env = .Some(env_list())
+    let stdin_mode = if stdin_kind == 3 { std.sys.StdinMode.Inherit } else { std.sys.StdinMode.Pipe }
+    let stdout_stream = match stdout_mode {
+        0 => std.sys.Stream.Capture
+        1 => std.sys.Stream.Inherit
+        2 => std.sys.Stream.Null
+        _ => std.sys.Stream.File { path: stdout_path.clone(), append: false }
+    }
+    let stderr_stream = match stderr_mode {
+        0 => std.sys.Stream.Capture
+        1 => std.sys.Stream.Inherit
+        2 => std.sys.Stream.Null
+        _ => std.sys.Stream.File { path: stderr_path.clone(), append: false }
+    }
+    let spawn_opts = std.sys.SpawnOptions {
+        stdin: stdin_mode,
+        stdout: stdout_stream,
+        stderr: stderr_stream,
+        own_group,
+        reset_sigpipe: false,
+    }
+    let spawned = try {
+        std.sys.spawn_io(cmd, spawn_opts)?
+    } catch {
+        std.sys.IoError { .. } => return .Failed { message: "Cannot run ${argv[0]}" },
+    }
+    let child = spawned
+    defer child.abort()
+    let stdin_done = stdin_kind == 3 || (stdin_kind == 1 && stdin_bytes.len() == 0)
+    let stdin_closed = stdin_kind == 3
+    let stdin_pending: Vec<u8> = if stdin_kind == 1 { stdin_bytes } else { [] }
+    let stdin_offset: u64 = 0
+    if stdin_kind == 0 || (stdin_kind == 1 && stdin_pending.len() == 0) {
+        child.close_stdin()
+        stdin_closed = true
+        stdin_done = true
+    }
+    let stdout_done = stdout_mode != 0
+    let stderr_done = stderr_mode != 0
+    let out_bytes = std.bytes.Bytes.new()
+    let err_bytes = std.bytes.Bytes.new()
+    let exit: Option<std.sys.Exit> = .None
+    let timed_out = false
+    let signalled: Option<u8> = .None
+    let slice_ns = if poll_ns < 1_000_000 { poll_ns } else { 1_000_000 }
+    let wait_ns = if slice_ns < 1 { 1 } else { slice_ns }
+    while exit is .None && !timed_out && signalled is .None {
+        let progressed = false
+        if !stdin_done {
+            if stdin_kind == 2 && stdin_offset >= stdin_pending.len() {
+                let buf = std.bytes.Bytes.new()
+                let n: u64 = 0
+                let read_ok = true
+                let _: u64 = try {
+                    n = std.sys.Fs.read_some(stdin_fd, mut buf)?
+                    0
+                } catch {
+                    std.sys.IoError { .. } => { read_ok = false; 0 },
+                }
+                if !read_ok || n == 0 {
+                    child.close_stdin()
+                    stdin_closed = true
+                    stdin_done = true
+                } else {
+                    stdin_pending = buf.into_vec()
+                    stdin_offset = 0
+                }
+            }
+            if !stdin_done && stdin_offset < stdin_pending.len() {
+                let slice = stdin_pending.view_of()[stdin_offset..stdin_pending.len()]
+                let wrote: u64 = 0
+                let broken = false
+                let _: u64 = try {
+                    wrote = child.write_some(slice)?
+                    0
+                } catch {
+                    std.sys.IoError { kind: .WouldBlock, .. } => 0,
+                    std.sys.IoError { kind: .BrokenPipe, .. } => { broken = true; 0 },
+                    std.sys.IoError { .. } => { broken = true; 0 },
+                }
+                if broken {
+                    child.close_stdin()
+                    stdin_closed = true
+                    stdin_done = true
+                } else if wrote > 0 {
+                    stdin_offset += wrote
+                    progressed = true
+                    if stdin_offset >= stdin_pending.len() {
+                        if stdin_kind == 1 {
+                            child.close_stdin()
+                            stdin_closed = true
+                            stdin_done = true
+                        } else {
+                            stdin_pending = []
+                            stdin_offset = 0
+                        }
+                    }
+                }
+            }
+        }
+        if !stdout_done {
+            let wait = if stdout_mode == 0 && (stdin_done || stdin_kind == 3) { wait_ns } else { 0 }
+            let chunk = std.bytes.Bytes.new()
+            let n: u64 = 0
+            let eof = false
+            let _: u64 = try {
+                n = child.read_stdout_within(mut chunk, wait)?
+                if n == 0 { eof = true }
+                0
+            } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => 0,
+                std.sys.IoError { .. } => { eof = true; 0 },
+            }
+            if eof {
+                stdout_done = true
+            }
+            if n > 0 {
+                progressed = true
+                let data = chunk.into_vec()
+                if stdout_emit {
+                    let _: u64 = try {
+                        raft.output.stdout_bytes(stdout_out, data.view_of())?
+                        0
+                    } catch {
+                        std.sys.IoError { .. } => 0,
+                    }
+                } else {
+                    out_bytes.push_bytes(data.view_of())
+                }
+            }
+        }
+        if !stderr_done {
+            let wait = if stderr_mode == 0 && (stdin_done || stdin_kind == 3) && stdout_mode != 0 { wait_ns } else { 0 }
+            let chunk = std.bytes.Bytes.new()
+            let n: u64 = 0
+            let eof = false
+            let _: u64 = try {
+                n = child.read_stderr_within(mut chunk, wait)?
+                if n == 0 { eof = true }
+                0
+            } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => 0,
+                std.sys.IoError { .. } => { eof = true; 0 },
+            }
+            if eof {
+                stderr_done = true
+            }
+            if n > 0 {
+                progressed = true
+                let data = chunk.into_vec()
+                if stderr_emit {
+                    let _: u64 = try {
+                        raft.output.stderr_bytes(stderr_out, data.view_of())?
+                        0
+                    } catch {
+                        std.sys.IoError { .. } => 0,
+                    }
+                } else {
+                    err_bytes.push_bytes(data.view_of())
+                }
+            }
+        }
+        let polled: Option<std.sys.Exit> = .None
+        let _: u64 = try {
+            polled = child.try_wait()?
+            0
+        } catch {
+            std.sys.IoError { .. } => 0,
+        }
+        if polled is .Some(e) {
+            exit = .Some(e)
+            if e is .Signal { number } {
+                signalled = .Some(number)
+            }
+            break
+        }
+        if poll() is .Some(sig) {
+            signalled = .Some(sig)
+            break
+        }
+        if deadline_ns != std.u64.MAX && std.sys.Clock.now() >= deadline_ns {
+            timed_out = true
+            break
+        }
+        if !progressed {
+            std.sys.Clock.sleep(std.time.Duration { ns: wait_ns.to_i64() })
+        }
+    }
+    if timed_out {
+        return .TimedOut
+    }
+    if signalled is .Some(number) {
+        return .Signalled { number: number }
+    }
+    if exit is .None {
+        return .TimedOut
+    }
+    if !stdin_closed && stdin_kind != 3 {
+        child.close_stdin()
+        stdin_closed = true
+    }
+    if !stdout_done {
+        let _: u64 = try {
+            while true {
+                let chunk = std.bytes.Bytes.new()
+                let n = child.read_stdout_some(mut chunk)?
+                if n == 0 { break }
+                let data = chunk.into_vec()
+                if stdout_emit {
+                    let _: u64 = try {
+                        raft.output.stdout_bytes(stdout_out, data.view_of())?
+                        0
+                    } catch {
+                        std.sys.IoError { .. } => 0,
+                    }
+                } else {
+                    out_bytes.push_bytes(data.view_of())
+                }
+            }
+            0
+        } catch {
+            std.sys.IoError { .. } => 0,
+        }
+    }
+    if !stderr_done {
+        let _: u64 = try {
+            while true {
+                let chunk = std.bytes.Bytes.new()
+                let n = child.read_stderr_some(mut chunk)?
+                if n == 0 { break }
+                let data = chunk.into_vec()
+                if stderr_emit {
+                    let _: u64 = try {
+                        raft.output.stderr_bytes(stderr_out, data.view_of())?
+                        0
+                    } catch {
+                        std.sys.IoError { .. } => 0,
+                    }
+                } else {
+                    err_bytes.push_bytes(data.view_of())
+                }
+            }
+            0
+        } catch {
+            std.sys.IoError { .. } => 0,
+        }
+    }
+    let code = match exit {
+        .Some(e) => raft.core.exit_code(e),
+        .None => 1,
+    }
+    .Done { code: code, stdout: out_bytes.into_vec(), stderr: err_bytes.into_vec() }
+}
+
+pub fn run_capture(argv: Vec<str>, deadline_ns: u64, poll: () -> Option<u8>, poll_ns: u64, own_group: bool) -> StepOutcome needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    run_stream(argv, StdinSpec.Null, SinkSpec.Capture, SinkSpec.Capture, deadline_ns, poll, poll_ns, own_group)
+}
+
+pub fn run_foreground(out: raft.output.Output, argv: Vec<str>, deadline_ns: u64, poll: () -> Option<u8>, poll_ns: u64, own_group: bool) -> ExecOutcome needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    let stdout_spec = if out.json { SinkSpec.Emit { out: out } } else { SinkSpec.Inherit }
+    let stderr_spec = if out.json { SinkSpec.Emit { out: out } } else { SinkSpec.Inherit }
+    match run_stream(argv, StdinSpec.Inherit, stdout_spec, stderr_spec, deadline_ns, poll, poll_ns, own_group) {
+        .Done { code, .. } => .Done { code: code }
+        .TimedOut => .TimedOut
+        .Signalled { number } => .Signalled { number: number }
+        .Failed { message } => .Failed { message: message }
+    }
+}
+
+pub fn run_stdin_file(argv: Vec<str>, path: str, deadline_ns: u64, poll: () -> Option<u8>, poll_ns: u64, own_group: bool) -> StepOutcome needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    run_stream(argv, StdinSpec.File { path: path.clone() }, SinkSpec.Capture, SinkSpec.Capture, deadline_ns, poll, poll_ns, own_group)
+}
+
+pub fn run_to_file(argv: Vec<str>, path: str, deadline_ns: u64, poll: () -> Option<u8>, poll_ns: u64, own_group: bool) -> StepOutcome needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    run_stream(argv, StdinSpec.Null, SinkSpec.File { path: path.clone() }, SinkSpec.Capture, deadline_ns, poll, poll_ns, own_group)
+}
+
+pub fn run_stdin_bytes_emit(out: raft.output.Output, argv: Vec<str>, data: Vec<u8>, deadline_ns: u64, poll: () -> Option<u8>, poll_ns: u64, own_group: bool) -> StepOutcome needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    run_stream(argv, StdinSpec.Bytes { data: data.clone() }, SinkSpec.Emit { out: out }, SinkSpec.Emit { out: out }, deadline_ns, poll, poll_ns, own_group)
+}
+
 pub fn which(program: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     std.sys.which(program, .BinaryOnly)
 }

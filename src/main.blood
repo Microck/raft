@@ -54,7 +54,7 @@ priv fn complete_dispatch(out: raft.output.Output, words: Vec<str>) -> u8 needs 
     0
 }
 
-pub fn dispatch(out: raft.output.Output, command: raft.cli.Command) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Signals } fails { raft.core.RaftError } {
+pub fn dispatch(out: raft.output.Output, command: raft.cli.Command) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.os.Libc, std.mem.Arena, raft.files.PublishSys } fails { raft.core.RaftError } {
     match command {
         .Help { topic } => {
             let _ = try {
@@ -266,7 +266,7 @@ priv fn box_dispatch(out: raft.output.Output, action: str, handle: str, ns: raft
     raft.lifecycle.usage(out, handle)?
 }
 
-priv fn resume_dispatch(out: raft.output.Output, args: raft.cli.ResumeArgs, ns: raft.cli.Namespace) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { raft.core.RaftError } {
+priv fn resume_dispatch(out: raft.output.Output, args: raft.cli.ResumeArgs, ns: raft.cli.Namespace) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.sys.Clock } fails { raft.core.RaftError } {
     let box = raft.core.parse_handle(args.handle)?
     let entry = raft.config.settings(box.location)?
     if entry.is_plugin() {
@@ -296,7 +296,7 @@ priv fn exec_dispatch(out: raft.output.Output, args: raft.cli.ExecArgs, ns: raft
     raft.lifecycle.exec(out, args)?
 }
 
-priv fn sync_dispatch(out: raft.output.Output, args: raft.cli.SyncArgs, ns: raft.cli.Namespace) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Signals} fails { raft.core.RaftError } {
+priv fn sync_dispatch(out: raft.output.Output, args: raft.cli.SyncArgs, ns: raft.cli.Namespace) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Signals, std.sys.Clock } fails { raft.core.RaftError } {
     let box = raft.core.parse_handle(args.handle)?
     let entry = raft.config.settings(box.location)?
     if entry.is_plugin() {
@@ -306,7 +306,7 @@ priv fn sync_dispatch(out: raft.output.Output, args: raft.cli.SyncArgs, ns: raft
     raft.files.sync(out, args)?
 }
 
-priv fn transfer_dispatch(out: raft.output.Output, action: str, args: raft.cli.TransferArgs, ns: raft.cli.Namespace) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { raft.core.RaftError } {
+priv fn transfer_dispatch(out: raft.output.Output, action: str, args: raft.cli.TransferArgs, ns: raft.cli.Namespace) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.mem.Arena, raft.files.PublishSys } fails { raft.core.RaftError } {
     let box = raft.core.parse_handle(args.handle)?
     let entry = raft.config.settings(box.location)?
     if entry.is_plugin() {
@@ -382,7 +382,7 @@ priv fn backup_dispatch(out: raft.output.Output, handle: str, destination: str, 
 }
 
 /// Dispatch a parsed command, applying JSON-mode guards and plugin routing.
-pub fn dispatch_parsed(out: raft.output.Output, parsed: raft.cli.Parsed) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Signals } fails { raft.core.RaftError } {
+pub fn dispatch_parsed(out: raft.output.Output, parsed: raft.cli.Parsed) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.os.Libc, std.mem.Arena, raft.files.PublishSys } fails { raft.core.RaftError } {
     let command = parsed.command
     if parsed.json {
         match command {
@@ -426,35 +426,37 @@ pub fn dispatch_parsed(out: raft.output.Output, parsed: raft.cli.Parsed) -> u8 n
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Signals } {
-    let args = std.os.args()
-    let json_mode = raft.cli.root_json_requested(args)
-    let out = raft.output.Output { json: json_mode }
-    let parsed = try {
-        raft.cli.parse(args)?
-    } catch {
-        e => {
-            report_error(out, e)
-            raft.output.finish(out, e.code())
-            return e.code()
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.os.Libc } {
+    provide { std.mem.Arena, raft.files.PublishSys } {
+        let args = std.os.args()
+        let json_mode = raft.cli.root_json_requested(args)
+        let out = raft.output.Output { json: json_mode }
+        let parsed = try {
+            raft.cli.parse(args)?
+        } catch {
+            e => {
+                report_error(out, e)
+                raft.output.finish(out, e.code())
+                return e.code()
+            }
         }
-    }
-    let check = raft.update.update_check(out, parsed.command)
-    let code = try {
-        dispatch_parsed(out, parsed)?
-    } catch {
-        e => {
-            report_error(out, e)
-            e.code()
+        let check = raft.update.update_check(out, parsed.command)
+        let code = try {
+            dispatch_parsed(out, parsed)?
+        } catch {
+            e => {
+                report_error(out, e)
+                e.code()
+            }
         }
+        if code == 130 {
+            check.discard()
+        } else {
+            check.finish()
+        }
+        raft.output.finish(out, code)
+        code
     }
-    if code == 130 {
-        check.discard()
-    } else {
-        check.finish()
-    }
-    raft.output.finish(out, code)
-    code
 }
 
 test "usage error formatting" {
@@ -470,7 +472,7 @@ test "usage error formatting" {
 }
 
 test "json mode guards" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Signals.Test } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Signals.Test, std.os.Libc, std.mem.Arena, raft.files.PublishSys } {
         let out = raft.output.Output { json: true }
         let ssh = raft.cli.parse(["--json", "ssh", "box"])?
         let failed = try {
@@ -494,7 +496,7 @@ test "json mode guards" {
 }
 
 test "plugin routing passes namespace" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Signals.Test } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Signals.Test, std.os.Libc, std.mem.Arena, raft.files.PublishSys } {
         let dir = std.test.TempDir.new_in("/tmp", "raft-main-")?
         defer dir.close_quiet()
         let root = dir.path()

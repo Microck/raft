@@ -7,6 +7,7 @@ worker and verifies automatic timer deletion as well as CLI prune/gc.
 """
 
 import argparse
+import base64
 import importlib.util
 import json
 import os
@@ -51,8 +52,7 @@ def parse_handle(handle):
 
 
 def inventory(location):
-    result = live.raft("list", "--location", location)
-    return [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+    return live.inventory(location)
 
 
 def host_policy(location):
@@ -554,6 +554,7 @@ def verify_exec_stdin(create):
     """Piped stdin reaches the guest command intact; the box lookup must not drain it."""
     handle = create("--purpose", "Exec stdin check")
     payload = os.urandom(300_000)
+    expected = subprocess.run(["sha256sum"], input=payload, capture_output=True).stdout
     response = subprocess.run(
         [*live.CLI, "exec", handle, "--", "sha256sum"],
         input=payload,
@@ -561,9 +562,23 @@ def verify_exec_stdin(create):
         env=live.CONTROLLER_ENV,
     )
     assert response.returncode == 0, response.stderr.decode()
-    expected = subprocess.run(["sha256sum"], input=payload, capture_output=True).stdout
     assert response.stdout == expected, (response.stdout, expected)
-    print("exec forwarded piped stdin byte for byte", flush=True)
+    response = subprocess.run(
+        [*live.CLI, "--json", "exec", handle, "--", "sha256sum"],
+        input=payload,
+        capture_output=True,
+        env=live.CONTROLLER_ENV,
+    )
+    assert response.returncode == 0, response.stderr.decode()
+    records = [json.loads(line) for line in response.stdout.decode().splitlines() if line.strip()]
+    assert records[-1] == {"type": "exit", "code": 0}, records
+    stdout = b"".join(
+        base64.b64decode(record["data"])
+        for record in records
+        if record["type"] == "stdout"
+    )
+    assert stdout == expected, (stdout, expected)
+    print("exec forwarded piped stdin byte for byte in text and JSON modes", flush=True)
 
 
 def verify_note_policy(location, create, listed_note, fixtures):

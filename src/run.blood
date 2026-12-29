@@ -185,20 +185,6 @@ struct RunState {
     deadline_ns: u64 = 0
 }
 
-enum StepOutcome {
-    Done { code: u8, stdout: Vec<u8>, stderr: Vec<u8> }
-    TimedOut
-    Signalled { number: u8 }
-    Failed { message: str }
-}
-
-enum ExecOutcome {
-    Exited { code: u8 }
-    TimedOut
-    Signalled { number: u8 }
-    Failed { message: str }
-}
-
 enum MainOutcome {
     CommandExited { code: u8 }
     PluginReturned { code: u8 }
@@ -341,112 +327,7 @@ priv fn has_git_component(path: str) -> bool {
     false
 }
 
-priv fn env_list() -> Vec<str> needs { std.sys.Env } {
-    let env: Vec<str> = []
-    for pair in std.sys.Env.vars() {
-        env.push("${pair.0}=${pair.1}")
-    }
-    env
-}
-
-priv fn spawn_ssh(argv: Vec<str>, stdin_mode: std.sys.StdinMode, stdout_mode: std.sys.Stream, stderr_mode: std.sys.Stream, own_group: bool) -> std.sys.IoChild needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
-    let program = match raft.host.which("ssh") {
-        .Some(path) => path,
-        .None => fail .Operation { message: "Cannot run ssh" },
-    }
-    let cmd = std.sys.command(program)
-    for i in 1..argv.len() {
-        std.sys.arg(mut cmd, argv[i])
-    }
-    cmd.env = .Some(env_list())
-    let opts = std.sys.SpawnOptions {
-        stdin: stdin_mode,
-        stdout: stdout_mode.clone(),
-        stderr: stderr_mode.clone(),
-        own_group,
-        reset_sigpipe: false,
-    }
-    try {
-        std.sys.spawn_io(cmd, opts)?
-    } catch {
-        std.sys.IoError { .. } => fail .Operation { message: "Cannot run ssh" },
-    }
-}
-
-priv fn run_capture(argv: Vec<str>, deadline_ns: u64, poll: () -> Option<u8>, tuning: RunTuning) -> StepOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { raft.core.RaftError } {
-    let child = spawn_ssh(argv, .Pipe, .Capture, .Capture, true)?
-    defer child.abort()
-    child.close_stdin()
-    let out = std.bytes.Bytes.new()
-    let err = std.bytes.Bytes.new()
-    let slice_ns = if tuning.poll_ns < 1_000_000 { tuning.poll_ns } else { 1_000_000 }
-    loop {
-        let _ = try {
-            child.read_stdout_within(mut out, slice_ns)?
-        } catch {
-            std.sys.IoError { kind, .. } => match kind {
-                .TimedOut => 0u64,
-                _ => return .Failed { message: "Cannot run ssh" },
-            },
-        }
-        let _ = try {
-            child.read_stderr_within(mut err, slice_ns)?
-        } catch {
-            std.sys.IoError { kind, .. } => match kind {
-                .TimedOut => 0u64,
-                _ => return .Failed { message: "Cannot run ssh" },
-            },
-        }
-        let state = try {
-            child.try_wait()?
-        } catch {
-            std.sys.IoError { .. } => return .Failed { message: "Cannot run ssh" },
-        }
-        if state is .Some(exit) {
-            let drain_ok = try {
-                while child.read_stdout_some(mut out)? > 0 {}
-                while child.read_stderr_some(mut err)? > 0 {}
-                true
-            } catch {
-                std.sys.IoError { .. } => false,
-            }
-            if !drain_ok {
-                return .Failed { message: "Cannot run ssh" }
-            }
-            return .Done { code: raft.core.exit_code(exit), stdout: out.into_vec(), stderr: err.into_vec() }
-        }
-        if poll() is .Some(sig) {
-            return .Signalled { number: sig }
-        }
-        if std.sys.Clock.now() >= deadline_ns {
-            return .TimedOut
-        }
-    }
-}
-
-priv fn run_foreground(argv: Vec<str>, deadline_ns: u64, poll: () -> Option<u8>, tuning: RunTuning) -> ExecOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { raft.core.RaftError } {
-    let child = spawn_ssh(argv, .Inherit, .Inherit, .Inherit, true)?
-    defer child.abort()
-    loop {
-        let state = try {
-            child.try_wait()?
-        } catch {
-            std.sys.IoError { .. } => return .Failed { message: "Cannot run ssh" },
-        }
-        if state is .Some(exit) {
-            return .Exited { code: raft.core.exit_code(exit) }
-        }
-        if poll() is .Some(sig) {
-            return .Signalled { number: sig }
-        }
-        if std.sys.Clock.now() >= deadline_ns {
-            return .TimedOut
-        }
-        std.sys.Clock.sleep(std.time.Duration { ns: tuning.poll_ns.to_i64() })
-    }
-}
-
-priv fn wait_until(target_ns: u64, deadline_ns: u64, poll: () -> Option<u8>, tuning: RunTuning) -> StepOutcome needs { std.sys.Clock } {
+priv fn wait_until(target_ns: u64, deadline_ns: u64, poll: () -> Option<u8>, tuning: RunTuning) -> raft.host.StepOutcome needs { std.sys.Clock } {
     loop {
         if poll() is .Some(sig) {
             return .Signalled { number: sig }
@@ -464,20 +345,11 @@ priv fn wait_until(target_ns: u64, deadline_ns: u64, poll: () -> Option<u8>, tun
     }
 }
 
-priv fn run_transaction(location: str, script: str, arguments: Vec<str>, deadline_ns: u64, poll: () -> Option<u8>, tuning: RunTuning) -> StepOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { raft.core.RaftError } {
-    let entry = raft.config.settings(location)?
-    if entry.is_plugin() {
-        fail .Operation { message: "$location is a plugin location; this operation requires Incus" }
-    }
-    let command: Vec<str> = ["sudo", "-n", "flock", raft.transport.INCUS_LOCK.clone(), "sh", "-c", "set -eu\n${script}", "raft"]
-    for arg in arguments {
-        command.push(arg.clone())
-    }
-    let ssh: Vec<str> = ["ssh", "-n", "-T", "-o", "BatchMode=yes", entry.ssh, raft.core.shell_join(command)]
-    run_capture(ssh, deadline_ns, poll, tuning)?
+priv fn run_transaction(location: str, script: str, arguments: Vec<str>, deadline_ns: u64, poll: () -> Option<u8>, tuning: RunTuning) -> raft.host.StepOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { raft.core.RaftError } {
+    raft.transport.transaction_outcome(location, script, arguments, deadline_ns, poll, tuning.poll_ns)?
 }
 
-priv fn safe_transaction(location: str, script: str, arguments: Vec<str>, deadline_ns: u64, poll: () -> Option<u8>, tuning: RunTuning) -> StepOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+priv fn safe_transaction(location: str, script: str, arguments: Vec<str>, deadline_ns: u64, poll: () -> Option<u8>, tuning: RunTuning) -> raft.host.StepOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
     try {
         run_transaction(location, script, arguments, deadline_ns, poll, tuning)?
     } catch {
@@ -485,32 +357,32 @@ priv fn safe_transaction(location: str, script: str, arguments: Vec<str>, deadli
     }
 }
 
-priv fn exec_capture(location: str, name: str, command: Vec<str>, cwd: str, deadline_ns: u64, poll: () -> Option<u8>, tuning: RunTuning) -> StepOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { raft.core.RaftError } {
+priv fn exec_capture(location: str, name: str, command: Vec<str>, cwd: str, deadline_ns: u64, poll: () -> Option<u8>, tuning: RunTuning) -> raft.host.StepOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { raft.core.RaftError } {
     let argv: Vec<str> = ["exec", name.clone(), "--cwd", cwd.clone(), "--"]
     for arg in command {
         argv.push(arg.clone())
     }
     let ssh = raft.transport.remote_argv(location, argv, raft.transport.RemoteOptions { tty: false, locked: false })?
-    run_capture(ssh, deadline_ns, poll, tuning)?
+    raft.host.run_capture(ssh, deadline_ns, poll, tuning.poll_ns, true)
 }
 
-priv fn exec_foreground(location: str, name: str, command: Vec<str>, cwd: str, deadline_ns: u64, poll: () -> Option<u8>, tuning: RunTuning) -> ExecOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { raft.core.RaftError } {
+priv fn exec_foreground(out: raft.output.Output, location: str, name: str, command: Vec<str>, cwd: str, deadline_ns: u64, poll: () -> Option<u8>, tuning: RunTuning) -> raft.host.ExecOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { raft.core.RaftError } {
     let argv: Vec<str> = ["exec", name.clone(), "--cwd", cwd.clone(), "--"]
     for arg in command {
         argv.push(arg.clone())
     }
     let ssh = raft.transport.remote_argv(location, argv, raft.transport.RemoteOptions { tty: false, locked: false })?
-    run_foreground(ssh, deadline_ns, poll, tuning)?
+    raft.host.run_foreground(out, ssh, deadline_ns, poll, tuning.poll_ns, true)
 }
 
-priv fn transfer_fixture(location: str, name: str, upload: bool, source: str, destination: str, deadline_ns: u64, poll: () -> Option<u8>, tuning: RunTuning) -> StepOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { raft.core.RaftError } {
+priv fn transfer_fixture(location: str, name: str, upload: bool, source: str, destination: str, deadline_ns: u64, poll: () -> Option<u8>, tuning: RunTuning) -> raft.host.StepOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { raft.core.RaftError } {
     let action = if upload { "upload" } else { "download" }
     let argv: Vec<str> = ["exec", name.clone(), "--", "raft-fixture-transfer", action.clone(), source.clone(), destination.clone()]
     let ssh = raft.transport.remote_argv(location, argv, raft.transport.RemoteOptions { tty: false, locked: false })?
-    run_capture(ssh, deadline_ns, poll, tuning)?
+    raft.host.run_capture(ssh, deadline_ns, poll, tuning.poll_ns, true)
 }
 
-priv fn transfer_tree(backend: Backend, location: str, name: str, upload: bool, source: str, destination: str, include: Option<Vec<str>>, deadline_ns: u64, poll: () -> Option<u8>, tuning: RunTuning) -> StepOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { raft.core.RaftError } {
+priv fn transfer_tree(out: raft.output.Output, backend: Backend, location: str, name: str, upload: bool, source: str, destination: str, include: Option<Vec<str>>, deadline_ns: u64, poll: () -> Option<u8>, tuning: RunTuning) -> raft.host.StepOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.mem.Arena, raft.files.PublishSys } fails { raft.core.RaftError } {
     match backend {
         .Fixture => {
             let _ = include
@@ -524,19 +396,14 @@ priv fn transfer_tree(backend: Backend, location: str, name: str, upload: bool, 
                 recursive: true,
                 include: include.clone(),
             }
-            try {
-                raft.transport.transfer_tree(args, location, name, upload, include)?
-            } catch {
-                e => return .Failed { message: e.message() },
-            }
-            .Done { code: 0, stdout: [], stderr: [] }
+            raft.transport.transfer_tree_outcome(out, args, location, name, upload, include, deadline_ns, poll, tuning.poll_ns)
         }
     }
 }
 
-priv fn safe_transfer_tree(backend: Backend, location: str, name: str, upload: bool, source: str, destination: str, include: Option<Vec<str>>, deadline_ns: u64, poll: () -> Option<u8>, tuning: RunTuning) -> StepOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+priv fn safe_transfer_tree(out: raft.output.Output, backend: Backend, location: str, name: str, upload: bool, source: str, destination: str, include: Option<Vec<str>>, deadline_ns: u64, poll: () -> Option<u8>, tuning: RunTuning) -> raft.host.StepOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.mem.Arena, raft.files.PublishSys } {
     try {
-        transfer_tree(backend, location, name, upload, source, destination, include, deadline_ns, poll, tuning)?
+        transfer_tree(out, backend, location, name, upload, source, destination, include, deadline_ns, poll, tuning)?
     } catch {
         e => .Failed { message: e.message() },
     }
@@ -985,7 +852,7 @@ priv fn to_new_args(args: raft.cli.RunArgs, location: str) -> raft.cli.NewArgs {
     }
 }
 
-priv fn run_main_phase(out: raft.output.Output, args: raft.cli.RunArgs, backend: Backend, tuning: RunTuning, poll: () -> Option<u8>, token: str, command: Vec<str>, source: Option<str>, cwd: str, mut state: RunState) -> MainOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Signals } {
+priv fn run_main_phase(out: raft.output.Output, args: raft.cli.RunArgs, backend: Backend, tuning: RunTuning, poll: () -> Option<u8>, token: str, command: Vec<str>, source: Option<str>, cwd: str, mut state: RunState) -> MainOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.os.Libc, std.mem.Arena, raft.files.PublishSys } {
     let located = try {
         creation_location(args)?
     } catch {
@@ -1062,14 +929,18 @@ priv fn run_main_phase(out: raft.output.Output, args: raft.cli.RunArgs, backend:
         }
         .Live => {
             let new_args = to_new_args(args, location)
-            let handle = try {
-                raft.transport.new_run_out(out, new_args, .Some(token.clone()), { (allocated_location: str, allocated_name: str) -> () => record_allocated(out, mut state, allocated_location, allocated_name) })?
-            } catch {
-                e => return .Failed { message: e.message() },
+            let deadline_ns = state.deadline_ns
+            let outcome = raft.transport.new_run_outcome(out, new_args, .Some(token.clone()), { (allocated_location: str, allocated_name: str) -> () => record_allocated(out, mut state, allocated_location, allocated_name) }, deadline_ns, poll, tuning.poll_ns)
+            match outcome {
+                .Created { handle } => {
+                    state.creation_acknowledged = true
+                    location = handle.location.clone()
+                    name = handle.name
+                }
+                .TimedOut => return .Stopped { status: 124, message: "job deadline exceeded" },
+                .Signalled { number } => return .Stopped { status: signal_status(number), message: "interrupted by signal $number" },
+                .Failed { message } => return .Failed { message: message },
             }
-            state.creation_acknowledged = true
-            location = handle.location.clone()
-            name = handle.name
         }
     }
     let ready = false
@@ -1100,7 +971,7 @@ priv fn run_main_phase(out: raft.output.Output, args: raft.cli.RunArgs, backend:
     }
     if source is .Some(source_path) {
         let outcome = try {
-            transfer_tree(backend, location, name, true, source_path, cwd, include, state.deadline_ns, poll, tuning)?
+            transfer_tree(out, backend, location, name, true, source_path, cwd, include, state.deadline_ns, poll, tuning)?
         } catch {
             e => return .Failed { message: e.message() },
         }
@@ -1117,19 +988,19 @@ priv fn run_main_phase(out: raft.output.Output, args: raft.cli.RunArgs, backend:
     }
     state.started = true
     let outcome = try {
-        exec_foreground(location, name, command, cwd, state.deadline_ns, poll, tuning)?
+        exec_foreground(out, location, name, command, cwd, state.deadline_ns, poll, tuning)?
     } catch {
         e => return .Failed { message: e.message() },
     }
     match outcome {
-        .Exited { code } => .CommandExited { code },
+        .Done { code } => .CommandExited { code },
         .TimedOut => .Stopped { status: 124, message: "job deadline exceeded" },
         .Signalled { number } => .Stopped { status: signal_status(number), message: "interrupted by signal $number" },
         .Failed { message } => .Failed { message },
     }
 }
 
-priv fn run_core(out: raft.output.Output, args: raft.cli.RunArgs, backend: Backend, tuning: RunTuning, poll: () -> Option<u8>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Signals } fails { raft.core.RaftError } {
+priv fn run_core(out: raft.output.Output, args: raft.cli.RunArgs, backend: Backend, tuning: RunTuning, poll: () -> Option<u8>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.os.Libc, std.mem.Arena, raft.files.PublishSys } fails { raft.core.RaftError } {
     let command = normalize_command(args.command)?
     let source = resolve_source(args.push, args.push_all)?
     let cwd = resolve_cwd(args.cwd, source)?
@@ -1166,7 +1037,7 @@ priv fn run_core(out: raft.output.Output, args: raft.cli.RunArgs, backend: Backe
                 }
                 let remote = pulls[i].0.clone()
                 let local = pulls[i].1.clone()
-                let pulled = safe_transfer_tree(backend, location, name, false, remote, local, .None, grace_deadline, { => Option.None }, tuning)
+                let pulled = safe_transfer_tree(out, backend, location, name, false, remote, local, .None, grace_deadline, { => Option.None }, tuning)
                 match pulled {
                     .Done { code, stderr, .. } => {
                         if code != 0 {
@@ -1217,11 +1088,11 @@ priv fn run_core(out: raft.output.Output, args: raft.cli.RunArgs, backend: Backe
 }
 
 /// Signal-aware run entrypoint for Wave 3 main wiring.
-pub fn run_with_signals(out: raft.output.Output, args: raft.cli.RunArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Signals } fails { raft.core.RaftError } {
+pub fn run_with_signals(out: raft.output.Output, args: raft.cli.RunArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.os.Libc, std.mem.Arena, raft.files.PublishSys } fails { raft.core.RaftError } {
     run_with_watcher(out, args, .Live, RunTuning {})?
 }
 
-priv fn run_with_watcher(out: raft.output.Output, args: raft.cli.RunArgs, backend: Backend, tuning: RunTuning) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Signals } fails { raft.core.RaftError } {
+priv fn run_with_watcher(out: raft.output.Output, args: raft.cli.RunArgs, backend: Backend, tuning: RunTuning) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.os.Libc, std.mem.Arena, raft.files.PublishSys } fails { raft.core.RaftError } {
     let watcher = try {
         std.sys.Signals.open([.Int, .Term])?
     } catch {
@@ -1248,11 +1119,11 @@ priv fn run_with_watcher(out: raft.output.Output, args: raft.cli.RunArgs, backen
     })?
 }
 
-priv fn run_fixture(out: raft.output.Output, args: raft.cli.RunArgs, tuning: RunTuning) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Signals } fails { raft.core.RaftError } {
+priv fn run_fixture(out: raft.output.Output, args: raft.cli.RunArgs, tuning: RunTuning) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.os.Libc, std.mem.Arena, raft.files.PublishSys } fails { raft.core.RaftError } {
     run_core(out, args, .Fixture, tuning, { => Option.None })?
 }
 
-priv fn run_fixture_with_signals(out: raft.output.Output, args: raft.cli.RunArgs, tuning: RunTuning) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Signals } fails { raft.core.RaftError } {
+priv fn run_fixture_with_signals(out: raft.output.Output, args: raft.cli.RunArgs, tuning: RunTuning) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.os.Libc, std.mem.Arena, raft.files.PublishSys } fails { raft.core.RaftError } {
     run_with_watcher(out, args, .Fixture, tuning)?
 }
 
@@ -1513,7 +1384,7 @@ test "issue only changes zero status" {
 }
 
 test "run fixture success and status passthrough" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Signals.Test } {
+    provide { raft.files.PublishSys, std.mem.Arena, std.os.Libc, std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Signals.Test } {
         let root = std.test.TempDir.with_prefix("raft-run-")?
         defer root.close_quiet()
         let (_, _, trace) = run_fixture_env(root)?
@@ -1551,7 +1422,7 @@ test "run fixture success and status passthrough" {
 }
 
 test "run fixture create and upload failures" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Signals.Test } {
+    provide { raft.files.PublishSys, std.mem.Arena, std.os.Libc, std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Signals.Test } {
         let root = std.test.TempDir.with_prefix("raft-run-")?
         defer root.close_quiet()
         let (_, _, trace) = run_fixture_env(root)?
@@ -1587,7 +1458,7 @@ test "run fixture create and upload failures" {
 }
 
 test "run fixture pulls and cleanup failures" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Signals.Test } {
+    provide { raft.files.PublishSys, std.mem.Arena, std.os.Libc, std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Signals.Test } {
         let root = std.test.TempDir.with_prefix("raft-run-")?
         defer root.close_quiet()
         let (_, _, trace) = run_fixture_env(root)?
@@ -1674,7 +1545,7 @@ test "run fixture pulls and cleanup failures" {
 }
 
 test "run fixture timeout and readiness" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Signals.Test } {
+    provide { raft.files.PublishSys, std.mem.Arena, std.os.Libc, std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Signals.Test } {
         let root = std.test.TempDir.with_prefix("raft-run-")?
         defer root.close_quiet()
         let (_, _, trace) = run_fixture_env(root)?
@@ -1728,7 +1599,7 @@ test "run fixture timeout and readiness" {
 }
 
 test "run fixture signals" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Signals.Live } {
+    provide { raft.files.PublishSys, std.mem.Arena, std.os.Libc, std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Signals.Live } {
         let root = std.test.TempDir.with_prefix("raft-run-")?
         defer root.close_quiet()
         let (_, _, trace) = run_fixture_env(root)?
@@ -1801,7 +1672,7 @@ exit 0
 }
 
 test "run plugin branch" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Signals.Live } {
+    provide { raft.files.PublishSys, std.mem.Arena, std.os.Libc, std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Signals.Live } {
         let root = std.test.TempDir.with_prefix("raft-run-plugin-")?
         defer root.close_quiet()
         let (_, home, _) = run_fixture_env(root)?
@@ -1895,7 +1766,7 @@ test "creation guard and host scripts" {
 }
 
 test "run preflight validation" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Signals.Test } {
+    provide { raft.files.PublishSys, std.mem.Arena, std.os.Libc, std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Signals.Test } {
         let root = std.test.TempDir.with_prefix("raft-run-preflight-")?
         defer root.close_quiet()
         let (_, _, trace) = run_fixture_env(root)?
@@ -1971,7 +1842,7 @@ test "run preflight validation" {
 }
 
 test "run default cwd and pull destination resolution" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Signals.Test } {
+    provide { raft.files.PublishSys, std.mem.Arena, std.os.Libc, std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Signals.Test } {
         let root = std.test.TempDir.with_prefix("raft-run-cwd-")?
         defer root.close_quiet()
         let (_, _, trace) = run_fixture_env(root)?
@@ -2035,7 +1906,7 @@ test "run default cwd and pull destination resolution" {
 }
 
 test "run JSON mode events" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Signals.Test } {
+    provide { raft.files.PublishSys, std.mem.Arena, std.os.Libc, std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Signals.Test } {
         let root = std.test.TempDir.with_prefix("raft-run-json-")?
         defer root.close_quiet()
         let _ = run_fixture_env(root)?
@@ -2063,7 +1934,7 @@ test "run JSON mode events" {
 
 
 test "run live plugin entrypoints" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Signals.Live } {
+    provide { raft.files.PublishSys, std.mem.Arena, std.os.Libc, std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Signals.Live } {
         let root = std.test.TempDir.with_prefix("raft-run-live-")?
         defer root.close_quiet()
         let (_, home, _) = run_fixture_env(root)?
@@ -2081,7 +1952,7 @@ test "run live plugin entrypoints" {
 }
 
 test "run fixture ignores signals during cleanup" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Signals.Live } {
+    provide { raft.files.PublishSys, std.mem.Arena, std.os.Libc, std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Signals.Live } {
         let root = std.test.TempDir.with_prefix("raft-run-cleanup-signal-")?
         defer root.close_quiet()
         let _ = run_fixture_env(root)?

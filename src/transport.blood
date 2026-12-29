@@ -850,6 +850,13 @@ pub struct CreateOptions {
     pub rollback: bool = false
 }
 
+pub enum NewOutcome {
+    Created { handle: raft.core.BoxHandle }
+    TimedOut
+    Signalled { number: u8 }
+    Failed { message: str }
+}
+
 pub struct DiskReservation {
     pub location: str
     pub disk: str
@@ -945,24 +952,29 @@ pub fn remote_argv(location: str, argv: Vec<str>, opts: RemoteOptions) -> Vec<st
     raft.host.ssh_argv(entry.ssh, raft.core.shell_join(command), opts.tty)
 }
 
-priv fn run_capture_with_program(program: str, argv: Vec<str>, timeout_ns: u64) -> raft.core.RunResult needs { std.sys.Process } fails { std.sys.IoError } {
-    let cmd = std.sys.command(program)
+priv fn run_capture_with_program(program: str, argv: Vec<str>, timeout_ns: u64) -> raft.core.RunResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let resolved = match raft.host.which(program) {
+        .Some(path) => path,
+        .None => program.clone(),
+    }
+    let cmd = std.sys.command(resolved)
     for i in 1..argv.len() {
         std.sys.arg(mut cmd, argv[i])
     }
     if timeout_ns > 0 {
         std.sys.timeout(mut cmd, timeout_ns)
     }
-    let output = std.sys.Process.run_status(cmd)?
+    cmd.env = .Some(raft.host.env_list())
+    let output = std.sys.run_bytes(cmd, 0)?
     raft.core.RunResult {
         code: raft.core.exit_code(output.status),
-        stdout: std.bytes.of_str(output.stdout),
-        stderr: std.bytes.of_str(output.stderr),
-        timed_out: false,
+        stdout: output.stdout,
+        stderr: output.stderr,
+        timed_out: output.timed_out,
     }
 }
 
-priv fn run_capture(argv: Vec<str>, timeout_ns: u64) -> raft.core.RunResult needs { std.sys.Process } fails { std.sys.IoError } {
+priv fn run_capture(argv: Vec<str>, timeout_ns: u64) -> raft.core.RunResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     run_capture_with_program(argv[0], argv, timeout_ns)?
 }
 
@@ -1026,17 +1038,9 @@ pub fn transaction(location: str, script: str, arguments: Vec<str>) -> str needs
     result.stdout_text()
 }
 
-priv fn transaction_bytes(location: str, script: str, arguments: Vec<str>) -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
+pub fn transaction_outcome(location: str, script: str, arguments: Vec<str>, deadline_ns: u64, poll: () -> Option<u8>, poll_ns: u64) -> raft.host.StepOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { raft.core.RaftError } {
     let ssh = transaction_argv(location, script, arguments)?
-    let result = try {
-        raft.host.run(ssh, raft.host.RunOptions.capture())?
-    } catch {
-        std.sys.IoError { .. } => fail .Operation { message: "Cannot run ssh" },
-    }
-    if result.code != 0 {
-        fail .Operation { message: result.stderr_text().trim().clone() }
-    }
-    result.stdout
+    raft.host.run_capture(ssh, deadline_ns, poll, poll_ns, true)
 }
 
 pub fn host_read_argv(location: str, script: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
@@ -1068,68 +1072,6 @@ pub fn host_read(location: str, script: str, timeout_seconds: u64) -> str needs 
         fail .Operation { message: "$location: host probe returned no output" }
     }
     result.stdout_text()
-}
-
-/// Run one SSH command with a local file streamed to its stdin.
-priv fn run_ssh_stdin_file(argv: Vec<str>, path: str) -> raft.core.RunResult needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
-    let cmd = std.sys.command(argv[0])
-    for i in 1..argv.len() {
-        std.sys.arg(mut cmd, argv[i])
-    }
-    let spawn_opts = std.sys.SpawnOptions {
-        stdin: .Pipe,
-        stdout: .Capture,
-        stderr: .Capture,
-        own_group: false,
-        reset_sigpipe: false,
-    }
-    let child = std.sys.spawn_io(cmd, spawn_opts)?
-    defer child.abort()
-    let fd = std.sys.Fs.open(path, .Read)?
-    defer std.sys.Fs.close_quiet(fd)
-    let chunk = std.bytes.Bytes.with_capacity(65_536)
-    while true {
-        chunk.clear()
-        let n = std.sys.Fs.read_some(fd, mut chunk)?
-        if n == 0 { break }
-        child.write_all(chunk.view_of())?
-    }
-    child.close_stdin()
-    let exit = child.wait_within(std.u64.MAX)?
-    let out = std.bytes.Bytes.new()
-    let err = std.bytes.Bytes.new()
-    while child.read_stdout_some(mut out)? > 0 {}
-    while child.read_stderr_some(mut err)? > 0 {}
-    let code = match exit {
-        .Some(e) => raft.core.exit_code(e),
-        .None => 124,
-    }
-    raft.core.RunResult { code, stdout: out.into_vec(), stderr: err.into_vec(), timed_out: exit is .None }
-}
-
-/// Run one SSH command with its stdout streamed into a local file.
-priv fn run_ssh_to_file(argv: Vec<str>, path: str) -> raft.core.RunResult needs { std.sys.Process } fails { std.sys.IoError } {
-    let cmd = std.sys.command(argv[0])
-    for i in 1..argv.len() {
-        std.sys.arg(mut cmd, argv[i])
-    }
-    let spawn_opts = std.sys.SpawnOptions {
-        stdin: .Null,
-        stdout: .File { path: path.clone(), append: false },
-        stderr: .Capture,
-        own_group: false,
-        reset_sigpipe: false,
-    }
-    let child = std.sys.spawn_io(cmd, spawn_opts)?
-    defer child.abort()
-    let exit = child.wait_within(std.u64.MAX)?
-    let err = std.bytes.Bytes.new()
-    while child.read_stderr_some(mut err)? > 0 {}
-    let code = match exit {
-        .Some(e) => raft.core.exit_code(e),
-        .None => 124,
-    }
-    raft.core.RunResult { code, stdout: [], stderr: err.into_vec(), timed_out: exit is .None }
 }
 
 pub fn parse_handle(value: str) -> raft.core.BoxHandle needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
@@ -2303,38 +2245,59 @@ pub fn reserve_box_disk(req: DiskReservation) -> () needs { std.sys.Env, std.sys
     ()
 }
 
-pub fn admission(location: str, script: str, arguments: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
-    try {
-        transaction(location, script, arguments)?
+priv fn admission_error(location: str, message: str) -> raft.core.RaftError needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if !message.contains(LOW_DISK_REFUSAL) {
+        return .Operation { message: message.clone() }
+    }
+    let boxes = try {
+        inventory_raw(location)?
     } catch {
-        raft.core.RaftError.Operation { message } => {
-            if !message.contains(LOW_DISK_REFUSAL) {
-                fail .Operation { message }
+        raft.core.RaftError.Operation { message: problem } => return .Operation { message: "${message}\nCould not measure the shared pool: ${problem}" },
+        raft.core.RaftError.Usage { message: problem } => return .Operation { message: "${message}\nCould not measure the shared pool: ${problem}" },
+    }
+    let usage = try {
+        pool_usage(location, boxes, LOW_DISK_BUDGET)?
+    } catch {
+        raft.core.RaftError.Operation { message: problem } => return .Operation { message: "${message}\nCould not measure the shared pool: ${problem}" },
+        raft.core.RaftError.Usage { message: problem } => return .Operation { message: "${message}\nCould not measure the shared pool: ${problem}" },
+    }
+    let lines = ""
+    for item in largest_pool_use(usage) {
+        if !lines.is_empty() { lines.push("\n") }
+        lines.push("  ${describe_pool_use_item(item)}")
+    }
+    .Operation { message: "${message}\nLargest users of the shared pool:\n${lines}" }
+}
+
+pub fn admission(location: str, script: str, arguments: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { raft.core.RaftError } {
+    match transaction_outcome(location, script, arguments, std.u64.MAX, { => Option.None }, 20_000_000)? {
+        .Done { code, stdout, stderr } => {
+            if code == 0 {
+                return std.text.from_utf8_lossy(stdout)
             }
-            let boxes = try {
-                inventory_raw(location)?
-            } catch {
-                raft.core.RaftError.Operation { message: problem } => fail .Operation { message: "${message}\nCould not measure the shared pool: ${problem}" },
-                raft.core.RaftError.Usage { message: problem } => fail .Operation { message: "${message}\nCould not measure the shared pool: ${problem}" },
-            }
-            let usage = try {
-                pool_usage(location, boxes, LOW_DISK_BUDGET)?
-            } catch {
-                raft.core.RaftError.Operation { message: problem } => fail .Operation { message: "${message}\nCould not measure the shared pool: ${problem}" },
-                raft.core.RaftError.Usage { message: problem } => fail .Operation { message: "${message}\nCould not measure the shared pool: ${problem}" },
-            }
-            let lines = ""
-            for item in largest_pool_use(usage) {
-                if !lines.is_empty() { lines.push("\n") }
-                lines.push("  ${describe_pool_use_item(item)}")
-            }
-            fail .Operation { message: "${message}\nLargest users of the shared pool:\n${lines}" }
+            fail admission_error(location, std.text.from_utf8_lossy(stderr).trim().clone())
         }
-        raft.core.RaftError.Usage { message } => fail .Operation { message },
+        .TimedOut => fail .Operation { message: "Admission timed out" },
+        .Signalled { .. } => fail .Operation { message: "Admission interrupted" },
+        .Failed { message } => fail .Operation { message: message },
     }
 }
 
-pub fn create_box(location: str, name: str, setup: str, arguments: Vec<str>, opts: CreateOptions) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
+pub fn admission_outcome(location: str, script: str, arguments: Vec<str>, deadline_ns: u64, poll: () -> Option<u8>, poll_ns: u64) -> raft.host.StepOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { raft.core.RaftError } {
+    match transaction_outcome(location, script, arguments, deadline_ns, poll, poll_ns)? {
+        .Done { code, stderr, .. } => {
+            if code == 0 {
+                return .Done { code: 0, stdout: [], stderr: [] }
+            }
+            fail admission_error(location, std.text.from_utf8_lossy(stderr).trim().clone())
+        }
+        .TimedOut => .TimedOut,
+        .Signalled { number } => .Signalled { number: number },
+        .Failed { message } => .Failed { message: message },
+    }
+}
+
+pub fn create_box(location: str, name: str, setup: str, arguments: Vec<str>, opts: CreateOptions) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { raft.core.RaftError } {
     let handle = "${location}:${name}"
     let start = "incus --project raft start \"$name\""
     if !opts.expires_on_init {
@@ -2355,6 +2318,33 @@ pub fn create_box(location: str, name: str, setup: str, arguments: Vec<str>, opt
             fail .Operation { message }
         }
         raft.core.RaftError.Usage { message } => fail .Operation { message },
+    }
+}
+
+pub fn create_box_outcome(location: str, name: str, setup: str, arguments: Vec<str>, opts: CreateOptions, deadline_ns: u64, poll: () -> Option<u8>, poll_ns: u64) -> raft.host.StepOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { raft.core.RaftError } {
+    let handle = "${location}:${name}"
+    let start = "incus --project raft start \"$name\""
+    if !opts.expires_on_init {
+        start.push(" && incus --project raft config set \"$name\" user.raft.expires=\"$(( $(date +%s) + lifetime ))\"")
+        if opts.rollback {
+            start.push(" || { status=$$?; incus --project raft delete \"$$name\" --force || true; exit \"$$status\"; }")
+        }
+    }
+    let full = "${setup}; ${start}"
+    match admission_outcome(location, full, arguments, deadline_ns, poll, poll_ns)? {
+        .Done { code, stderr, .. } => {
+            if code == 0 {
+                return .Done { code: 0, stdout: [], stderr: [] }
+            }
+            let message = std.text.from_utf8_lossy(stderr).trim().clone()
+            if opts.rollback {
+                fail .Operation { message: "${message}\nVM creation handle: ${handle}" }
+            }
+            fail .Operation { message: message }
+        }
+        .TimedOut => .TimedOut,
+        .Signalled { number } => .Signalled { number: number },
+        .Failed { message } => .Failed { message: message },
     }
 }
 
@@ -2414,11 +2404,24 @@ pub fn new_out(out: raft.output.Output, args: raft.cli.NewArgs, run_id: Option<s
     new_impl(out, args, run_id, { (_location: str, _name: str) -> () => () })?
 }
 
-pub fn new_run_out(out: raft.output.Output, args: raft.cli.NewArgs, run_id: Option<str>, on_allocate: (str, str) -> ()) -> raft.core.BoxHandle needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { raft.core.RaftError } {
-    new_impl(out, args, run_id, on_allocate)?
+pub fn new_run_outcome(out: raft.output.Output, args: raft.cli.NewArgs, run_id: Option<str>, on_allocate: (str, str) -> (), deadline_ns: u64, poll: () -> Option<u8>, poll_ns: u64) -> NewOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    try {
+        new_impl_inner(out, args, run_id, on_allocate, deadline_ns, poll, poll_ns)?
+    } catch {
+        e => .Failed { message: e.message() },
+    }
 }
 
 priv fn new_impl(out: raft.output.Output, args: raft.cli.NewArgs, run_id: Option<str>, on_allocate: (str, str) -> ()) -> raft.core.BoxHandle needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { raft.core.RaftError } {
+    match new_impl_inner(out, args, run_id, on_allocate, std.u64.MAX, { => Option.None }, 20_000_000)? {
+        .Created { handle } => handle,
+        .TimedOut => fail .Operation { message: "Creation timed out" },
+        .Signalled { number } => fail .Operation { message: "Creation interrupted by signal $number" },
+        .Failed { message } => fail .Operation { message: message },
+    }
+}
+
+priv fn new_impl_inner(out: raft.output.Output, args: raft.cli.NewArgs, run_id: Option<str>, on_allocate: (str, str) -> (), deadline_ns: u64, poll: () -> Option<u8>, poll_ns: u64) -> NewOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { raft.core.RaftError } {
     let box_fields = raft.core.box_note_from_fields(args.purpose, args.owner, args.next)?
     let location: Option<str> = args.location.clone()
     let ttl: Option<u64> = args.ttl
@@ -2607,8 +2610,12 @@ priv fn new_impl(out: raft.output.Output, args: raft.cli.NewArgs, run_id: Option
         }
     }
     on_allocate(loc.clone(), name.clone())
-    create_box(loc, name, setup, arguments, CreateOptions { expires_on_init: run_id is .Some(_), rollback: vm && run_id is .None })?;
-    raft.core.BoxHandle { location: loc, name }
+    match create_box_outcome(loc, name, setup, arguments, CreateOptions { expires_on_init: run_id is .Some(_), rollback: vm && run_id is .None }, deadline_ns, poll, poll_ns)? {
+        .Done { .. } => .Created { handle: raft.core.BoxHandle { location: loc, name } },
+        .TimedOut => .TimedOut,
+        .Signalled { number } => .Signalled { number: number },
+        .Failed { message } => .Failed { message: message },
+    }
 }
 
 pub fn new(args: raft.cli.NewArgs, run_id: Option<str>) -> raft.core.BoxHandle needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { raft.core.RaftError } {
@@ -2620,7 +2627,7 @@ pub fn stop_box(location: str, name: str) -> () needs { std.sys.Env, std.sys.Fs,
     ()
 }
 
-pub fn resume_box(location: str, name: str, args: raft.cli.ResumeArgs, box: BoxInfo) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
+pub fn resume_box(location: str, name: str, args: raft.cli.ResumeArgs, box: BoxInfo) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { raft.core.RaftError } {
     let vm = box.kind == raft.core.VM
     let overrides = sizing_values(args.cpu, args.memory, vm)?
     let script = ""
@@ -2912,37 +2919,54 @@ pub fn backup_out(out: raft.output.Output, args: raft.cli.TransferArgs, location
         std.sys.Fs.stat_fd(fd)?
     } catch {
         std.sys.IoError { .. } => {
-            std.sys.Fs.close_quiet(fd)
+            std.sys.Fs.close_quiet(move fd)
             fail .Operation { message: "Cannot inspect backup archive" }
         }
     }
+    std.sys.Fs.close_quiet(move fd)
     if (stat.mode & 0o077) != 0 {
-        std.sys.Fs.close_quiet(fd)
+        let _ = try { std.sys.Fs.remove(temp)?; true } catch { std.sys.IoError { .. } => false }
         fail .Operation { message: "Backup storage must support private file permissions" }
     }
     let script = "${REQUIRE_STOPPED}exec incus --project raft export \"$1\" - --compression gzip"
-    let bytes = try {
-        transaction_bytes(location, script, [name.clone()])?
+    let ssh = try {
+        transaction_argv(location, script, [name.clone()])?
     } catch {
         raft.core.RaftError.Operation { message } => {
-            std.sys.Fs.close_quiet(fd)
             let _ = try { std.sys.Fs.remove(temp)?; true } catch { std.sys.IoError { .. } => false }
             fail .Operation { message }
         }
         raft.core.RaftError.Usage { message } => {
-            std.sys.Fs.close_quiet(fd)
             let _ = try { std.sys.Fs.remove(temp)?; true } catch { std.sys.IoError { .. } => false }
             fail .Operation { message }
         }
     }
+    let outcome = raft.host.run_to_file(ssh, temp, std.u64.MAX, { => Option.None }, 20_000_000, true)
+    let failure = match outcome {
+        .Done { code, stderr, .. } => if code == 0 { "" } else { std.text.from_utf8_lossy(stderr).trim().clone() },
+        .TimedOut => "Backup timed out",
+        .Signalled { .. } => "Backup interrupted",
+        .Failed { message } => message,
+    }
+    if !failure.is_empty() {
+        let _ = try { std.sys.Fs.remove(temp)?; true } catch { std.sys.IoError { .. } => false }
+        fail .Operation { message: failure }
+    }
+    let sync_fd = try {
+        std.sys.Fs.open(temp, .ReadWrite)?
+    } catch {
+        std.sys.IoError { .. } => {
+            let _ = try { std.sys.Fs.remove(temp)?; true } catch { std.sys.IoError { .. } => false }
+            fail .Operation { message: "Cannot write backup archive" }
+        }
+    }
     let write_result = try {
-        std.sys.Fs.write_all(fd, bytes)?
-        std.sys.Fs.sync(fd, .Stable)?
+        std.sys.Fs.sync(sync_fd, .Stable)?
         true
     } catch {
         std.sys.IoError { .. } => false,
     }
-    std.sys.Fs.close_quiet(fd)
+    std.sys.Fs.close_quiet(move sync_fd)
     if !write_result {
         let _ = try { std.sys.Fs.remove(temp)?; true } catch { std.sys.IoError { .. } => false }
         fail .Operation { message: "Cannot write backup archive" }
@@ -2968,7 +2992,7 @@ pub fn backup(args: raft.cli.TransferArgs, location: str, name: str) -> () needs
     backup_out(raft.output.Output { json: false }, args, location, name)?
 }
 
-priv fn recover_cleanup(host: str, staged: str) -> () needs { std.sys.Process } fails { raft.core.RaftError } {
+priv fn recover_cleanup(host: str, staged: str) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
     let argv: Vec<str> = ["ssh", "-T", "-o", "BatchMode=yes", host.clone(), raft.core.shell_join(["sudo", "-n", "rm", "-f", "--", staged.clone()])]
     let result = try {
         run_capture(argv, 0)?
@@ -3012,18 +3036,16 @@ pub fn recover_out(out: raft.output.Output, args: raft.cli.RecoverArgs) -> raft.
         std.sys.IoError { .. } => false,
     }
     let upload_argv: Vec<str> = ["ssh", "-T", "-o", "BatchMode=yes", host.clone(), raft.core.shell_join(["sh", "-c", "umask 077; cat > \"$1\"", "raft", staged.clone()])]
-    let upload_result = try {
-        run_ssh_stdin_file(upload_argv, args.source)?
-    } catch {
-        std.sys.IoError { .. } => {
-            let _ = try { recover_cleanup(host, staged)?; true } catch { raft.core.RaftError.Operation { .. } => false, raft.core.RaftError.Usage { .. } => false }
-            fail .Operation { message: "Cannot read backup archive ${args.source}" }
-        }
+    let upload_outcome = raft.host.run_stdin_file(upload_argv, args.source, std.u64.MAX, { => Option.None }, 20_000_000, true)
+    let upload_failure = match upload_outcome {
+        .Done { code, stderr, .. } => if code == 0 { "" } else { std.text.from_utf8_lossy(stderr).trim().clone() },
+        .TimedOut => "Backup upload timed out",
+        .Signalled { .. } => "Backup upload interrupted",
+        .Failed { message } => message,
     }
-    if upload_result.code != 0 {
-        let detail = upload_result.stderr_text().trim().clone()
+    if !upload_failure.is_empty() {
         let _ = try { recover_cleanup(host, staged)?; true } catch { raft.core.RaftError.Operation { .. } => false, raft.core.RaftError.Usage { .. } => false }
-        fail .Operation { message: detail }
+        fail .Operation { message: upload_failure }
     }
     let script = ""
     script.push("pool=$(python3 -c \"$3\" \"$1\" \"$4\")\n")
@@ -3091,18 +3113,31 @@ pub fn recover(args: raft.cli.RecoverArgs) -> raft.core.BoxHandle needs { std.sy
 }
 
 
-pub fn transfer_tree(args: raft.cli.TransferArgs, location: str, name: str, upload: bool, include: Option<Vec<str>>) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
+pub fn transfer_tree_outcome(out: raft.output.Output, args: raft.cli.TransferArgs, location: str, name: str, upload: bool, include: Option<Vec<str>>, deadline_ns: u64, poll: () -> Option<u8>, poll_ns: u64) -> raft.host.StepOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.mem.Arena, raft.files.PublishSys } {
     let guest_path = if upload { args.destination.clone() } else { args.source.clone() }
     if !guest_path.starts_with("/") {
-        fail .Operation { message: "Guest file path must be absolute" }
+        return .Failed { message: "Guest file path must be absolute" }
     }
-    let out = raft.output.Output { json: false }
     let routed = raft.cli.TransferArgs { handle: "${location}:${name}", source: args.source.clone(), destination: args.destination.clone(), recursive: true, include: include.clone() }
-    let code = if upload { raft.files.upload(out, routed)? } else { raft.files.download(out, routed)? }
-    if code != 0 {
-        fail .Operation { message: "recursive transfer failed" }
+    try {
+        if upload {
+            raft.files.upload_with(out, routed, deadline_ns, poll, poll_ns)?
+        } else {
+            raft.files.download_with(out, routed, deadline_ns, poll, poll_ns)?
+        }
+    } catch {
+        e => .Failed { message: e.message() },
     }
-    ()
+}
+
+priv fn transfer_tree(args: raft.cli.TransferArgs, location: str, name: str, upload: bool, include: Option<Vec<str>>) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.mem.Arena, raft.files.PublishSys } fails { raft.core.RaftError } {
+    let out = raft.output.Output { json: false }
+    match transfer_tree_outcome(out, args, location, name, upload, include, std.u64.MAX, { => Option.None }, 20_000_000) {
+        .Done { .. } => (),
+        .TimedOut => fail .Operation { message: "Transfer timed out" },
+        .Signalled { .. } => fail .Operation { message: "Transfer interrupted" },
+        .Failed { message } => fail .Operation { message: message },
+    }
 }
 
 pub const RELEASES: str = "https://github.com/Microck/raft/releases/download/"
@@ -3150,7 +3185,7 @@ priv fn deploy_root() -> str needs { std.sys.Env, std.sys.Fs } fails { raft.core
     fail .Operation { message: "Host onboarding needs the deployment files in the npm package or a source checkout; set RAFT_DEPLOY_ROOT to a checkout that contains deploy/" }
 }
 
-priv fn probe_host_facts(ssh: str) -> HostFacts needs { std.sys.Process } fails { raft.core.RaftError } {
+priv fn probe_host_facts(ssh: str) -> HostFacts needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
     let command = raft.core.shell_join(["sh", "-c", HOST_FACTS.clone()])
     let argv: Vec<str> = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", ssh.clone(), command]
     let result = try {
@@ -3217,11 +3252,11 @@ pub fn host_problems(facts: HostFacts, disk_pool: Option<str>) -> Vec<str> {
     problems
 }
 
-priv fn remote_host(host: str, command: str) -> str needs { std.sys.Process } fails { raft.core.RaftError } {
+priv fn remote_host(host: str, command: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
     remote_host_timeout(host, command, 0)?
 }
 
-priv fn remote_host_timeout(host: str, command: str, timeout_ns: u64) -> str needs { std.sys.Process } fails { raft.core.RaftError } {
+priv fn remote_host_timeout(host: str, command: str, timeout_ns: u64) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
     let argv: Vec<str> = ["ssh", "-T", "-o", "BatchMode=yes", host.clone(), command.clone()]
     let result = try {
         run_capture(argv, timeout_ns)?
@@ -3240,7 +3275,7 @@ priv fn remote_host_timeout(host: str, command: str, timeout_ns: u64) -> str nee
     result.stdout_text().clone()
 }
 
-priv fn script_host(host: str, body: str, arguments: Vec<str>) -> str needs { std.sys.Process } fails { raft.core.RaftError } {
+priv fn script_host(host: str, body: str, arguments: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
     let argv: Vec<str> = ["sh", "-c", body.clone(), "raft"]
     for arg in arguments {
         argv.push(arg.clone())
@@ -3249,26 +3284,29 @@ priv fn script_host(host: str, body: str, arguments: Vec<str>) -> str needs { st
     output.trim().clone()
 }
 
-priv fn script_host_stdin_file(host: str, body: str, arguments: Vec<str>, path: str) -> str needs { std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
+priv fn script_host_stdin_file(host: str, body: str, arguments: Vec<str>, path: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { raft.core.RaftError } {
     let argv: Vec<str> = ["sh", "-c", body.clone(), "raft"]
     for arg in arguments {
         argv.push(arg.clone())
     }
     let ssh: Vec<str> = ["ssh", "-T", "-o", "BatchMode=yes", host.clone(), raft.core.shell_join(argv)]
-    let result = try {
-        run_ssh_stdin_file(ssh, path)?
-    } catch {
-        std.sys.IoError { .. } => fail .Operation { message: "Cannot read ${path}" },
+    let outcome = raft.host.run_stdin_file(ssh, path, std.u64.MAX, { => Option.None }, 20_000_000, true)
+    match outcome {
+        .Done { code, stdout, stderr } => {
+            if code != 0 {
+                let detail = std.text.from_utf8_lossy(stderr).trim().clone()
+                let message = if detail.is_empty() { "Remote script failed" } else { detail }
+                fail .Operation { message }
+            }
+            std.text.from_utf8_lossy(stdout).trim().clone()
+        }
+        .TimedOut => fail .Operation { message: "Remote script timed out" },
+        .Signalled { .. } => fail .Operation { message: "Remote script interrupted" },
+        .Failed { message } => fail .Operation { message },
     }
-    if result.code != 0 {
-        let detail = result.stderr_text().trim().clone()
-        let message = if detail.is_empty() { "Remote script failed" } else { detail }
-        fail .Operation { message }
-    }
-    result.stdout_text().trim().clone()
 }
 
-priv fn copy_host(host: str, source: str, destination: str) -> () needs { std.sys.Process } fails { raft.core.RaftError } {
+priv fn copy_host(host: str, source: str, destination: str) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
     let argv: Vec<str> = ["scp", "-q", source.clone(), "${host}:${destination}"]
     let result = try {
         run_capture(argv, 0)?
@@ -3282,7 +3320,7 @@ priv fn copy_host(host: str, source: str, destination: str) -> () needs { std.sy
     }
 }
 
-priv fn free_disk(host: str) -> u64 needs { std.sys.Process } fails { raft.core.RaftError } {
+priv fn free_disk(host: str) -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
     let command = raft.core.shell_join(["python3", "-c", "import shutil; print(shutil.disk_usage('/var/lib/incus').free)"])
     let text = remote_host(host, command)?
     let parsed = try {
@@ -3294,7 +3332,7 @@ priv fn free_disk(host: str) -> u64 needs { std.sys.Process } fails { raft.core.
     parsed
 }
 
-priv fn host_architecture(host: str) -> str needs { std.sys.Process } fails { raft.core.RaftError } {
+priv fn host_architecture(host: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
     let arch = remote_host(host, "dpkg --print-architecture")?.trim().clone()
     if arch != "arm64" && arch != "amd64" {
         fail .Operation { message: "Raft hosts must use native ARM64 or AMD64 Debian/Ubuntu packages" }
@@ -3323,7 +3361,7 @@ pub struct VmImagePin {
     pub fingerprint: str = ""
 }
 
-priv fn checked_image(spec: ImageCheck) -> str needs { std.sys.Process } fails { raft.core.RaftError } {
+priv fn checked_image(spec: ImageCheck) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
     let host = spec.host
     let fingerprint = spec.fingerprint
     let architecture = spec.architecture
@@ -3360,7 +3398,7 @@ priv fn checked_image(spec: ImageCheck) -> str needs { std.sys.Process } fails {
     fingerprint.clone()
 }
 
-priv fn sha256_file(path: str) -> str needs { std.sys.Process } fails { raft.core.RaftError } {
+priv fn sha256_file(path: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
     let candidates: Vec<Vec<str>> = []
     let first: Vec<str> = ["sha256sum", path.clone()]
     candidates.push(first)
@@ -3399,7 +3437,7 @@ priv fn is_release_tag(tag: str) -> bool {
     count == 3
 }
 
-priv fn import_release(host: str, tag: str, architecture: str) -> str needs { std.sys.Process } fails { raft.core.RaftError } {
+priv fn import_release(host: str, tag: str, architecture: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
     if !is_release_tag(tag) {
         fail .Operation { message: "Release tags look like v0.3.0" }
     }
@@ -3409,7 +3447,7 @@ priv fn import_release(host: str, tag: str, architecture: str) -> str needs { st
     checked_image(ImageCheck { host: host.clone(), fingerprint, architecture: architecture.clone(), image_type: "container" })?
 }
 
-priv fn import_archive(spec: ImageImport) -> str needs { std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
+priv fn import_archive(spec: ImageImport) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { raft.core.RaftError } {
     let host = spec.host
     let archive = spec.archive
     let architecture = spec.architecture
@@ -3420,10 +3458,10 @@ priv fn import_archive(spec: ImageImport) -> str needs { std.sys.Fs, std.sys.Pro
     checked_image(ImageCheck { host: host.clone(), fingerprint, architecture: architecture.clone(), image_type: image_type.clone() })?
 }
 
-priv fn prepare_image_cache(host: str, fingerprint: str, image_type: str) -> () needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { raft.core.RaftError } {
+priv fn prepare_image_cache(out: raft.output.Output, host: str, fingerprint: str, image_type: str) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { raft.core.RaftError } {
     let cache_probe = "raft-image-cache-${random_hex(8)}"
     let _ = try {
-        raft.output.print_line(raft.output.Output { json: false }, "Preparing optimized image cache with ${cache_probe}")?
+        raft.output.print_line(out, "Preparing optimized image cache with ${cache_probe}")?
         true
     } catch {
         std.sys.IoError { .. } => false,
@@ -3485,7 +3523,7 @@ priv fn published_fingerprint(images: std.json.Value, alias: str) -> str {
     ""
 }
 
-priv fn build_image(host: str, alias: str, image_type: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { raft.core.RaftError } {
+priv fn build_image(out: raft.output.Output, host: str, alias: str, image_type: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { raft.core.RaftError } {
     let architecture = host_architecture(host)?
     let vm = image_type == "virtual-machine"
     let vm_flag = if vm { " --vm" } else { "" }
@@ -3530,7 +3568,7 @@ priv fn build_image(host: str, alias: str, image_type: str) -> str needs { std.s
     let fingerprint = base_fingerprint.clone()
     let _ = remote_host(host, "${prefix} image copy images:${fingerprint} local: --target-project raft")?
     let _ = try {
-        raft.output.print_line(raft.output.Output { json: false }, "Published ${image_type} base fingerprint: ${fingerprint}; builder: ${builder}")?
+        raft.output.print_line(out, "Published ${image_type} base fingerprint: ${fingerprint}; builder: ${builder}")?
         true
     } catch {
         std.sys.IoError { .. } => false,
@@ -3607,7 +3645,7 @@ priv fn build_image(host: str, alias: str, image_type: str) -> str needs { std.s
     let publish_command = "${prefix} publish ${builder} --alias ${raft.core.shell_quote(alias)} --compression gzip description=${raft.core.shell_quote(description)}"
     let published_line = remote_host(host, publish_command)?
     let _ = try {
-        raft.output.print_line(raft.output.Output { json: false }, published_line.trim().clone())?
+        raft.output.print_line(out, published_line.trim().clone())?
         true
     } catch {
         std.sys.IoError { .. } => false,
@@ -3623,10 +3661,10 @@ priv fn build_image(host: str, alias: str, image_type: str) -> str needs { std.s
     if final_fingerprint.is_empty() {
         fail .Operation { message: "Published image ${alias} was not found" }
     }
-    prepare_image_cache(host, final_fingerprint, image_type)?
+    prepare_image_cache(out, host, final_fingerprint, image_type)?
     let elapsed = (std.sys.Clock.now() - started).to_f64() / 1_000_000_000.0
     let _ = try {
-        raft.output.print_line(raft.output.Output { json: false }, "Native ${architecture} image built in ${raft.core.format_one_decimal(elapsed)} seconds")?
+        raft.output.print_line(out, "Native ${architecture} image built in ${raft.core.format_one_decimal(elapsed)} seconds")?
         true
     } catch {
         std.sys.IoError { .. } => false,
@@ -3653,7 +3691,7 @@ priv fn pool_index(pools: std.json.Value, name: str) -> Option<u64> {
     Option.None
 }
 
-priv fn box_disk_pool_deploy(host: str, pools: std.json.Value, disk_pool: Option<str>) -> () needs { std.sys.Process } fails { raft.core.RaftError } {
+priv fn box_disk_pool_deploy(host: str, pools: std.json.Value, disk_pool: Option<str>) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
     let mut_index = pool_index(pools, raft.core.BOX_DISK_POOL.clone())
     let mut_pool = std.json.Value.Null
     if mut_index is .Some(index) {
@@ -3696,13 +3734,13 @@ priv fn box_disk_pool_deploy(host: str, pools: std.json.Value, disk_pool: Option
     ()
 }
 
-priv fn deploy_host(name: str, host: str, disk_pool: Option<str>) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { raft.core.RaftError } {
+priv fn deploy_host(out: raft.output.Output, name: str, host: str, disk_pool: Option<str>) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { raft.core.RaftError } {
     let _ = host_architecture(host)?
     let root = deploy_root()?
     copy_host(host, std.path.join(root, "deploy/install-incus.sh"), "/tmp/raft-install-incus.sh")?
     let install_output = remote_host(host, "bash /tmp/raft-install-incus.sh </dev/null")?
     let _ = try {
-        raft.output.print_line(raft.output.Output { json: false }, install_output)?
+        raft.output.print_line(out, install_output)?
         true
     } catch {
         std.sys.IoError { .. } => false,
@@ -3876,7 +3914,7 @@ priv fn deploy_host(name: str, host: str, disk_pool: Option<str>) -> () needs { 
     let _ = remote_host(host, "sudo -n systemctl reload-or-restart raft-network.service")?
     let _ = remote_host(host, "sudo -n systemctl start raft-expire.timer")?
     let _ = try {
-        raft.output.print_line(raft.output.Output { json: false }, "${name}: Incus, private bridge and host expiry timer ready")?
+        raft.output.print_line(out, "${name}: Incus, private bridge and host expiry timer ready")?
         true
     } catch {
         std.sys.IoError { .. } => false,
@@ -4072,10 +4110,10 @@ pub fn host_add_out(out: raft.output.Output, args: raft.cli.HostArgs) -> u8 need
                     fail .Operation { message: "Onboarding cancelled; nothing was changed" }
                 }
             }
-            deploy_host(location, ssh, disk_pool)?
+            deploy_host(out, location, ssh, disk_pool)?
             let fingerprint = if build {
                 let alias = "raft-dev-${random_hex(8)}"
-                build_image(ssh, alias, "container")?
+                build_image(out, ssh, alias, "container")?
             } else if archive is .Some(_) {
                 import_archive(ImageImport { host: ssh.clone(), archive: archive_text.clone(), architecture: architecture.clone(), image_type: "container" })?
             } else {
@@ -4146,11 +4184,11 @@ pub fn host_vm_image_out(out: raft.output.Output, args: raft.cli.HostArgs) -> u8
             let fingerprint = if image_archive is .Some(archive) {
                 let architecture = host_architecture(host)?
                 let fp = import_archive(ImageImport { host: host.clone(), archive: archive.clone(), architecture, image_type: raft.core.VM.clone() })?
-                prepare_image_cache(host, fp, raft.core.VM.clone())?
+                prepare_image_cache(out, host, fp, raft.core.VM.clone())?
                 fp
             } else {
                 let alias = "raft-vm-${random_hex(8)}"
-                build_image(host, alias, raft.core.VM.clone())?
+                build_image(out, host, alias, raft.core.VM.clone())?
             }
             config_pin_vm_image(VmImagePin { location: location.clone(), ssh: entry.ssh.clone(), old_vm_image: entry.vm_image.clone(), fingerprint: fingerprint.clone() })?
             let _ = try {
@@ -4193,50 +4231,6 @@ pub fn prune(location: str, older_than: i64, yes: bool) -> str needs { std.sys.E
     }
     let script = "${CHECK_WORKER}exec /usr/local/lib/raft/expire-worker \"$$@\""
     transaction(location, script, args)?
-}
-
-/// Test transport layer: `ssh` and `scp` targets that are absolute paths run
-/// that fixture script through the real system process layer. Production
-/// targets are hostnames, so this only activates for test fixtures.
-pub layer FakeSsh: std.sys.Process needs { std.sys.Process } {
-    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
-        if (cmd.program == "ssh" || cmd.program.ends_with("/ssh")) && cmd.args.len() >= 2 {
-            let target = cmd.args[cmd.args.len() - 2]
-            if target.starts_with("/") {
-                let real = std.sys.command("sh")
-                std.sys.arg(mut real, target)
-                std.sys.arg(mut real, cmd.args[cmd.args.len() - 1])
-                if cmd.timeout_ns > 0 { std.sys.timeout(mut real, cmd.timeout_ns) }
-                return std.sys.Process.run_status(real)?
-            }
-        }
-        if (cmd.program == "scp" || cmd.program.ends_with("/scp")) && cmd.args.len() >= 3 {
-            let destination = cmd.args[cmd.args.len() - 1]
-            let colon: std.Option<u64> = try {
-                std.Option.Some(std.text.rfind(destination, ":")?)
-            } catch {
-                std.NotFound { .. } => std.Option.None,
-            }
-            if colon is .Some(at) {
-                let host = destination[0..at].clone()
-                if host.starts_with("/") {
-                    let real = std.sys.command("sh")
-                    std.sys.arg(mut real, host)
-                    std.sys.arg(mut real, "scp")
-                    std.sys.arg(mut real, cmd.args[cmd.args.len() - 2])
-                    let tail = destination[at + 1..].clone()
-                    std.sys.arg(mut real, tail)
-                    return std.sys.Process.run_status(real)?
-                }
-            }
-        }
-        std.sys.Process.run_status(cmd)?
-    }
-    fn self_path() -> str fails { std.sys.IoError } { "/fake-ssh" }
-    fn pid() -> u32 { 1 }
-    fn kill(pid: u64, sig: i32) fails { std.os.Errno } { let _ = pid; let _ = sig; () }
-    fn ignore_sigpipe() { () }
-    fn exit(code: u8) { let _ = code; () }
 }
 
 priv fn write_fixture(dir: str, name: str, text: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -4780,7 +4774,7 @@ test "random hex length and alphabet" {
     }
 }
 
-priv fn script_fixture(dir: str, body: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn script_fixture(dir: str, body: str) -> str needs { std.sys.Fs, std.sys.Env.TestControl } fails { std.sys.IoError } {
     let text = r#"#!/bin/sh
 dir=$(dirname "$0")
 if [ "$1" = "scp" ]; then
@@ -4790,7 +4784,17 @@ fi
 printf '%s\n' "$1" >> "$dir/calls.log"
 "#
     text.push(body)
-    write_fixture(dir, "fake-ssh.sh", text)?
+    let target = write_fixture(dir, "fake-ssh.sh", text)?
+    let ssh_path = std.path.join(dir, "ssh")
+    if !std.sys.Fs.exists(ssh_path)? {
+        write_executable_fixture(ssh_path, "#!/bin/sh\nwhile [ \"$#\" -gt 2 ]; do shift; done\nexec sh \"$1\" \"$2\"\n")?
+    }
+    let scp_path = std.path.join(dir, "scp")
+    if !std.sys.Fs.exists(scp_path)? {
+        write_executable_fixture(scp_path, "#!/bin/sh\nwhile [ \"$#\" -gt 2 ]; do shift; done\nsource=$1\ndest=$2\nhost=$(printf '%s' \"$$dest\" | cut -d: -f1)\ntail=$(printf '%s' \"$$dest\" | cut -d: -f2-)\nexec sh \"$$host\" scp \"$$source\" \"$$tail\"\n")?
+    }
+    std.sys.Env.Test.set("PATH", "${dir}:/usr/bin:/bin")
+    target
 }
 
 priv fn box_json(name: str, status: str, kind: str) -> str {
@@ -4798,7 +4802,7 @@ priv fn box_json(name: str, status: str, kind: str) -> str {
 }
 
 test "remote argv and capture" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeSsh, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.os.Libc, std.mem.Arena, raft.files.PublishSys } {
         let t = std.test.TempDir.with_prefix("raft-remote")?
         defer t.close_quiet()
         let home = t.path()
@@ -4884,7 +4888,7 @@ esac
 }
 
 test "inventory policy and host inventory" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeSsh, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.os.Libc, std.mem.Arena, raft.files.PublishSys } {
         let t = std.test.TempDir.with_prefix("raft-inventory")?
         defer t.close_quiet()
         let home = t.path()
@@ -4924,7 +4928,7 @@ esac
 }
 
 test "host policy errors and doctor script" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeSsh, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.os.Libc, std.mem.Arena, raft.files.PublishSys } {
         let t = std.test.TempDir.with_prefix("raft-policy")?
         defer t.close_quiet()
         let home = t.path()
@@ -4955,7 +4959,7 @@ esac
 }
 
 test "gc and prune" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeSsh, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.os.Libc, std.mem.Arena, raft.files.PublishSys } {
         let t = std.test.TempDir.with_prefix("raft-gc")?
         defer t.close_quiet()
         let home = t.path()
@@ -4998,7 +5002,7 @@ esac
 }
 
 test "host capacity and pool usage" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeSsh, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.os.Libc, std.mem.Arena, raft.files.PublishSys } {
         let t = std.test.TempDir.with_prefix("raft-capacity")?
         defer t.close_quiet()
         let home = t.path()
@@ -5061,7 +5065,7 @@ test "host capacity and pool usage" {
 }
 
 test "host capacity errors and low disk warning" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeSsh, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.os.Libc, std.mem.Arena, raft.files.PublishSys } {
         let t = std.test.TempDir.with_prefix("raft-capacity-err")?
         defer t.close_quiet()
         let home = t.path()
@@ -5108,7 +5112,7 @@ esac
 }
 
 test "admission explains low disk with largest users" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeSsh, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.os.Libc, std.mem.Arena, raft.files.PublishSys } {
         let t = std.test.TempDir.with_prefix("raft-admission")?
         defer t.close_quiet()
         let home = t.path()
@@ -5159,7 +5163,7 @@ esac
 }
 
 test "new out builds create transaction" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeSsh, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.os.Libc, std.mem.Arena, raft.files.PublishSys } {
         let t = std.test.TempDir.with_prefix("raft-new")?
         defer t.close_quiet()
         let home = t.path()
@@ -5270,7 +5274,7 @@ test "new out builds create transaction" {
 }
 
 test "new applies configured defaults and explicit flags" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeSsh, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.os.Libc, std.mem.Arena, raft.files.PublishSys } {
         let t = std.test.TempDir.with_prefix("raft-new-defaults")?
         defer t.close_quiet()
         let home = t.path()
@@ -5318,7 +5322,7 @@ esac
 }
 
 test "box lifecycle transactions" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeSsh, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.os.Libc, std.mem.Arena, raft.files.PublishSys } {
         let t = std.test.TempDir.with_prefix("raft-lifecycle")?
         defer t.close_quiet()
         let home = t.path()
@@ -5412,7 +5416,7 @@ priv fn box_with_root(name: str, status: str, kind: str) -> str {
 }
 
 test "usage info and address" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeSsh, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.os.Libc, std.mem.Arena, raft.files.PublishSys } {
         let t = std.test.TempDir.with_prefix("raft-usage")?
         defer t.close_quiet()
         let home = t.path()
@@ -5525,7 +5529,7 @@ esac
 }
 
 test "backup recover and transfer validation" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeSsh, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.os.Libc, std.mem.Arena, raft.files.PublishSys } {
         let t = std.test.TempDir.with_prefix("raft-backup")?
         defer t.close_quiet()
         let home = t.path()
@@ -5625,7 +5629,7 @@ esac
 }
 
 test "host add dry run plan and refusals" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeSsh, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.os.Libc, std.mem.Arena, raft.files.PublishSys } {
         let t = std.test.TempDir.with_prefix("raft-host-add")?
         defer t.close_quiet()
         let home = t.path()
@@ -5686,7 +5690,7 @@ test "host add dry run plan and refusals" {
 }
 
 test "host add end to end with fixture" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeSsh, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.os.Libc, std.mem.Arena, raft.files.PublishSys } {
         let t = std.test.TempDir.with_prefix("raft-host-add-full")?
         defer t.close_quiet()
         let home = t.path()
@@ -5724,7 +5728,7 @@ test "host add end to end with fixture" {
 }
 
 test "host add rolls back config when doctor fails" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeSsh, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.os.Libc, std.mem.Arena, raft.files.PublishSys } {
         let t = std.test.TempDir.with_prefix("raft-host-add-fail")?
         defer t.close_quiet()
         let home = t.path()
@@ -5774,7 +5778,7 @@ esac
 }
 
 test "host vm image builds and pins fingerprint" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeSsh, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.os.Libc, std.mem.Arena, raft.files.PublishSys } {
         let t = std.test.TempDir.with_prefix("raft-vm-image")?
         defer t.close_quiet()
         let home = t.path()
@@ -5816,7 +5820,7 @@ esac
 "#
         let alias_ssh = script_fixture(home, alias_body)?
         let alias_error = try {
-            let _ = build_image(alias_ssh, "fixed-alias", "virtual-machine")?
+            let _ = build_image(out, alias_ssh, "fixed-alias", "virtual-machine")?
             false
         } catch {
             raft.core.RaftError.Operation { message } => message == "fixed-alias exists; choose a fresh alias or review its removal explicitly",
