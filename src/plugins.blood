@@ -549,14 +549,14 @@ priv fn find_plugin_executable(program: str) -> Option<str> needs { std.sys.Env,
         .Some(path) => return .Some(path),
         .None => (),
     }
-    if program.contains("/") {
+    if program.contains("/") || program.contains("\\") {
         return .None
     }
     let path_raw = std.sys.Env.var("PATH") ?? "/bin:/usr/bin"
     let pwd = std.sys.Env.var("PWD") ?? ""
     for dir in std.path.split_paths(path_raw) {
         let dir_text = if dir.is_empty() { "." } else { dir }
-        if dir_text.starts_with("/") {
+        if raft.host.path_is_abs(dir_text) {
             continue
         }
         let base = if pwd.is_empty() {
@@ -566,12 +566,16 @@ priv fn find_plugin_executable(program: str) -> Option<str> needs { std.sys.Env,
                 std.sys.IoError { .. } => continue,
             }
         } else {
-            std.path.normalize(std.path.join(pwd, dir_text))
+            raft.host.path_normalize(raft.host.path_join(pwd, dir_text))
         }
-        let candidate = std.path.join(base, program)
+        let candidate = raft.host.path_join(base, program)
         let executable = try {
             let st = std.sys.Fs.stat(candidate)?
-            (st.kind == .File || st.kind == .Symlink) && (st.mode & 0o111) != 0
+            if std.os.target() is .Windows {
+                st.kind == .File
+            } else {
+                (st.kind == .File || st.kind == .Symlink) && (st.mode & 0o111) != 0
+            }
         } catch {
             std.sys.IoError { .. } => false,
         }
@@ -583,12 +587,12 @@ priv fn find_plugin_executable(program: str) -> Option<str> needs { std.sys.Env,
 }
 
 priv fn absolute_executable(path: str) -> str needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
-    if path.starts_with("/") {
+    if raft.host.path_is_abs(path) {
         return path.clone()
     }
     let pwd = std.sys.Env.var("PWD") ?? ""
     if !pwd.is_empty() {
-        return std.path.normalize(std.path.join(pwd, path))
+        return raft.host.path_normalize(raft.host.path_join(pwd, path))
     }
     try {
         std.path.resolve(path)?
@@ -932,17 +936,10 @@ test "describe timeout kills helper process group" {
             raft.core.RaftError.Usage { .. } => false,
         }
         assert timed_out
-        let pid = std.sys.Fs.read_text("${capture}.helper.pid")?
-        let wait_script = "while [ -r /proc/${pid}/stat ] && ! grep -q ') Z ' /proc/${pid}/stat; do :; done"
-        let _ = raft.host.run(["sh", "-c", wait_script], raft.host.RunOptions.capture())?
-        let alive = try {
-            let stat = std.sys.Fs.read_text("/proc/${pid}/stat")?
-            !stat.contains(") Z ")
-        } catch {
-            std.sys.IoError { .. } => false,
-            std.Malformed { .. } => false,
-        }
-        assert !alive
+        let pid = std.sys.Fs.read_text("${capture}.helper.pid")?.trim().clone()
+        let wait_script = r#"i=0; while [ "$i" -lt 200 ]; do s=$(ps -o stat= -p "$1" 2>/dev/null | tr -d ' '); case "$s" in ''|Z*) exit 0 ;; esac; i=$((i + 1)); sleep 0.01; done; exit 1"#
+        let dead = raft.host.run(["sh", "-c", wait_script, "sh", pid], raft.host.RunOptions.capture())?
+        assert dead.code == 0
         assert !(std.sys.Fs.exists("${capture}.helper") ?? false)
     }
 }
@@ -1064,15 +1061,10 @@ test "run plugin cancellation kills helper group" {
             std.sys.IoError { .. } => false,
             std.sys.Nonzero { .. } => false,
         }
-        let pid = std.sys.Fs.read_text("${capture}.helper.pid")?
-        let alive = try {
-            let stat = std.sys.Fs.read_text("/proc/${pid}/stat")?
-            !stat.contains(") Z ")
-        } catch {
-            std.sys.IoError { .. } => false,
-            std.Malformed { .. } => false,
-        }
-        assert !alive
+        let pid = std.sys.Fs.read_text("${capture}.helper.pid")?.trim().clone()
+        let wait_script = r#"i=0; while [ "$i" -lt 200 ]; do s=$(ps -o stat= -p "$1" 2>/dev/null | tr -d ' '); case "$s" in ''|Z*) exit 0 ;; esac; i=$((i + 1)); sleep 0.01; done; exit 1"#
+        let dead = raft.host.run(["sh", "-c", wait_script, "sh", pid], raft.host.RunOptions.capture())?
+        assert dead.code == 0
         assert !(std.sys.Fs.exists("${capture}.helper") ?? false)
     }
 }

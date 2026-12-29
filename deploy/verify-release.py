@@ -33,7 +33,8 @@ PRIVATE_TEXT = re.compile(r"/(?:home|Users)/[^\s<>]+|[\w.+-]+@[\w.-]+\.[A-Za-z]{
 def resolve_cli():
     if os.environ.get("RAFT_CLI"):
         return Path(os.environ["RAFT_CLI"])
-    return ROOT / "dist/raft"
+    suffix = ".exe" if platform.system() == "Windows" else ""
+    return ROOT / f"dist/raft{suffix}"
 
 
 def package_blood_version():
@@ -53,7 +54,7 @@ def core_version():
 
 
 def platform_asset():
-    system = {"Linux": "linux", "Darwin": "darwin"}.get(platform.system())
+    system = {"Linux": "linux", "Darwin": "darwin", "Windows": "win32"}.get(platform.system())
     machine = {
         "x86_64": "x64",
         "AMD64": "x64",
@@ -62,10 +63,11 @@ def platform_asset():
     }.get(platform.machine())
     if not system or not machine:
         raise ValueError(f"Unsupported release platform: {platform.system()} {platform.machine()}")
-    return f"raft-{system}-{machine}"
+    suffix = ".exe" if system == "win32" else ""
+    return f"raft-{system}-{machine}{suffix}"
 
 
-ASSET_NAME = re.compile(r"^raft-(?:linux|darwin)-(?:x64|arm64)$")
+ASSET_NAME = re.compile(r"^raft-(?:(?:linux|darwin)-(?:x64|arm64)|win32-x64\.exe)$")
 
 
 def bundled_binaries(asset_name, cli):
@@ -87,7 +89,8 @@ def stage_package(stage, binaries):
     shutil.copy2(ROOT / "bin/raft.js", stage / "bin/raft.js")
     for name, source in binaries.items():
         shutil.copy2(source, stage / "bin" / name)
-        (stage / "bin" / name).chmod(0o755)
+        if not name.endswith(".exe"):
+            (stage / "bin" / name).chmod(0o755)
     for name in ["LICENSE", "README.md"]:
         shutil.copy2(ROOT / name, stage / name)
     for directory in ["deploy", "docs", "images/incus"]:
@@ -181,8 +184,12 @@ def verify_cli(executable, directory, version):
 
 def main():
     cli = resolve_cli()
-    if not cli.is_file() or not os.access(cli, os.X_OK):
+    is_windows = platform.system() == "Windows"
+    if not cli.is_file() or (not is_windows and not os.access(cli, os.X_OK)):
         raise ValueError(f"Build the CLI first with `blood build --release -o dist/raft`: {cli}")
+    npm = shutil.which("npm")
+    if not npm:
+        raise ValueError("npm is required to build and verify the release archive")
     dist = ROOT / "dist"
     dist.mkdir(exist_ok=True)
     version = package_blood_version()
@@ -197,7 +204,8 @@ def main():
     asset_path = dist / asset_name
     if cli.resolve() != asset_path.resolve():
         shutil.copy2(cli, asset_path)
-    asset_path.chmod(0o755)
+    if not is_windows:
+        asset_path.chmod(0o755)
     binaries = bundled_binaries(asset_name, cli)
     for stale in dist.glob("microck-raft-*.tgz"):
         stale.unlink()
@@ -206,7 +214,7 @@ def main():
         stage_package(stage, binaries)
         packed = json.loads(
             subprocess.check_output(
-                ["npm", "pack", "--json", "--ignore-scripts", "--pack-destination", str(dist)],
+                [npm, "pack", "--json", "--ignore-scripts", "--pack-destination", str(dist)],
                 cwd=stage,
                 text=True,
             )
@@ -217,12 +225,13 @@ def main():
         verify_checksums(dist, checksums)
         with tempfile.TemporaryDirectory(prefix="raft-npm-") as prefix:
             subprocess.run(
-                ["npm", "install", "--global", "--prefix", prefix, "--ignore-scripts", str(tarball)],
+                [npm, "install", "--global", "--prefix", prefix, "--ignore-scripts", str(tarball)],
                 cwd=prefix,
                 check=True,
                 capture_output=True,
             )
-            verify_cli(Path(prefix) / "bin/raft", prefix, version)
+            installed = Path(prefix) / ("raft.cmd" if is_windows else "bin/raft")
+            verify_cli(installed, prefix, version)
     print(f"Release binary, npm archive and isolated installation passed ({version}, {', '.join(sorted(binaries))})")
 
 

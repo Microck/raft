@@ -33,8 +33,14 @@ jobs:
         include:
           - architecture: amd64
             runner: ubuntu-24.04
+            musl_target: x86_64-unknown-linux-musl
+            asset_name: raft-linux-x64
+            binary_target: linux-x64
           - architecture: arm64
             runner: ubuntu-24.04-arm
+            musl_target: aarch64-unknown-linux-musl
+            asset_name: raft-linux-arm64
+            binary_target: linux-arm64
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     steps:
@@ -49,7 +55,7 @@ jobs:
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
           df -h /
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends btrfs-progs clang curl gnupg iptables lvm2 openssh-server python3
+          sudo apt-get install -y --no-install-recommends btrfs-progs clang curl gnupg iptables lvm2 musl-dev openssh-server python3
           bash deploy/install-incus.sh
           sudo systemctl start ssh
           mkdir -p ~/.ssh ~/.config/raft
@@ -89,19 +95,17 @@ jobs:
           sudo systemctl enable raft-network.service raft-expire.timer
           sudo systemctl reload-or-restart raft-network.service
           sudo systemctl start raft-expire.timer
-      - name: Install Blood and build CLI
+      - name: Install Blood and build static musl CLI
         run: |
           curl -fsSL https://blood-lang.org/install.sh | sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           export PATH="$HOME/.blood/bin:$PATH"
           blood --version
-          blood build --release -o dist/raft
+          BLOOD_CPU=generic blood build --release --target '${{ matrix.musl_target }}' -o dist/raft
+          python3 deploy/verify-binary.py dist/raft --target '${{ matrix.binary_target }}'
       - name: Stage native CLI artifact
         run: |
-          case '${{ matrix.architecture }}' in
-            amd64) cp dist/raft dist/raft-linux-x64 ;;
-            arm64) cp dist/raft dist/raft-linux-arm64 ;;
-          esac
+          cp dist/raft 'dist/${{ matrix.asset_name }}'
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: raft-cli-${{ matrix.architecture }}
@@ -172,6 +176,112 @@ jobs:
           retention-days: 7
           compression-level: 0
 
+  cli-macos:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install Blood
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Check, lint, test and build macOS arm64 CLI
+        run: |
+          blood --version
+          blood check
+          blood lint
+          blood test --engine native
+          BLOOD_CPU=generic blood build --release -o dist/raft-darwin-arm64
+          python3 deploy/verify-binary.py dist/raft-darwin-arm64 --target darwin-arm64
+          ./dist/raft-darwin-arm64 --version
+          RAFT_CLI="$PWD/dist/raft-darwin-arm64" python3 deploy/verify-inspection.py --portable
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: raft-cli-darwin-arm64
+          path: dist/raft-darwin-arm64
+          retention-days: 7
+
+  cli-windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Configure LF line endings for Blood
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - name: Ensure LLVM Clang and lld-link on PATH
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $candidates = @(
+            "C:\Program Files\LLVM\bin",
+            "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\Llvm\x64\bin",
+            "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\Llvm\x64\bin"
+          )
+          $found = $null
+          foreach ($dir in $candidates) {
+            if ((Test-Path (Join-Path $dir "clang.exe")) -and (Test-Path (Join-Path $dir "lld-link.exe"))) {
+              $found = $dir
+              break
+            }
+          }
+          if (-not $found) {
+            $llvmRoot = "C:\blood-ci-llvm"
+            New-Item -ItemType Directory -Force -Path $llvmRoot | Out-Null
+            $archive = Join-Path $env:RUNNER_TEMP "clang+llvm-21.1.8-x86_64-pc-windows-msvc.tar.xz"
+            curl.exe -fsSL --retry 3 --retry-delay 5 -o $archive "https://github.com/llvm/llvm-project/releases/download/llvmorg-21.1.8/clang+llvm-21.1.8-x86_64-pc-windows-msvc.tar.xz"
+            if ($LASTEXITCODE -ne 0) { throw "Failed to download LLVM" }
+            $sha = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($sha -ne "749d22f565fcd5718dbed06512572d0e5353b502c03fe1f7f17ee8b8aca21a47") {
+              throw "LLVM SHA-256 mismatch: $sha"
+            }
+            tar.exe -xf $archive --strip-components=1 -C $llvmRoot
+            if ($LASTEXITCODE -ne 0) { throw "Failed to extract LLVM" }
+            $found = Join-Path $llvmRoot "bin"
+          }
+          $found | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Install Blood v0.0.26
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $script = Join-Path $env:RUNNER_TEMP "install-blood.ps1"
+          curl.exe -fsSL --retry 3 --retry-delay 5 -o $script "https://raw.githubusercontent.com/anomalyco/blood/v0.0.26/tools/install/install.ps1"
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download Blood Windows installer" }
+          pwsh -NoProfile -File $script -Version 0.0.26 -InstallRoot "C:\blood" -NoPathUpdate
+          if ($LASTEXITCODE -ne 0) { throw "Blood Windows install failed" }
+          "C:\blood\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Check, lint and build Windows x64 CLI
+        env:
+          BLOOD_CPU: generic
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          blood --version
+          blood check
+          blood lint
+          blood build --release -o dist/raft-win32-x64.exe
+          python deploy/verify-binary.py dist/raft-win32-x64.exe --target win32-x64
+          .\dist\raft-win32-x64.exe --version
+          if ($LASTEXITCODE -ne 0) { throw "raft-win32-x64.exe --version failed" }
+          $env:RAFT_CLI = Join-Path (Get-Location).Path "dist\raft-win32-x64.exe"
+          python deploy/verify-inspection.py --portable
+          if ($LASTEXITCODE -ne 0) { throw "verify-inspection --portable failed" }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: raft-cli-win32-x64
+          path: dist/raft-win32-x64.exe
+          retention-days: 7
+
   vm:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -179,13 +289,13 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: test -c /dev/kvm
       - *prepare-incus
-      - name: Install Blood and build CLI
+      - name: Install Blood and build static musl CLI
         run: |
           curl -fsSL https://blood-lang.org/install.sh | sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           export PATH="$HOME/.blood/bin:$PATH"
           blood --version
-          blood build --release -o dist/raft
+          BLOOD_CPU=generic blood build --release --target x86_64-unknown-linux-musl -o dist/raft
       # verify-vm checks that plain raft new still starts a container with a VM pinned.
       - name: Copy a Debian container for the default workspace check
         run: |
@@ -211,22 +321,23 @@ jobs:
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends clang qemu-system-x86 qemu-utils cloud-image-utils curl openssh-client python3
+          sudo apt-get install -y --no-install-recommends clang musl-dev qemu-system-x86 qemu-utils cloud-image-utils curl openssh-client python3
           sudo chmod a+rw /dev/kvm
           cd image-artifacts
           sha256sum -c SHA256SUMS-amd64
-      - name: Install Blood and build CLI
+      - name: Install Blood and build static musl CLI
         run: |
           curl -fsSL https://blood-lang.org/install.sh | sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           export PATH="$HOME/.blood/bin:$PATH"
           blood --version
-          blood build --release -o dist/raft
+          BLOOD_CPU=generic blood build --release --target x86_64-unknown-linux-musl -o dist/raft
       - name: Verify fresh provisioning, import and host reboot
         run: python3 deploy/verify-fresh-host.py image-artifacts/raft-dev-amd64.tar.gz
+
   release:
     if: github.event_name == 'workflow_dispatch' && inputs.release_tag != ''
-    needs: [image, vm, fresh-host]
+    needs: [image, vm, fresh-host, cli-macos, cli-windows]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -242,25 +353,26 @@ jobs:
         with:
           node-version: '24'
           registry-url: https://registry.npmjs.org
-      - name: Install Blood and build CLI
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends clang
-          curl -fsSL https://blood-lang.org/install.sh | sh
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-          export PATH="$HOME/.blood/bin:$PATH"
-          blood --version
-          blood build --release -o dist/raft
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: raft-cli-*
           merge-multiple: true
           path: cli-assets
-      - name: Verify release version and build CLI packages
+      - name: Verify all 4 platform binaries, version and npm package
         shell: bash
         run: |
           set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends binutils binutils-aarch64-linux-gnu
           test "$GITHUB_REF" = refs/heads/main
+          chmod 755 cli-assets/raft-linux-x64 cli-assets/raft-linux-arm64 cli-assets/raft-darwin-arm64
+          for bin in raft-linux-x64 raft-linux-arm64 raft-darwin-arm64 raft-win32-x64.exe; do
+            test -s "cli-assets/$bin"
+            python3 deploy/verify-binary.py "cli-assets/$bin"
+          done
+          mkdir -p dist
+          cp cli-assets/raft-linux-x64 dist/raft
+          chmod 755 dist/raft
           test "$RELEASE_TAG" = "v$("$RAFT_CLI" --version)"
           test "$RELEASE_TAG" = "v$(node -p "require('./package.json').version")"
           if git show-ref --verify --quiet "refs/tags/$RELEASE_TAG"; then
@@ -277,15 +389,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cp dist/raft-linux-* dist/microck-raft-*.tgz dist/SHA256SUMS release-assets/
-          cp cli-assets/raft-linux-arm64 release-assets/
-          chmod 755 release-assets/raft-linux-arm64
-          test -s release-assets/raft-linux-arm64
+          cp dist/raft-linux-x64 dist/microck-raft-*.tgz dist/SHA256SUMS release-assets/
+          cp cli-assets/raft-linux-arm64 cli-assets/raft-darwin-arm64 cli-assets/raft-win32-x64.exe release-assets/
+          chmod 755 release-assets/raft-linux-x64 release-assets/raft-linux-arm64 release-assets/raft-darwin-arm64
           cd release-assets
           sha256sum -c SHA256SUMS
           sha256sum -c SHA256SUMS-arm64
           sha256sum -c SHA256SUMS-amd64
-          sha256sum raft-linux-* microck-raft-*.tgz raft-dev-* manifest-*.json packages-*.tsv npm-packages-*.json boot-*.json voxl-* > SHA256SUMS
+          sha256sum raft-linux-* raft-darwin-* raft-win32-* microck-raft-*.tgz raft-dev-* manifest-*.json packages-*.tsv npm-packages-*.json boot-*.json voxl-* > SHA256SUMS
           cd ..
           python3 - <<'PY'
           import os
@@ -308,4 +419,4 @@ jobs:
           git config user.email "$(git show -s --format=%ae "$GITHUB_SHA")"
           git tag -a "$RELEASE_TAG" "$GITHUB_SHA" -F release-notes.md
           git push origin "refs/tags/$RELEASE_TAG"
-          gh release create "$RELEASE_TAG" release-assets/raft-linux-* release-assets/microck-raft-*.tgz release-assets/raft-dev-* release-assets/SHA256SUMS release-assets/manifest-*.json release-assets/packages-*.tsv release-assets/npm-packages-*.json release-assets/boot-*.json release-assets/voxl-* --verify-tag --title "Raft $RELEASE_TAG" --notes-file release-notes.md --latest
+          gh release create "$RELEASE_TAG" release-assets/raft-linux-* release-assets/raft-darwin-* release-assets/raft-win32-* release-assets/microck-raft-*.tgz release-assets/raft-dev-* release-assets/SHA256SUMS release-assets/manifest-*.json release-assets/packages-*.tsv release-assets/npm-packages-*.json release-assets/boot-*.json release-assets/voxl-* --verify-tag --title "Raft $RELEASE_TAG" --notes-file release-notes.md --latest

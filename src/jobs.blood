@@ -818,6 +818,7 @@ test "launch detached job transaction" {
 }
 
 test "embedded host jobs script behavior" {
+    if !(std.os.target() is .Linux) { return }
     provide { std.sys.SystemProcess } {
         let code = "import json, os, sys, tempfile, time\nfrom pathlib import Path\nns = {'__name__': 'raft_jobs'}\nexec(${raft.output.json_quote(JOBS_SCRIPT)}, ns)\nroot = Path(tempfile.mkdtemp())\nwith ns['private_store'](root, create=True):\n    pass\nstatus, dropped = ns['capture'](root, [sys.executable, '-c', 'import os,sys; os.write(1,b\"x\"*(2*1024*1024)); os.write(2,b\"err\"); sys.exit(7)'])\nassert status == 7 and dropped == ns['LOG_LIMIT'] + 3\nassert (root / 'output').read_bytes() == b'x' * ns['LOG_LIMIT']\nold = root / ('rfcmd-' + 'a' * 32)\nold.mkdir()\nns['save'](old, {'job': old.name, 'box': 'rf-' + 'a' * 16, 'state': 'completed', 'exitCode': 7, 'finishedAt': int(time.time()) - ns['RETENTION'] - 1, 'bootId': 'old'})\nns['prune'](root)\nassert not old.exists()\nroot.chmod(0o755)\ntry:\n    with ns['private_store'](root):\n        raise AssertionError('world-readable store accepted')\nexcept ValueError:\n    pass\nprint('ok')"
         let cmd = std.sys.command("python3")

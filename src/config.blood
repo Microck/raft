@@ -644,7 +644,7 @@ priv fn is_default_key(key: str) -> bool {
 }
 
 priv fn ensure_parent_dir(path: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
-    let parent = std.path.parent(path) ?? ""
+    let parent = raft.host.path_parent(path) ?? ""
     if parent.is_empty() { return }
     let exists = try {
         std.sys.Fs.exists(parent)?
@@ -652,7 +652,7 @@ priv fn ensure_parent_dir(path: str) -> () needs { std.sys.Fs } fails { std.sys.
         std.sys.IoError { .. } => false,
     }
     if exists { return }
-    let grand = std.path.parent(parent) ?? ""
+    let grand = raft.host.path_parent(parent) ?? ""
     if !grand.is_empty() {
         let grand_exists = try {
             std.sys.Fs.exists(grand)?
@@ -715,7 +715,7 @@ priv fn write_temp_file(tmp: str, text: str) -> () needs { std.sys.Fs } fails { 
 priv fn write_config_document(path: str, document: std.json.Value) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
     let text = "${pretty_json(document)}\n"
     let (pid, nonce) = std.sys.Fs.temp_seed(path)
-    let tmp = "${std.path.parent(path) ?? ""}/.raft-${pid}-${nonce}"
+    let tmp = raft.host.path_join(raft.host.path_parent(path) ?? "", ".raft-${pid}-${nonce}")
     defer {
         let _ = try {
             std.sys.Fs.remove(tmp)?

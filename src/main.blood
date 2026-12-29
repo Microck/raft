@@ -54,7 +54,7 @@ priv fn complete_dispatch(out: raft.output.Output, words: Vec<str>) -> u8 needs 
     0
 }
 
-pub fn dispatch(out: raft.output.Output, command: raft.cli.Command) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.os.Libc, std.mem.Arena, raft.files.PublishSys } fails { raft.core.RaftError } {
+pub fn dispatch(out: raft.output.Output, command: raft.cli.Command) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.os.Libc, std.mem.Arena, raft.files.PublishSys, std.tasks.Tasks } fails { raft.core.RaftError } {
     match command {
         .Help { topic } => {
             let _ = try {
@@ -382,7 +382,7 @@ priv fn backup_dispatch(out: raft.output.Output, handle: str, destination: str, 
 }
 
 /// Dispatch a parsed command, applying JSON-mode guards and plugin routing.
-pub fn dispatch_parsed(out: raft.output.Output, parsed: raft.cli.Parsed) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.os.Libc, std.mem.Arena, raft.files.PublishSys } fails { raft.core.RaftError } {
+pub fn dispatch_parsed(out: raft.output.Output, parsed: raft.cli.Parsed) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.os.Libc, std.mem.Arena, raft.files.PublishSys, std.tasks.Tasks } fails { raft.core.RaftError } {
     let command = parsed.command
     if parsed.json {
         match command {
@@ -427,7 +427,7 @@ pub fn dispatch_parsed(out: raft.output.Output, parsed: raft.cli.Parsed) -> u8 n
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.os.Libc } {
-    provide { std.mem.Arena, raft.files.PublishSys } {
+    provide { std.mem.Arena, raft.files.PublishSys, std.tasks.PoolTasks } {
         let args = std.os.args()
         let json_mode = raft.cli.root_json_requested(args)
         let out = raft.output.Output { json: json_mode }
@@ -472,7 +472,7 @@ test "usage error formatting" {
 }
 
 test "json mode guards" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Signals.Test, std.os.Libc, std.mem.Arena, raft.files.PublishSys } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Signals.Test, std.os.Libc, std.mem.Arena, raft.files.PublishSys, std.tasks.PoolTasks } {
         let out = raft.output.Output { json: true }
         let ssh = raft.cli.parse(["--json", "ssh", "box"])?
         let failed = try {
@@ -496,8 +496,8 @@ test "json mode guards" {
 }
 
 test "plugin routing passes namespace" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Signals.Test, std.os.Libc, std.mem.Arena, raft.files.PublishSys } {
-        let dir = std.test.TempDir.new_in("/tmp", "raft-main-")?
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Signals.Test, std.os.Libc, std.mem.Arena, raft.files.PublishSys, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("raft-main-")?
         defer dir.close_quiet()
         let root = dir.path()
         std.sys.Env.Test.set("HOME", root)

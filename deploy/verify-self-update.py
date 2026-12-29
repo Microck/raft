@@ -136,7 +136,7 @@ def verify_channels_blood(work):
 
 
 def platform_asset():
-    system = {"Linux": "linux", "Darwin": "darwin"}.get(platform.system())
+    system = {"Linux": "linux", "Darwin": "darwin", "Windows": "win32"}.get(platform.system())
     machine = {
         "x86_64": "x64",
         "AMD64": "x64",
@@ -145,7 +145,8 @@ def platform_asset():
     }.get(platform.machine())
     if not system or not machine:
         raise RuntimeError(f"Unsupported platform: {platform.system()} {platform.machine()}")
-    return f"raft-{system}-{machine}"
+    suffix = ".exe" if system == "win32" else ""
+    return f"raft-{system}-{machine}{suffix}"
 
 
 def verify_binary_update(work, base):
@@ -180,7 +181,7 @@ def verify_npm_update(work, base, dummy):
     pkg = prefix / "lib/node_modules/@microck/raft"
     (pkg / "bin").mkdir(parents=True)
     (prefix / "bin").mkdir(parents=True)
-    exe = pkg / "bin/raft-linux-x64"
+    exe = pkg / "bin" / platform_asset()
     shutil.copy2(RAFT_CLI, exe)
     exe.chmod(0o755)
     raft_js = pkg / "bin/raft.js"
@@ -308,7 +309,7 @@ def main():
         with tempfile.TemporaryDirectory(prefix="raft-self-update-") as directory:
             work = Path(directory).resolve()
             verify_channels_blood(work)
-            dummy = work / "raft-linux-x64"
+            dummy = work / platform_asset()
             dummy.write_bytes(b"")
             verify_binary_update(work, base)
             verify_npm_update(work, base, dummy)

@@ -165,6 +165,18 @@ pub fn is_hex64(text: str) -> bool {
     true
 }
 
+/// SHA-256 digest from tool output. certutil prints the path first, so its digest must fill a line.
+pub fn digest_from_output(text: str, whole_line: bool) -> Option<str> {
+    for line in text.split("\n") {
+        let tokens = line.split_whitespace()
+        if whole_line && tokens.len() != 1 { continue }
+        for token in tokens {
+            if is_hex64(token) { return .Some(std.text.lower(token)) }
+        }
+    }
+    .None
+}
+
 pub fn sha256_file(path: str) -> str needs { std.sys.Process } fails { raft.core.RaftError } {
     let candidates: Vec<Vec<str>> = [
         ["sha256sum", path.clone()],
@@ -178,10 +190,8 @@ pub fn sha256_file(path: str) -> str needs { std.sys.Process } fails { raft.core
             std.sys.IoError { .. } => continue,
         }
         if result.code != 0 { continue }
-        for token in result.stdout_text().split_whitespace() {
-            if is_hex64(token) {
-                return std.text.lower(token)
-            }
+        if digest_from_output(result.stdout_text(), argv[0] == "certutil") is .Some(digest) {
+            return digest
         }
     }
     fail .Operation { message: "No SHA-256 tool found (sha256sum, shasum or certutil)" }
@@ -198,8 +208,8 @@ pub fn verified_asset(metadata: Release, directory: str, name: str) -> str needs
         .Some(url) => url,
         .None => fail .Operation { message: "Release ${metadata.tag_name} has no SHA256SUMS; nothing was installed" },
     }
-    let asset_path = std.path.join(directory, name)
-    let sums_path = std.path.join(directory, "SHA256SUMS")
+    let asset_path = raft.host.path_join(directory, name)
+    let sums_path = raft.host.path_join(directory, "SHA256SUMS")
     fetch_file(asset_link, asset_path, 60)?
     fetch_file(sums_link, sums_path, 60)?
     let sums = try {
@@ -222,14 +232,8 @@ pub fn verified_asset(metadata: Release, directory: str, name: str) -> str needs
     asset_path
 }
 
-/// Release asset name for the running platform, e.g. raft-linux-x64.
+/// Release asset name for the running platform, e.g. raft-linux-x64 or raft-win32-x64.exe.
 pub fn platform_asset() -> str fails { raft.core.RaftError } {
-    let os_part = match std.os.target() {
-        .Linux => "linux",
-        .MacOs => "darwin",
-        .Windows => fail .Operation { message: "self-update does not publish Windows binaries yet" },
-        .Wasm => fail .Operation { message: "self-update does not support WebAssembly targets" },
-    }
     let arch = match std.os.host_arch_raw() {
         .Some(value) => value,
         .None => fail .Operation { message: "Cannot determine the host CPU architecture for self-update" },
@@ -238,7 +242,12 @@ pub fn platform_asset() -> str fails { raft.core.RaftError } {
         .X86_64 => "x64",
         .Aarch64 => "arm64",
     }
-    "raft-${os_part}-${arch_part}"
+    match std.os.target() {
+        .Linux => "raft-linux-${arch_part}",
+        .MacOs => "raft-darwin-${arch_part}",
+        .Windows => "raft-win32-${arch_part}.exe",
+        .Wasm => fail .Operation { message: "self-update does not support WebAssembly targets" },
+    }
 }
 
 priv fn asset_url(metadata: Release, name: str) -> Option<str> {
@@ -286,23 +295,62 @@ pub fn current_executable() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Proc
     argv0
 }
 
+/// Windows path with forward slashes and no verbatim prefix.
+priv fn normalize_slash_path(path: str) -> str {
+    let out = path.replace("\\", "/")
+    if out.starts_with("//?/UNC/") {
+        "//${out[8..out.len()]}"
+    } else if out.starts_with("//?/") {
+        out[4..out.len()].clone()
+    } else {
+        out
+    }
+}
+
+/// Normalize only on Windows: a backslash is an ordinary filename character on POSIX.
+priv fn host_slash_path(path: str) -> str {
+    if std.os.target() is .Windows { normalize_slash_path(path) } else { path.clone() }
+}
+
+priv fn path_under_dir(exe: str, dir: str) -> bool {
+    let exe_n = host_slash_path(exe)
+    let dir_n = host_slash_path(dir)
+    if std.os.target() is .Windows {
+        let exe_l = std.text.lower(exe_n)
+        let dir_l = std.text.lower(dir_n)
+        exe_l.starts_with("${dir_l}/")
+    } else {
+        exe_n.starts_with("${dir_n}/")
+    }
+}
+
 pub fn install_channel(executable: str) -> (str, str) needs { std.sys.Fs } fails { raft.core.RaftError } {
     let exe = try {
         std.path.resolve(executable)?
     } catch {
         std.sys.IoError { .. } => executable.clone(),
     }
-    let package = std.path.parent(exe) ?? ""
+    let package = raft.host.path_parent(exe) ?? ""
     if package.is_empty() {
         fail .Operation { message: "self-update manages npm global installs and native release binaries; $exe is neither. Reinstall with the tool you used, from a release verified against its SHA256SUMS: https://github.com/Microck/raft/releases" }
     }
     if in_source_checkout(package) {
         fail .Operation { message: "raft runs from the source checkout $package; update it with `git fetch --tags && git checkout vX.Y.Z` and rebuild with `blood build --release -o dist/raft`" }
     }
+    if std.os.target() is .Windows {
+        if win_npm_root_of(package) is .Some(root) {
+            let pkg = raft.host.path_join(raft.host.path_join(raft.host.path_join(root, "node_modules"), "@microck"), "raft")
+            let cmd_shim = raft.host.path_join(root, "raft.cmd")
+            let js = raft.host.path_join(raft.host.path_join(pkg, "bin"), "raft.js")
+            if exists_opt(cmd_shim) && exists_opt(js) && path_under_dir(exe, pkg) {
+                return ("npm", root.clone())
+            }
+        }
+    }
     if npm_root_of(package) is .Some(root) {
-        let pkg = std.path.join(root, "lib/node_modules/@microck/raft")
-        let bin = std.path.join(root, "bin/raft")
-        let js = std.path.join(pkg, "bin/raft.js")
+        let pkg = raft.host.path_join(root, "lib/node_modules/@microck/raft")
+        let bin = raft.host.path_join(root, "bin/raft")
+        let js = raft.host.path_join(pkg, "bin/raft.js")
         let bin_resolved = resolve_opt(bin)
         let js_resolved = resolve_opt(js)
         if bin_resolved is .Some(bin_path) {
@@ -311,7 +359,7 @@ pub fn install_channel(executable: str) -> (str, str) needs { std.sys.Fs } fails
                 .Some(js_path) => bin_path == js_path,
                 .None => false,
             }
-            let inside_package = exe.starts_with("${pkg}/")
+            let inside_package = path_under_dir(exe, pkg)
             if matches_exe || (matches_js && inside_package) {
                 return ("npm", root.clone())
             }
@@ -320,34 +368,39 @@ pub fn install_channel(executable: str) -> (str, str) needs { std.sys.Fs } fails
     if uv_tool_root(exe) is .Some(root) {
         fail .Operation { message: "raft runs from a uv tool install at $root; uv wheels are no longer published. Reinstall with npm (`npm install -g @microck/raft`) or the release binary from https://github.com/Microck/raft/releases" }
     }
-    if package.contains("/node_modules/") || package.ends_with("/node_modules") {
+    let pkg_norm = host_slash_path(package)
+    if pkg_norm.contains("/node_modules/") || pkg_norm.ends_with("/node_modules") {
         fail .Operation { message: "self-update manages npm global installs and native release binaries; $exe is neither. Reinstall with the tool you used, from a release verified against its SHA256SUMS: https://github.com/Microck/raft/releases" }
     }
-    let name = std.path.file_name(exe) ?? ""
-    if name == "raft" {
+    let name = raft.host.path_file_name(exe) ?? ""
+    if std.os.target() is .Windows {
+        if std.text.lower(name) == "raft.exe" {
+            return ("binary", exe)
+        }
+    } else if name == "raft" {
         return ("binary", exe)
     }
     fail .Operation { message: "self-update manages npm global installs and native release binaries; $exe is neither. Reinstall with the tool you used, from a release verified against its SHA256SUMS: https://github.com/Microck/raft/releases" }
 }
 
 priv fn in_source_checkout(package: str) -> bool needs { std.sys.Fs } {
-    if exists_opt(std.path.join(package, ".git")) || exists_opt(std.path.join(package, "package.blood")) {
+    if exists_opt(raft.host.path_join(package, ".git")) || exists_opt(raft.host.path_join(package, "package.blood")) {
         return true
     }
-    let parent = std.path.parent(package) ?? ""
+    let parent = raft.host.path_parent(package) ?? ""
     if parent.is_empty() || parent == package { return false }
-    exists_opt(std.path.join(parent, ".git")) || exists_opt(std.path.join(parent, "package.blood"))
+    exists_opt(raft.host.path_join(parent, ".git")) || exists_opt(raft.host.path_join(parent, "package.blood"))
 }
 
 priv fn uv_tool_root(exe: str) -> Option<str> needs { std.sys.Fs } {
     let current = exe.clone()
     while true {
-        let parent = std.path.parent(current) ?? ""
+        let parent = raft.host.path_parent(current) ?? ""
         if parent.is_empty() || parent == current { break }
-        let base = std.path.file_name(parent) ?? ""
+        let base = raft.host.path_file_name(parent) ?? ""
         if base == "raft" {
-            let receipt = std.path.join(parent, "uv-receipt.toml")
-            if exists_opt(receipt) && exe.starts_with("${parent}/") {
+            let receipt = raft.host.path_join(parent, "uv-receipt.toml")
+            if exists_opt(receipt) && path_under_dir(exe, parent) {
                 return .Some(parent)
             }
         }
@@ -356,26 +409,34 @@ priv fn uv_tool_root(exe: str) -> Option<str> needs { std.sys.Fs } {
     .None
 }
 
-priv fn npm_root_of(package: str) -> Option<str> {
-    let suffix = "/lib/node_modules/@microck/raft"
-    if package == suffix {
+priv fn strip_suffix_root(norm: str, suffix: str) -> Option<str> {
+    let cmp = if std.os.target() is .Windows { std.text.lower(norm) } else { norm.clone() }
+    if cmp == suffix {
         return .Some("/")
     }
-    if package.ends_with(suffix) {
-        let prefix = package[0..package.len() - suffix.len()].clone()
-        if prefix.is_empty() { return .Some("/") }
-        return .Some(prefix)
-    }
-    let bin_suffix = "/lib/node_modules/@microck/raft/bin"
-    if package == bin_suffix {
-        return .Some("/")
-    }
-    if package.ends_with(bin_suffix) {
-        let prefix = package[0..package.len() - bin_suffix.len()].clone()
+    if cmp.ends_with(suffix) {
+        let cut = norm.len() - suffix.len()
+        let prefix = norm[0..cut].clone()
         if prefix.is_empty() { return .Some("/") }
         return .Some(prefix)
     }
     .None
+}
+
+priv fn npm_root_of(package: str) -> Option<str> {
+    let norm = host_slash_path(package)
+    if strip_suffix_root(norm, "/lib/node_modules/@microck/raft") is .Some(root) {
+        return .Some(root)
+    }
+    strip_suffix_root(norm, "/lib/node_modules/@microck/raft/bin")
+}
+
+priv fn win_npm_root_of(package: str) -> Option<str> {
+    let norm = normalize_slash_path(package)
+    if strip_suffix_root(norm, "/node_modules/@microck/raft") is .Some(root) {
+        return .Some(root)
+    }
+    strip_suffix_root(norm, "/node_modules/@microck/raft/bin")
 }
 
 priv fn exists_opt(path: str) -> bool needs { std.sys.Fs } {
@@ -396,7 +457,7 @@ priv fn resolve_opt(path: str) -> Option<str> needs { std.sys.Fs } {
 
 pub fn save_update_check() needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let path = raft.host.update_cache_path()
-    let parent = std.path.parent(path) ?? ""
+    let parent = raft.host.path_parent(path) ?? ""
     if !parent.is_empty() {
         let _ = try {
             std.sys.Fs.make_dir_all(parent)?
@@ -636,7 +697,7 @@ pub fn self_update_from(out: raft.output.Output, args: raft.cli.SelfUpdateArgs, 
     }
     let (channel, root) = install_channel(executable)?
     let npm_tool = if channel == "npm" {
-        match raft.host.which("npm") {
+        match raft.host.which_any("npm") {
             .Some(path) => path,
             .None => fail .Operation { message: "npm installed raft but is not on PATH" },
         }
@@ -652,7 +713,7 @@ pub fn self_update_from(out: raft.output.Output, args: raft.cli.SelfUpdateArgs, 
     if channel == "npm" {
         let install_argv: Vec<str> = [npm_tool, "install", "--global", "--prefix", root.clone(), "@microck/raft@${target}"]
         let result = try {
-            raft.host.run(install_argv, merged_to_stdout())?
+            raft.host.run_command_or_script(install_argv, merged_to_stdout())?
         } catch {
             std.sys.IoError { .. } => fail .Operation { message: "Cannot run npm" },
         }
@@ -670,7 +731,7 @@ pub fn self_update_from(out: raft.output.Output, args: raft.cli.SelfUpdateArgs, 
     } else {
         let asset_name = platform_asset()?
         let base = temp_base()
-        let work = std.path.join(base, "raft-update-${std.sys.Process.pid()}-${std.sys.Clock.wall().ns}")
+        let work = raft.host.path_join(base, "raft-update-${std.sys.Process.pid()}-${std.sys.Clock.wall().ns}")
         let _ = try {
             std.sys.Fs.make_dir_all(work)?
             true
@@ -690,15 +751,19 @@ pub fn self_update_from(out: raft.output.Output, args: raft.cli.SelfUpdateArgs, 
         } catch {
             std.sys.IoError { .. } => fail .Operation { message: "Cannot read downloaded $asset_name" },
         }
-        try {
-            std.sys.Fs.write(root, bytes)?
-        } catch {
-            std.sys.IoError { .. } => fail .Operation { message: "Cannot replace $root; check its permissions and retry" },
-        }
+        replace_installed_binary(root, bytes.view_of())?
     }
-    let installed_exe = if channel == "npm" { std.path.join(root, "bin/raft") } else { root.clone() }
+    let installed_exe = if channel == "npm" {
+        if std.os.target() is .Windows {
+            raft.host.path_join(root, "raft.cmd")
+        } else {
+            raft.host.path_join(raft.host.path_join(root, "bin"), "raft")
+        }
+    } else {
+        root.clone()
+    }
     let installed = try {
-        raft.host.run([installed_exe, "--version"], raft.host.RunOptions.capture())?
+        raft.host.run_command_or_script([installed_exe, "--version"], raft.host.RunOptions.capture())?
     } catch {
         std.sys.IoError { .. } => fail .Operation { message: "Cannot run the installed raft" },
     }
@@ -728,14 +793,67 @@ priv fn merged_to_stdout() -> raft.host.RunOptions {
     raft.host.RunOptions { stdout: .Capture, stderr: .MergeStdout }
 }
 
-priv fn temp_base() -> str needs { std.sys.Env } {
-    for name in ["TMPDIR", "TEMP", "TMP"] {
-        match std.sys.Env.var(name) {
-            .Some(v) => if !v.is_empty() { return v },
-            .None => {}
+priv fn replace_installed_binary(root: str, bytes: [u8]) -> () needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { raft.core.RaftError } {
+    let parent = raft.host.path_parent(root) ?? "."
+    let pid = std.sys.Process.pid()
+    let nonce = std.sys.Clock.wall().ns
+    let suffix = if std.os.target() is .Windows { ".exe" } else { "" }
+    let staged = raft.host.path_join(parent, ".raft-new-${pid}-${nonce}${suffix}")
+    let write_ok = try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(staged), .CreateNew, 0o755)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, bytes)?
+        if !(std.os.target() is .Windows) {
+            std.sys.set_file_mode(fd, 0o755)?
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !write_ok {
+        let _ = try { std.sys.Fs.remove(staged)?; true } catch { std.sys.IoError { .. } => false }
+        fail .Operation { message: "Cannot replace $root; check its permissions and retry" }
+    }
+    if std.os.target() is .Windows {
+        let backup = raft.host.path_join(parent, ".raft-old-${pid}-${nonce}.exe")
+        let moved_old = try {
+            std.sys.Fs.rename(root, backup)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !moved_old {
+            let _ = try { std.sys.Fs.remove(staged)?; true } catch { std.sys.IoError { .. } => false }
+            fail .Operation { message: "Cannot replace $root; check its permissions and retry" }
+        }
+        let installed_new = try {
+            std.sys.Fs.rename(staged, root)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !installed_new {
+            let _ = try { std.sys.Fs.rename(backup, root)?; true } catch { std.sys.IoError { .. } => false }
+            let _ = try { std.sys.Fs.remove(staged)?; true } catch { std.sys.IoError { .. } => false }
+            fail .Operation { message: "Cannot replace $root; check its permissions and retry" }
+        }
+        let _ = try { std.sys.Fs.remove(backup)?; true } catch { std.sys.IoError { .. } => false }
+    } else {
+        let renamed = try {
+            std.sys.Fs.rename(staged, root)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !renamed {
+            let _ = try { std.sys.Fs.remove(staged)?; true } catch { std.sys.IoError { .. } => false }
+            fail .Operation { message: "Cannot replace $root; check its permissions and retry" }
         }
     }
-    "/tmp"
+}
+
+priv fn temp_base() -> str needs { std.sys.Env } {
+    raft.host.temp_dir()
 }
 
 priv fn remove_tree_quiet(path: str) needs { std.sys.Fs } {
@@ -745,6 +863,30 @@ priv fn remove_tree_quiet(path: str) needs { std.sys.Fs } {
     } catch {
         std.sys.IoError { .. } => false,
     }
+}
+
+test "windows npm path classification helpers" {
+    assert normalize_slash_path("C:\\Users\\me\\AppData\\Roaming\\npm\\node_modules\\@microck\\raft\\bin") == "C:/Users/me/AppData/Roaming/npm/node_modules/@microck/raft/bin"
+    assert normalize_slash_path("\\\\?\\C:\\Tools\\raft.exe") == "C:/Tools/raft.exe"
+    assert win_npm_root_of("C:\\Users\\me\\AppData\\Roaming\\npm\\node_modules\\@microck\\raft\\bin") == .Some("C:/Users/me/AppData/Roaming/npm")
+    assert win_npm_root_of("C:\\Users\\me\\AppData\\Roaming\\npm\\node_modules\\@microck\\raft") == .Some("C:/Users/me/AppData/Roaming/npm")
+    assert win_npm_root_of("C:\\Tools") == .None
+    assert win_npm_root_of("\\\\?\\UNC\\server\\share\\npm\\node_modules\\@microck\\raft") == .Some("//server/share/npm")
+    assert win_npm_root_of("C:\\Users\\José\\npm\\node_modules\\@microck\\raft") == .Some("C:/Users/José/npm")
+    if !(std.os.target() is .Windows) {
+        assert npm_root_of("/tmp/a\\b/lib/node_modules/@microck/raft") == .Some("/tmp/a\\b")
+    }
+    assert raft.host.is_windows_script("C:\\Program Files\\nodejs\\npm.cmd")
+    assert raft.host.is_windows_script("C:\\Users\\me\\raft.CMD")
+    assert !raft.host.is_windows_script("C:\\Tools\\raft.exe")
+}
+
+test "certutil digest is read from its own line" {
+    let in_path = std.text.repeat("a", 64)
+    let digest = std.text.repeat("b", 64)
+    let output = "SHA256 hash of C:\\x\\$in_path image.tar.gz:\r\n$digest\r\nCertUtil: -hashfile command completed successfully.\r\n"
+    assert digest_from_output(output, true) == .Some(digest.clone())
+    assert digest_from_output("$digest  image.tar.gz\n", false) == .Some(digest)
 }
 
 test "parse release metadata" {
@@ -1107,7 +1249,7 @@ priv fn set_delay(delay_file: str, seconds: str) needs { std.sys.Fs } fails { st
 
 test "release fetch and 404 against local server" {
     provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Fixed } {
-        let dir = std.test.TempDir.new_in("/tmp", "raft-update-release")?
+        let dir = std.test.TempDir.with_prefix("raft-update-release")?
         defer dir.close_quiet()
         let root = std.path.join(dir.path(), "www")
         let log = std.path.join(dir.path(), "log.txt")
@@ -1162,7 +1304,7 @@ test "release fetch and 404 against local server" {
 
 test "sha256 file and verified asset" {
     provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Fixed } {
-        let dir = std.test.TempDir.new_in("/tmp", "raft-update-asset")?
+        let dir = std.test.TempDir.with_prefix("raft-update-asset")?
         defer dir.close_quiet()
         let hello = std.path.join(dir.path(), "hello.txt")
         std.sys.Fs.write(hello, std.bytes.of_str("hello"))?
@@ -1226,7 +1368,7 @@ test "sha256 file and verified asset" {
 
 test "passive notice against local server" {
     provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Stdio.Capture } {
-        let dir = std.test.TempDir.new_in("/tmp", "raft-update-notice")?
+        let dir = std.test.TempDir.with_prefix("raft-update-notice")?
         defer dir.close_quiet()
         let root = std.path.join(dir.path(), "www")
         let log = std.path.join(dir.path(), "log.txt")
@@ -1331,7 +1473,7 @@ exit 0
 
 test "self update check and version guards" {
     provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
-        let dir = std.test.TempDir.new_in("/tmp", "raft-update-check")?
+        let dir = std.test.TempDir.with_prefix("raft-update-check")?
         defer dir.close_quiet()
         let root = std.path.join(dir.path(), "www")
         let log = std.path.join(dir.path(), "log.txt")
@@ -1379,7 +1521,7 @@ test "self update check and version guards" {
 
 test "self update npm channel" {
     provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
-        let dir = std.test.TempDir.new_in("/tmp", "raft-update-npm")?
+        let dir = std.test.TempDir.with_prefix("raft-update-npm")?
         defer dir.close_quiet()
         let root = std.path.join(dir.path(), "www")
         let log = std.path.join(dir.path(), "log.txt")
@@ -1457,7 +1599,7 @@ test "self update npm channel" {
 
 test "self update binary channel" {
     provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
-        let dir = std.test.TempDir.new_in("/tmp", "raft-update-binary")?
+        let dir = std.test.TempDir.with_prefix("raft-update-binary")?
         defer dir.close_quiet()
         let root = std.path.join(dir.path(), "www")
         let log = std.path.join(dir.path(), "log.txt")
@@ -1549,7 +1691,7 @@ test "self update binary channel" {
 
 test "update cache freshness parsing" {
     provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Stdio.Capture } {
-        let dir = std.test.TempDir.new_in("/tmp", "raft-update-cache")?
+        let dir = std.test.TempDir.with_prefix("raft-update-cache")?
         defer dir.close_quiet()
         let root = std.path.join(dir.path(), "www")
         let log = std.path.join(dir.path(), "log.txt")

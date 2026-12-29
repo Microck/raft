@@ -233,16 +233,7 @@ pub fn dirname(path: str) -> str {
     if head.is_empty() { "/" } else { head }
 }
 
-pub fn basename(path: str) -> str {
-    let trimmed = rstrip_slashes(path)
-    if trimmed.is_empty() { return "" }
-    let at = trimmed.rfind("/") ?? std.u64.MAX
-    if at == std.u64.MAX { return trimmed }
-    if at + 1 >= trimmed.len() { return "" }
-    trimmed[at + 1..trimmed.len()].clone()
-}
-
-pub fn join_path(a: str, b: str) -> str {
+priv fn join_path(a: str, b: str) -> str {
     if a.is_empty() { return b.clone() }
     if b.is_empty() { return a.clone() }
     if a == "/" { return "/${b}" }
@@ -250,9 +241,19 @@ pub fn join_path(a: str, b: str) -> str {
     "${a}/${b}"
 }
 
+priv fn within_in(flavor: std.path.PathFlavor, base: str, path: str) -> bool {
+    let b = std.path.trim_dir_in(flavor, base)
+    let p = std.path.trim_dir_in(flavor, path)
+    let same = if flavor is .Windows {
+        std.text.lower(p) == std.text.lower(b)
+    } else {
+        p == b
+    }
+    same || std.path.is_under_in(flavor, p, b)
+}
+
 pub fn within(base: str, path: str) -> bool {
-    if base == "/" { return path.starts_with("/") }
-    path == base || path.starts_with("${base}/")
+    within_in(std.path.host_flavor(), base, path)
 }
 
 priv fn resolve_allow_missing(path: str) -> str needs { std.sys.Fs } fails { raft.core.RaftError } {
@@ -444,7 +445,7 @@ priv fn make_unique_dir(parent: str, prefix: str) -> str needs { std.sys.Fs } fa
     let (pid, seed) = std.sys.Fs.temp_seed(prefix)
     let attempt: u64 = 0
     while attempt < 1000 {
-        let candidate = join_path(parent, "${prefix}${pid}-${seed + attempt}")
+        let candidate = raft.host.path_join(parent, "${prefix}${pid}-${seed + attempt}")
         let created = try {
             std.sys.Fs.create_dir_mode(candidate, 0o700)?
             true
@@ -462,7 +463,7 @@ priv fn write_temp_file(parent: str, prefix: str, data: [u8], mode: u32) -> str 
     let (pid, seed) = std.sys.Fs.temp_seed(prefix)
     let attempt: u64 = 0
     while attempt < 1000 {
-        let candidate = join_path(parent, "${prefix}${pid}-${seed + attempt}")
+        let candidate = raft.host.path_join(parent, "${prefix}${pid}-${seed + attempt}")
         let created = false
         let ok = try {
             let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(candidate), .CreateNew, mode)?
@@ -488,7 +489,7 @@ priv fn create_temp_file(parent: str, prefix: str, mode: u32) -> str needs { std
     let (pid, seed) = std.sys.Fs.temp_seed(prefix)
     let attempt: u64 = 0
     while attempt < 1000 {
-        let candidate = join_path(parent, "${prefix}${pid}-${seed + attempt}")
+        let candidate = raft.host.path_join(parent, "${prefix}${pid}-${seed + attempt}")
         let created = try {
             let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(candidate), .CreateNew, mode)?
             std.sys.Fs.close_quiet(move fd)
@@ -509,7 +510,7 @@ priv fn create_temp_file(parent: str, prefix: str, mode: u32) -> str needs { std
 
 /// Validate and sanitize one archive member before extraction or packing.
 pub fn safe_member(member: TarMember, destination: str) -> TarMember needs { std.sys.Fs } fails { raft.core.RaftError } {
-    if member.name.starts_with("/") {
+    if member.name.starts_with("/") || (std.os.target() is .Windows && (member.name.contains("\\") || std.path.is_abs_in(.Windows, member.name))) {
         fail .Operation { message: "Directory transfers reject absolute paths: ${member.name}" }
     }
     if member.kind is .Special {
@@ -527,7 +528,7 @@ pub fn safe_member(member: TarMember, destination: str) -> TarMember needs { std
             mut_name = normalized
         }
     }
-    let target_path = resolve_allow_missing(join_path(dest_path, mut_name))?
+    let target_path = resolve_allow_missing(raft.host.path_join(dest_path, mut_name))?
     if !within(dest_path, target_path) {
         fail .Operation { message: "${mut_name} would be extracted to '${target_path}', which is outside the destination" }
     }
@@ -546,15 +547,15 @@ pub fn safe_member(member: TarMember, destination: str) -> TarMember needs { std
     }
     let linkname = member.linkname.clone()
     if member.kind is .Symlink || member.kind is .Hardlink {
-        if linkname.starts_with("/") {
+        if linkname.starts_with("/") || (std.os.target() is .Windows && (linkname.contains("\\") || std.path.is_abs_in(.Windows, linkname))) {
             fail .Operation { message: "${mut_name} has an absolute link target '${linkname}'" }
         }
         let link_target = if member.kind is .Symlink {
             let link_dir = dirname(mut_name)
-            let base = if link_dir.is_empty() { dest_path.clone() } else { join_path(dest_path, link_dir) }
-            resolve_allow_missing(join_path(base, linkname))?
+            let base = if link_dir.is_empty() { dest_path.clone() } else { raft.host.path_join(dest_path, link_dir) }
+            resolve_allow_missing(raft.host.path_join(base, linkname))?
         } else {
-            resolve_allow_missing(join_path(dest_path, linkname))?
+            resolve_allow_missing(raft.host.path_join(dest_path, linkname))?
         }
         if !within(dest_path, link_target) {
             fail .Operation { message: "${mut_name} would link to '${link_target}', which is outside the destination" }
@@ -877,29 +878,38 @@ priv fn pack_dir(fd: std.os.Fd, archive_path: str, source_root: str, move dir: s
     }
     let filtered = safe_member(member, source_root)?
     write_member_fd(fd, archive_path, filtered, [])?
-    let raw = dir.raw_fd()
-    let listing = if (std.os.target() is .Linux) || (std.os.target() is .MacOs) {
-        let fd_path = if std.os.target() is .Linux { "/proc/self/fd/${raw}" } else { "/dev/fd/${raw}" }
-        try {
-            std.os.list_dir_lossless(fd_path)?
-        } catch {
-            std.os.Errno { .. } => fail .Operation { message: "Cannot list $name" },
-        }
-    } else {
-        let entries = try {
-            dir.borrow_dir().list_dir()?
-        } catch {
-            std.os.Errno { .. } => fail .Operation { message: "Cannot list $name" },
-        }
-        std.os.DirListing { entries: entries, invalid: [] }
-    }
-    if listing.invalid.len() > 0 && allowed is .None {
-        fail .Operation { message: "Directory transfers reject non-UTF-8 names: $name" }
-    }
+    let cur = std.os.DirCursor.new()
+    let dirent_buf = std.bytes.Bytes.zeroed(8192)
     let children: Vec<str> = []
-    for entry in listing.entries {
-        if entry.name == "." || entry.name == ".." { continue }
-        children.push(entry.name.clone())
+    let has_invalid = false
+    while true {
+        let next = try {
+            cur.next(dir, mut dirent_buf, 8192)?
+        } catch {
+            std.os.Errno { .. } => fail .Operation { message: "Cannot list $name" },
+        }
+        match next {
+            .None => break,
+            .Some(entry) => {
+                let raw_slice = dirent_buf.view_of()[entry.name_off..entry.name_off + entry.name_len]
+                let decoded: Option<str> = try {
+                    Option.Some(std.text.from_utf8_slice(raw_slice)?)
+                } catch {
+                    std.Malformed { .. } => Option.None,
+                }
+                match decoded {
+                    .Some(child_str) => {
+                        if child_str != "." && child_str != ".." {
+                            children.push(child_str)
+                        }
+                    }
+                    .None => has_invalid = true,
+                }
+            }
+        }
+    }
+    if has_invalid && allowed is .None {
+        fail .Operation { message: "Directory transfers reject non-UTF-8 names: $name" }
     }
     children.sort()
     for child in children {
@@ -1321,8 +1331,8 @@ priv fn write_extracted_file(path: str, data: [u8], mode: u32, mtime: i64) needs
 }
 
 priv fn ensure_parent_dirs(path: str) needs { std.sys.Fs } fails { raft.core.RaftError } {
-    let parent = dirname(path)
-    if parent.is_empty() || parent == "." || parent == "/" { return }
+    let parent = raft.host.path_parent(path) ?? ""
+    if parent.is_empty() || parent == "." || std.path.is_root_in(std.path.host_flavor(), parent) { return }
     let st = try_stat(parent)
     if st is .Some(value) {
         if value.kind is .Dir { return }
@@ -1337,9 +1347,9 @@ priv fn extract_member(fd: std.os.Fd, cursor: TarCursor, member: TarMember, stag
     let target_raw = if filtered.name == "." || filtered.name.is_empty() {
         staged.clone()
     } else {
-        join_path(staged, filtered.name)
+        raft.host.path_join(staged, filtered.name)
     }
-    let target = rstrip_slashes(target_raw)
+    let target = std.path.trim_dir_in(std.path.host_flavor(), target_raw)
     match filtered.kind {
         .File => {
             ensure_parent_dirs(target)?
@@ -1403,7 +1413,7 @@ priv fn extract_member(fd: std.os.Fd, cursor: TarCursor, member: TarMember, stag
         }
         .Hardlink => {
             ensure_parent_dirs(target)?
-            let link_target = join_path(staged, filtered.linkname)
+            let link_target = raft.host.path_join(staged, filtered.linkname)
             if !lexists(link_target)? {
                 fail .Operation { message: "Hard link target not found: ${filtered.linkname}" }
             }
@@ -1431,14 +1441,14 @@ priv fn extract_member(fd: std.os.Fd, cursor: TarCursor, member: TarMember, stag
 /// Unpack a tar archive file into a new destination directory without replacing it while honoring a deadline and cancellation poll.
 pub fn unpack_directory_file_with(archive_path: str, destination: str, expected_size: u64, deadline_ns: u64, poll: () -> Option<u8>) -> () needs { std.sys.Fs, std.mem.Arena, PublishSys, std.sys.Clock } fails { raft.core.RaftError } {
     check_transfer(deadline_ns, poll)?
-    let absolute = if destination.starts_with("/") {
-        normpath(destination)
+    let absolute = if raft.host.path_is_abs(destination) {
+        raft.host.path_normalize(destination)
     } else {
         let cwd = resolve_allow_missing(".")?
-        normpath(join_path(cwd, destination))
+        raft.host.path_normalize(raft.host.path_join(cwd, destination))
     }
-    let name = basename(absolute)
-    let parent_raw = dirname(absolute)
+    let name = raft.host.path_file_name(absolute) ?? ""
+    let parent_raw = raft.host.path_parent(absolute) ?? absolute.clone()
     let parent = resolve_allow_missing(parent_raw)?
     let parent_st = match try_stat(parent) {
         .Some(value) => value,
@@ -1447,7 +1457,7 @@ pub fn unpack_directory_file_with(archive_path: str, destination: str, expected_
     if !(parent_st.kind is .Dir) {
         fail .Operation { message: "Destination parent is not a directory: $parent_raw" }
     }
-    let resolved_dest = if name.is_empty() { parent.clone() } else { join_path(parent, name) }
+    let resolved_dest = if name.is_empty() { parent.clone() } else { raft.host.path_join(parent, name) }
     if lexists(resolved_dest)? {
         fail .Operation { message: "Recursive destination already exists: $resolved_dest" }
     }
@@ -1635,13 +1645,15 @@ priv fn unpack_directory(data: [u8], destination: str, expected_size: u64) -> ()
 pub shareable extern service PublishSys {
     fn syscall(number: i64, a: i64, b: i64, c: i64, d: i64, e: i64) -> i64 fails { std.os.Errno } = "syscall"
     fn renamex_np(from: std.ffi.CStr, to: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "renamex_np"
+    fn move_file_ex_w(@ptr from: [u16], @ptr to: [u16], flags: u32) -> i32 = "MoveFileExW"
+    fn get_last_error() -> u32 = "GetLastError"
 }
 
 priv fn rename_noreplace(from: str, to: str) -> () needs { std.mem.Arena, PublishSys } fails { std.os.Errno, std.Malformed } {
-    let from_c = std.ffi.CStr.from_str(from)?
-    let to_c = std.ffi.CStr.from_str(to)?
     match std.os.target() {
         .Linux => {
+            let from_c = std.ffi.CStr.from_str(from)?
+            let to_c = std.ffi.CStr.from_str(to)?
             let number: i64 = match std.os.host_cpu() {
                 .X86_64 => 316,
                 .Aarch64 => 276,
@@ -1649,12 +1661,24 @@ priv fn rename_noreplace(from: str, to: str) -> () needs { std.mem.Arena, Publis
             let _ = PublishSys.syscall(number, -100, from_c.as_ptr().to_i64(), -100, to_c.as_ptr().to_i64(), 1)?
         }
         .MacOs => {
+            let from_c = std.ffi.CStr.from_str(from)?
+            let to_c = std.ffi.CStr.from_str(to)?
             let _ = PublishSys.renamex_np(from_c, to_c, 4)?
         }
+        .Windows => {
+            let from_w = std.path.OsPath.from_str(from).to_win32_wide()?
+            let to_w = std.path.OsPath.from_str(to).to_win32_wide()?
+            let ok = PublishSys.move_file_ex_w(from_w.view_of(), to_w.view_of(), 0)
+            if ok == 0 {
+                let err = PublishSys.get_last_error()
+                if err == 183u32 || err == 80u32 {
+                    fail std.os.Errno { code: std.os.EEXIST }
+                }
+                fail std.os.Errno { code: std.sys.win32_error_to_errno(err) }
+            }
+        }
         _ => {
-            let _ = from_c
-            let _ = to_c
-            fail std.os.Errno { code: 38 }
+            fail std.os.Errno { code: std.os.ENOSYS }
         }
     }
 }
@@ -1669,11 +1693,11 @@ pub fn publish(source: str, destination: str) -> () needs { std.sys.Fs, std.mem.
         Option.None
     } catch {
         std.os.Errno { code } => Option.Some(code),
-        std.Malformed { .. } => Option.Some(22),
+        std.Malformed { .. } => Option.Some(std.os.EINVAL),
     }
     match result {
         .Some(code) => {
-            if code == 17 {
+            if code == std.os.EEXIST {
                 fail .Operation { message: "Recursive destination already exists: $destination" }
             }
             fail .Operation { message: "Cannot publish $destination" }
@@ -1755,7 +1779,7 @@ priv fn download_file(box: raft.core.BoxHandle, args: raft.cli.TransferArgs, dea
         fail .Operation { message: "Guest file path must be absolute" }
     }
     let resolved = resolve_allow_missing(args.destination)?
-    let name = basename(resolved)
+    let name = raft.host.path_file_name(resolved) ?? ""
     if name.is_empty() {
         fail .Operation { message: "Cannot replace directory $resolved" }
     }
@@ -1765,7 +1789,7 @@ priv fn download_file(box: raft.core.BoxHandle, args: raft.cli.TransferArgs, dea
             fail .Operation { message: "Cannot replace directory $resolved" }
         }
     }
-    let parent = dirname(resolved)
+    let parent = raft.host.path_parent(resolved) ?? ""
     let temp = create_temp_file(parent, DOWNLOAD_PREFIX, 0o600)?
     defer cleanup_file(temp)
     let argv = download_file_argv(box, args.source)
@@ -1827,13 +1851,13 @@ priv fn download_tree(box: raft.core.BoxHandle, args: raft.cli.TransferArgs, dea
     if !args.source.starts_with("/") {
         fail .Operation { message: "Guest file path must be absolute" }
     }
-    let absolute = if args.destination.starts_with("/") {
-        normpath(args.destination)
+    let absolute = if raft.host.path_is_abs(args.destination) {
+        raft.host.path_normalize(args.destination)
     } else {
         let cwd = resolve_allow_missing(".")?
-        normpath(join_path(cwd, args.destination))
+        raft.host.path_normalize(raft.host.path_join(cwd, args.destination))
     }
-    let parent_raw = dirname(absolute)
+    let parent_raw = raft.host.path_parent(absolute) ?? absolute.clone()
     let parent = resolve_allow_missing(parent_raw)?
     let parent_st = match try_stat(parent) {
         .Some(value) => value,
@@ -2077,7 +2101,8 @@ priv fn write_fake_ssh(bin: str) -> str needs { std.sys.Fs } fails { std.sys.IoE
 }
 
 priv fn test_temp_dir(prefix: str) -> str needs { std.sys.Fs } fails { raft.core.RaftError } {
-    make_unique_dir("/tmp", prefix)?
+    let dir = make_unique_dir("/tmp", prefix)?
+    resolve_allow_missing(dir)?
 }
 
 test "transfer reader counts physical bytes" {
@@ -2954,4 +2979,16 @@ test "recursive transfers honor deadline and poll" {
         assert unpack_timed_out
         assert !std.sys.Fs.exists(destination)?
     }
+}
+
+test "within_in enforces host-flavor containment on posix and windows" {
+    assert within_in(.Posix, "/tmp/work", "/tmp/work")
+    assert within_in(.Posix, "/tmp/work", "/tmp/work/a.txt")
+    assert !within_in(.Posix, "/tmp/work", "/tmp/work2/a.txt")
+    assert !within_in(.Posix, "/tmp/work", "/tmp/other")
+    assert within_in(.Windows, "C:\\Users\\Alice\\stage", "C:\\Users\\Alice\\stage")
+    assert within_in(.Windows, "C:\\Users\\Alice\\stage", "C:\\Users\\Alice\\stage\\a.txt")
+    assert within_in(.Windows, "C:\\Users\\Alice\\stage", "c:\\users\\alice\\stage\\sub\\b.txt")
+    assert !within_in(.Windows, "C:\\Users\\Alice\\stage", "C:\\Users\\Alice\\stage2\\a.txt")
+    assert !within_in(.Windows, "C:\\Users\\Alice\\stage", "D:\\Users\\Alice\\stage\\a.txt")
 }

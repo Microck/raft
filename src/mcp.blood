@@ -3392,7 +3392,127 @@ priv fn make_secret() -> Vec<u8> needs { std.sys.Clock, std.sys.Process } {
     out
 }
 
-pub fn serve(out: raft.output.Output, server: Server) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { raft.core.RaftError } {
+priv fn process_stdin_lines(server: Server, mut cache: ToolCache, command: Vec<str>, env: Vec<str>, secret: Vec<u8>, mut stdin_buf: std.bytes.Bytes, mut active: Vec<Active>) needs { std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let lines: Vec<str> = []
+    let consumed: u64 = 0
+    {
+        let view = stdin_buf.view_of()
+        for i in 0..view.len() {
+            if view[i] == '\n' {
+                let end = if i > consumed && view[i - 1] == '\r' { i - 1 } else { i }
+                let line_bytes = view[consumed..end]
+                let line = std.text.from_utf8_lossy(line_bytes)
+                lines.push(line)
+                consumed = i + 1
+            }
+        }
+    }
+    if consumed > 0 {
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(stdin_buf.view_of()[consumed..])
+        stdin_buf = rest
+    }
+    let now_ns = std.sys.Clock.now()
+    for line in lines {
+        if handle_line(server, mut cache, command, env, secret, line, now_ns, mut active) is .Some(response) {
+            send_line(response)
+        }
+    }
+}
+
+priv fn flush_stdin_eof(server: Server, mut cache: ToolCache, command: Vec<str>, env: Vec<str>, secret: Vec<u8>, mut stdin_buf: std.bytes.Bytes, mut active: Vec<Active>) needs { std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    if stdin_buf.len() > 0 {
+        let line = std.text.from_utf8_lossy(stdin_buf.view_of())
+        stdin_buf = std.bytes.Bytes.new()
+        let now_ns = std.sys.Clock.now()
+        if handle_line(server, mut cache, command, env, secret, line, now_ns, mut active) is .Some(response) {
+            send_line(response)
+        }
+    }
+}
+
+priv fn poll_active_tasks(server: Server, command: Vec<str>, env: Vec<str>, mut active: Vec<Active>) needs { std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    if active.len_linear() == 0 { return }
+    let now_ns = std.sys.Clock.now()
+    let now_sec = std.sys.Clock.wall().ns / 1_000_000_000
+    let next: Vec<Active> = Vec.new_linear()
+    while active.len_linear() > 0 {
+        if pop_active(mut active) is .Some(a) {
+            if poll_one(server, command, env, mut a, now_ns, now_sec) {
+                next.push_linear(move a)
+            } else {
+                drop_active(move a)
+            }
+        }
+    }
+    let old = std.mem.replace(mut active, move next)
+    std.Vec.drain_with(move old, drop_active)
+}
+
+/// Serve with a blocking reader thread, for platforms where stdin cannot be reopened non-blocking.
+priv fn serve_threaded(server: Server, command: Vec<str>, env: Vec<str>, secret: Vec<u8>) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let ch: std.sync.Channel<Option<Vec<u8>>> = std.sync.Channel.unbounded()
+    let code: u8 = scope {
+        let reader = fork {
+            let sink = ch.sink()
+            defer std.sync.Sink.release(move sink)
+            loop {
+                let chunk = std.bytes.Bytes.new()
+                let n = try {
+                    std.sys.Stdio.read_in(mut chunk)?
+                } catch {
+                    std.sys.IoError { .. } => 0,
+                }
+                if n == 0 {
+                    let _ = sink.send(.None)
+                    break
+                }
+                let _ = sink.send(.Some(chunk.into_vec()))
+            }
+        }
+        let active: Vec<Active> = Vec.new_linear()
+        let cache = ToolCache {}
+        let stdin_buf = std.bytes.Bytes.new()
+        let eof = false
+        let running = true
+        while running {
+            let got_data = false
+            if !eof {
+                match ch.try_recv() {
+                    .Ok(.Some(bytes)) => {
+                        stdin_buf.push_bytes(bytes.view_of())
+                        got_data = true
+                        process_stdin_lines(server, mut cache, command, env, secret, mut stdin_buf, mut active)
+                    }
+                    .Ok(.None) => {
+                        eof = true
+                        flush_stdin_eof(server, mut cache, command, env, secret, mut stdin_buf, mut active)
+                    }
+                    .Err(.Empty) => {}
+                    .Err(.Closed) => {
+                        eof = true
+                        flush_stdin_eof(server, mut cache, command, env, secret, mut stdin_buf, mut active)
+                    }
+                }
+            }
+            poll_active_tasks(server, command, env, mut active)
+            if eof && active.len_linear() == 0 {
+                running = false
+            } else if !got_data && active.len_linear() == 0 {
+                std.sys.Clock.sleep(std.time.millis(2))
+            } else if !got_data {
+                std.sys.Clock.sleep(std.time.millis(5))
+            }
+        }
+        std.Vec.drain_with(move active, drop_active)
+        reader.join_ok()
+        0u8
+    }
+    std.sync.Channel.release(move ch)
+    code
+}
+
+pub fn serve(out: raft.output.Output, server: Server) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { raft.core.RaftError } {
     let _ = out
     if server.location is .Some(name) {
         let _ = raft.config.settings(name)?
@@ -3400,6 +3520,16 @@ pub fn serve(out: raft.output.Output, server: Server) -> u8 needs { std.sys.Env,
     let command = current_command()
     let env = child_env()
     let secret = make_secret()
+    // Windows has no /dev/stdin. On macOS, opening it duplicates fd 0 and ignores O_NONBLOCK,
+    // so an idle read would block and stall every running tool call.
+    let threaded = match std.os.target() {
+        .Windows => true,
+        .MacOs => true,
+        _ => false,
+    }
+    if threaded {
+        return serve_threaded(server, command, env, secret)
+    }
     let fd = try {
         std.sys.Fs.open("/dev/stdin", .ReadNonBlock)?
     } catch {
@@ -3420,61 +3550,16 @@ pub fn serve(out: raft.output.Output, server: Server) -> u8 needs { std.sys.Env,
                 .Data => {
                     stdin_buf.push_bytes(chunk.view_of())
                     got_data = true
-                    let lines: Vec<str> = []
-                    let consumed: u64 = 0
-                    {
-                        let view = stdin_buf.view_of()
-                        for i in 0..view.len() {
-                            if view[i] == '\n' {
-                                let line_bytes = view[consumed..i]
-                                let line = std.text.from_utf8_lossy(line_bytes)
-                                lines.push(line)
-                                consumed = i + 1
-                            }
-                        }
-                    }
-                    if consumed > 0 {
-                        let rest = std.bytes.Bytes.new()
-                        rest.push_bytes(stdin_buf.view_of()[consumed..])
-                        stdin_buf = rest
-                    }
-                    let now_ns = std.sys.Clock.now()
-                    for line in lines {
-                        if handle_line(server, mut cache, command, env, secret, line, now_ns, mut active) is .Some(response) {
-                            send_line(response)
-                        }
-                    }
+                    process_stdin_lines(server, mut cache, command, env, secret, mut stdin_buf, mut active)
                 }
                 .WouldBlock => {}
                 .Eof => {
                     eof = true
-                    if stdin_buf.len() > 0 {
-                        let line = std.text.from_utf8_lossy(stdin_buf.view_of())
-                        stdin_buf = std.bytes.Bytes.new()
-                        let now_ns = std.sys.Clock.now()
-                        if handle_line(server, mut cache, command, env, secret, line, now_ns, mut active) is .Some(response) {
-                            send_line(response)
-                        }
-                    }
+                    flush_stdin_eof(server, mut cache, command, env, secret, mut stdin_buf, mut active)
                 }
             }
         }
-        if active.len_linear() > 0 {
-            let now_ns = std.sys.Clock.now()
-            let now_sec = std.sys.Clock.wall().ns / 1_000_000_000
-            let next: Vec<Active> = Vec.new_linear()
-            while active.len_linear() > 0 {
-                if pop_active(mut active) is .Some(a) {
-                    if poll_one(server, command, env, mut a, now_ns, now_sec) {
-                        next.push_linear(move a)
-                    } else {
-                        drop_active(move a)
-                    }
-                }
-            }
-            let old = std.mem.replace(mut active, move next)
-            std.Vec.drain_with(move old, drop_active)
-        }
+        poll_active_tasks(server, command, env, mut active)
         if eof && active.len_linear() == 0 {
             running = false
         } else if !got_data && active.len_linear() == 0 {
@@ -3502,22 +3587,22 @@ priv fn home_dir() -> str needs { std.sys.Env } {
 priv fn config_home() -> str needs { std.sys.Env } {
     match std.sys.Env.var_non_empty("XDG_CONFIG_HOME") {
         .Some(dir) => dir
-        .None => std.path.join(home_dir(), ".config")
+        .None => raft.host.path_join(home_dir(), ".config")
     }
 }
 
 priv fn application_data(name: str) -> str needs { std.sys.Env } {
     match std.os.target() {
-        .MacOs => std.path.join(std.path.join(home_dir(), "Library/Application Support"), name)
+        .MacOs => raft.host.path_join(raft.host.path_join(raft.host.path_join(home_dir(), "Library"), "Application Support"), name)
         .Windows => {
             let base = match std.sys.Env.var_non_empty("APPDATA") {
                 .Some(dir) => dir
-                .None => std.path.join(home_dir(), "AppData/Roaming")
+                .None => raft.host.path_join(raft.host.path_join(home_dir(), "AppData"), "Roaming")
             }
-            std.path.join(base, name)
+            raft.host.path_join(base, name)
         }
-        .Linux => std.path.join(config_home(), name)
-        .Wasm => std.path.join(config_home(), name)
+        .Linux => raft.host.path_join(config_home(), name)
+        .Wasm => raft.host.path_join(config_home(), name)
     }
 }
 
@@ -3528,41 +3613,41 @@ priv fn harness_path(harness: str) -> Option<str> needs { std.sys.Env } {
             .Some(dir) => dir
             .None => home
         }
-        return .Some(std.path.join(base, ".claude.json"))
+        return .Some(raft.host.path_join(base, ".claude.json"))
     }
     if harness == "claude-desktop" {
-        return .Some(std.path.join(application_data("Claude"), "claude_desktop_config.json"))
+        return .Some(raft.host.path_join(application_data("Claude"), "claude_desktop_config.json"))
     }
     if harness == "codex" {
         let base = match std.sys.Env.var_non_empty("CODEX_HOME") {
             .Some(dir) => dir
-            .None => std.path.join(home, ".codex")
+            .None => raft.host.path_join(home, ".codex")
         }
-        return .Some(std.path.join(base, "config.toml"))
+        return .Some(raft.host.path_join(base, "config.toml"))
     }
     if harness == "cursor" {
-        return .Some(std.path.join(std.path.join(home, ".cursor"), "mcp.json"))
+        return .Some(raft.host.path_join(raft.host.path_join(home, ".cursor"), "mcp.json"))
     }
     if harness == "vscode" {
-        return .Some(std.path.join(std.path.join(application_data("Code"), "User"), "mcp.json"))
+        return .Some(raft.host.path_join(raft.host.path_join(application_data("Code"), "User"), "mcp.json"))
     }
     if harness == "windsurf" {
-        return .Some(std.path.join(std.path.join(home, ".codeium"), "mcp_config.json"))
+        return .Some(raft.host.path_join(raft.host.path_join(home, ".codeium"), "mcp_config.json"))
     }
     if harness == "gemini" {
-        return .Some(std.path.join(std.path.join(home, ".gemini"), "settings.json"))
+        return .Some(raft.host.path_join(raft.host.path_join(home, ".gemini"), "settings.json"))
     }
     if harness == "antigravity" {
-        return .Some(std.path.join(std.path.join(home, ".gemini/antigravity-cli"), "mcp_config.json"))
+        return .Some(raft.host.path_join(raft.host.path_join(raft.host.path_join(home, ".gemini"), "antigravity-cli"), "mcp_config.json"))
     }
     if harness == "opencode" {
-        return .Some(std.path.join(std.path.join(config_home(), "opencode"), "opencode.json"))
+        return .Some(raft.host.path_join(raft.host.path_join(config_home(), "opencode"), "opencode.json"))
     }
     if harness == "cline" {
-        return .Some(std.path.join(std.path.join(home, ".cline"), "mcp.json"))
+        return .Some(raft.host.path_join(raft.host.path_join(home, ".cline"), "mcp.json"))
     }
     if harness == "droid" {
-        return .Some(std.path.join(std.path.join(home, ".factory"), "mcp.json"))
+        return .Some(raft.host.path_join(raft.host.path_join(home, ".factory"), "mcp.json"))
     }
     .None
 }
@@ -4583,10 +4668,7 @@ priv fn write_config(path: str, content: str) -> EditResult needs { std.sys.Fs, 
     let resolved = try { std.sys.Fs.resolve(path)? } catch {
         std.sys.IoError { .. } => path.clone()
     }
-    let parent = match std.path.parent_view(resolved) {
-        .Some(p) => p.to_owned()
-        .None => "."
-    }
+    let parent = raft.host.path_parent(resolved) ?? "."
     let _ = try {
         std.sys.Fs.make_dir_all(parent)?
         true
@@ -4610,7 +4692,7 @@ priv fn write_config(path: str, content: str) -> EditResult needs { std.sys.Fs, 
     let fd_opt: Option<std.os.Fd> = .None
     let temp_path = ""
     while attempt < 1000 {
-        let candidate = std.path.join(parent, ".raft-${pid}-${nonce}-${attempt}")
+        let candidate = raft.host.path_join(parent, ".raft-${pid}-${nonce}-${attempt}")
         let opened: Option<std.os.Fd> = try {
             .Some(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(candidate), .CreateNew, 0o600)?)
         } catch {
@@ -4808,7 +4890,7 @@ priv fn tool_choices() -> str {
     std.text.join(names, ", ")
 }
 
-pub fn mcp_command(out: raft.output.Output, args: raft.cli.McpArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { raft.core.RaftError } {
+pub fn mcp_command(out: raft.output.Output, args: raft.cli.McpArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { raft.core.RaftError } {
     let tools_raw = args.tools.clone()
     let exclude_raw = args.exclude_tools.clone()
     let chosen_tools: Vec<str> = match tools_raw {
@@ -5369,11 +5451,21 @@ test "mcp harness paths and entries" {
         std.sys.Env.Test.unset("XDG_CONFIG_HOME")
         std.sys.Env.Test.unset("CLAUDE_CONFIG_DIR")
         std.sys.Env.Test.unset("CODEX_HOME")
+        let expected_claude_desktop = if std.os.target() is .MacOs {
+            "/home/tester/Library/Application Support/Claude/claude_desktop_config.json"
+        } else {
+            "/home/tester/.config/Claude/claude_desktop_config.json"
+        }
+        let expected_vscode = if std.os.target() is .MacOs {
+            "/home/tester/Library/Application Support/Code/User/mcp.json"
+        } else {
+            "/home/tester/.config/Code/User/mcp.json"
+        }
         assert (harness_path("claude-code") ?? "") == "/home/tester/.claude.json"
-        assert (harness_path("claude-desktop") ?? "") == "/home/tester/.config/Claude/claude_desktop_config.json"
+        assert (harness_path("claude-desktop") ?? "") == expected_claude_desktop
         assert (harness_path("codex") ?? "") == "/home/tester/.codex/config.toml"
         assert (harness_path("cursor") ?? "") == "/home/tester/.cursor/mcp.json"
-        assert (harness_path("vscode") ?? "") == "/home/tester/.config/Code/User/mcp.json"
+        assert (harness_path("vscode") ?? "") == expected_vscode
         assert (harness_path("windsurf") ?? "") == "/home/tester/.codeium/mcp_config.json"
         assert (harness_path("gemini") ?? "") == "/home/tester/.gemini/settings.json"
         assert (harness_path("antigravity") ?? "") == "/home/tester/.gemini/antigravity-cli/mcp_config.json"
@@ -5387,7 +5479,12 @@ test "mcp harness paths and entries" {
         assert (harness_path("claude-code") ?? "") == "/claude/.claude.json"
         assert (harness_path("codex") ?? "") == "/codex/config.toml"
         assert (harness_path("opencode") ?? "") == "/xdg/opencode/opencode.json"
-        assert (harness_path("claude-desktop") ?? "") == "/xdg/Claude/claude_desktop_config.json"
+        let expected_claude_xdg = if std.os.target() is .MacOs {
+            "/home/tester/Library/Application Support/Claude/claude_desktop_config.json"
+        } else {
+            "/xdg/Claude/claude_desktop_config.json"
+        }
+        assert (harness_path("claude-desktop") ?? "") == expected_claude_xdg
         assert harness_root("codex") == "mcp_servers"
         assert harness_root("vscode") == "servers"
         assert harness_root("opencode") == "mcp"
@@ -6262,7 +6359,7 @@ test "mcp task resource and completion shapes" {
 }
 
 test "mcp command validation" {
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let out = raft.output.Output { json: false }
         let json_out = raft.output.Output { json: true }
         let serve_json = try {
