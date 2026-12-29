@@ -815,7 +815,7 @@ test "version comparison is numeric" {
     assert raft.core.parse_version("0.10.0")? > raft.core.parse_version("0.9.12")?
     assert raft.core.parse_version("v1.2.3")? == raft.core.parse_version("1.2.3")?
     assert raft.core.parse_version("0.14.0")? <= raft.core.parse_version("0.14.0")?
-    assert update_message("0.15.0") == "raft 0.15.0 is available (you have 0.14.0). Run: raft self-update"
+    assert update_message("0.16.0") == "raft 0.16.0 is available (you have 0.15.0). Run: raft self-update"
 }
 
 test "hex digest validation" {
@@ -1240,7 +1240,7 @@ test "passive notice against local server" {
         let cache = std.path.join(dir.path(), "cache")
         std.sys.Env.Test.set("XDG_CACHE_HOME", cache)
         let out = raft.output.Output { json: false }
-        let expected = "raft 99.0.0 is available (you have 0.14.0). Run: raft self-update\n"
+        let expected = "raft 99.0.0 is available (you have 0.15.0). Run: raft self-update\n"
         let first = update_check_api(out, .Locations, api)
         notice(move first)
         assert std.sys.Stdio.Capture.stderr_text()? == expected
@@ -1346,21 +1346,21 @@ test "self update check and version guards" {
         write_fixture_file(root, "api/latest", release_json(base, "99.0.0", ""))?
         let newer = self_update_from(out, raft.cli.SelfUpdateArgs { check: true, version: .None }, api, "/nonexistent")?
         assert newer == raft.core.UPDATE_AVAILABLE
-        assert std.sys.Stdio.Capture.stdout_text()? == "raft 99.0.0 is available (you have 0.14.0). Run: raft self-update\n"
+        assert std.sys.Stdio.Capture.stdout_text()? == "raft 99.0.0 is available (you have 0.15.0). Run: raft self-update\n"
         assert std.sys.Fs.exists(std.path.join(dir.path(), "cache/raft/update.json"))?
         std.sys.Stdio.Capture.clear_stdout()
-        write_fixture_file(root, "api/latest", release_json(base, "0.14.0", ""))?
+        write_fixture_file(root, "api/latest", release_json(base, "0.15.0", ""))?
         let current = self_update_from(out, raft.cli.SelfUpdateArgs { check: true, version: .None }, api, "/nonexistent")?
         assert current == 0
-        assert std.sys.Stdio.Capture.stdout_text()? == "raft 0.14.0 is up to date (latest release: 0.14.0)\n"
+        assert std.sys.Stdio.Capture.stdout_text()? == "raft 0.15.0 is up to date (latest release: 0.15.0)\n"
         std.sys.Stdio.Capture.clear_stdout()
-        let same = self_update_from(out, raft.cli.SelfUpdateArgs { check: false, version: .Some("0.14.0") }, "http://127.0.0.1:9/api", "/nonexistent")?
+        let same = self_update_from(out, raft.cli.SelfUpdateArgs { check: false, version: .Some("0.15.0") }, "http://127.0.0.1:9/api", "/nonexistent")?
         assert same == 0
-        assert std.sys.Stdio.Capture.stdout_text()? == "raft 0.14.0 is already installed\n"
+        assert std.sys.Stdio.Capture.stdout_text()? == "raft 0.15.0 is already installed\n"
         std.sys.Stdio.Capture.clear_stdout()
-        let same_v = self_update_from(out, raft.cli.SelfUpdateArgs { check: false, version: .Some("v0.14.0") }, "http://127.0.0.1:9/api", "/nonexistent")?
+        let same_v = self_update_from(out, raft.cli.SelfUpdateArgs { check: false, version: .Some("v0.15.0") }, "http://127.0.0.1:9/api", "/nonexistent")?
         assert same_v == 0
-        assert std.sys.Stdio.Capture.stdout_text()? == "raft 0.14.0 is already installed\n"
+        assert std.sys.Stdio.Capture.stdout_text()? == "raft 0.15.0 is already installed\n"
         let checkout = std.path.join(dir.path(), "checkout")
         std.sys.Fs.make_dir_all(std.path.join(checkout, ".git"))?
         std.sys.Fs.write(std.path.join(checkout, "raft"), std.bytes.of_str(""))?
@@ -1398,7 +1398,7 @@ test "self update npm channel" {
         make_executable(exe)?
         std.sys.Fs.write(std.path.join(pkg, "bin/raft.js"), std.bytes.of_str(fake_raft_script()))?
         make_executable(std.path.join(pkg, "bin/raft.js"))?
-        std.sys.Fs.write(std.path.join(pkg, "version"), std.bytes.of_str("0.14.0\n"))?
+        std.sys.Fs.write(std.path.join(pkg, "version"), std.bytes.of_str("0.15.0\n"))?
         std.sys.Fs.symlink("../lib/node_modules/@microck/raft/bin/raft.js", std.path.join(prefix, "bin/raft"))?
         let fakebin = std.path.join(dir.path(), "fakebin")
         std.sys.Fs.make_dir_all(fakebin)?
@@ -1412,24 +1412,24 @@ test "self update npm channel" {
         let code = self_update_from(out, raft.cli.SelfUpdateArgs { check: false, version: .None }, api, exe)?
         assert code == 0
         let stdout = std.sys.Stdio.Capture.stdout_text()?
-        assert stdout == "raft 0.14.0 -> 99.0.0\nRelease notes: ${base}/releases/tag/v99.0.0\nHosts were not changed. Run `raft doctor`: if a host's worker differs from this CLI, redeploy that host from release v99.0.0. `raft host add` now imports v99.0.0 images by default.\n"
+        assert stdout == "raft 0.15.0 -> 99.0.0\nRelease notes: ${base}/releases/tag/v99.0.0\nHosts were not changed. Run `raft doctor`: if a host's worker differs from this CLI, redeploy that host from release v99.0.0. `raft host add` now imports v99.0.0 images by default.\n"
         let stderr = std.sys.Stdio.Capture.stderr_text()?
         assert stderr.contains("npm installing 99.0.0 into $prefix")
         assert stderr.contains("npm stderr line")
         assert std.sys.Fs.read_text(std.path.join(pkg, "version"))? == "99.0.0\n"
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
-        write_fixture_file(root, "api/latest", release_json(base, "0.14.0", ""))?
+        write_fixture_file(root, "api/latest", release_json(base, "0.15.0", ""))?
         let up_to_date = self_update_from(out, raft.cli.SelfUpdateArgs { check: false, version: .None }, api, exe)?
         assert up_to_date == 0
-        assert std.sys.Stdio.Capture.stdout_text()? == "raft 0.14.0 is up to date (latest release: 0.14.0)\n"
+        assert std.sys.Stdio.Capture.stdout_text()? == "raft 0.15.0 is up to date (latest release: 0.15.0)\n"
         assert std.sys.Stdio.Capture.stderr_text()? == ""
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         write_fixture_file(root, "api/tags/v0.13.0", release_json(base, "0.13.0", ""))?
         let rollback = self_update_from(out, raft.cli.SelfUpdateArgs { check: false, version: .Some("0.13.0") }, api, exe)?
         assert rollback == 0
-        assert std.sys.Stdio.Capture.stdout_text()?.starts_with("raft 0.14.0 -> 0.13.0\n")
+        assert std.sys.Stdio.Capture.stdout_text()?.starts_with("raft 0.15.0 -> 0.13.0\n")
         assert std.sys.Fs.read_text(std.path.join(pkg, "version"))? == "0.13.0\n"
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
@@ -1472,7 +1472,7 @@ test "self update binary channel" {
         let exe = std.path.join(bin, "raft")
         std.sys.Fs.write(exe, std.bytes.of_str(fake_raft_script()))?
         make_executable(exe)?
-        std.sys.Fs.write(std.path.join(bin, "version"), std.bytes.of_str("0.14.0\n"))?
+        std.sys.Fs.write(std.path.join(bin, "version"), std.bytes.of_str("0.15.0\n"))?
         let tmp = std.path.join(dir.path(), "tmp")
         std.sys.Fs.make_dir_all(tmp)?
         std.sys.Env.Test.set("TMPDIR", tmp)
@@ -1491,7 +1491,7 @@ test "self update binary channel" {
         let code = self_update_from(out, raft.cli.SelfUpdateArgs { check: false, version: .None }, api, exe)?
         assert code == 0
         let stdout = std.sys.Stdio.Capture.stdout_text()?
-        assert stdout == "raft 0.14.0 -> 99.0.0\nRelease notes: ${base}/releases/tag/v99.0.0\nHosts were not changed. Run `raft doctor`: if a host's worker differs from this CLI, redeploy that host from release v99.0.0. `raft host add` now imports v99.0.0 images by default.\n"
+        assert stdout == "raft 0.15.0 -> 99.0.0\nRelease notes: ${base}/releases/tag/v99.0.0\nHosts were not changed. Run `raft doctor`: if a host's worker differs from this CLI, redeploy that host from release v99.0.0. `raft host add` now imports v99.0.0 images by default.\n"
         let stderr = std.sys.Stdio.Capture.stderr_text()?
         assert stderr.contains("Verified $asset_name against the release SHA256SUMS")
         assert std.sys.Fs.read_text(exe)? == asset_script
@@ -1501,7 +1501,7 @@ test "self update binary channel" {
         // A checksum mismatch refuses and leaves the executable intact.
         std.sys.Fs.write(exe, std.bytes.of_str(fake_raft_script()))?
         make_executable(exe)?
-        std.sys.Fs.write(std.path.join(bin, "version"), std.bytes.of_str("0.14.0\n"))?
+        std.sys.Fs.write(std.path.join(bin, "version"), std.bytes.of_str("0.15.0\n"))?
         write_fixture_file(root, "assets/v99.0.0/SHA256SUMS", "0000000000000000000000000000000000000000000000000000000000000000  $asset_name\n")?
         let mismatch: u8 = try {
             let _ = self_update_from(out, raft.cli.SelfUpdateArgs { check: false, version: .None }, api, exe)?
@@ -1512,7 +1512,7 @@ test "self update binary channel" {
         }
         assert mismatch == 1
         assert std.sys.Fs.read_text(exe)? == fake_raft_script()
-        assert std.sys.Fs.read_text(std.path.join(bin, "version"))? == "0.14.0\n"
+        assert std.sys.Fs.read_text(std.path.join(bin, "version"))? == "0.15.0\n"
         assert std.sys.Fs.list(tmp)?.len() == 0
         // A release without the platform asset refuses.
         write_fixture_file(root, "api/latest", release_json(base, "99.0.0", ""))?
@@ -1524,9 +1524,9 @@ test "self update binary channel" {
             raft.core.RaftError.Usage { .. } => 2,
         }
         assert missing_asset == 1
-        assert std.sys.Fs.read_text(std.path.join(bin, "version"))? == "0.14.0\n"
+        assert std.sys.Fs.read_text(std.path.join(bin, "version"))? == "0.15.0\n"
         // Up-to-date and explicit downgrade.
-        write_fixture_file(root, "api/latest", release_json(base, "0.14.0", ""))?
+        write_fixture_file(root, "api/latest", release_json(base, "0.15.0", ""))?
         let up_to_date = self_update_from(out, raft.cli.SelfUpdateArgs { check: false, version: .None }, api, exe)?
         assert up_to_date == 0
         assert std.sys.Stdio.Capture.stdout_text()?.contains("up to date")
@@ -1541,7 +1541,7 @@ test "self update binary channel" {
         write_fixture_file(root, "assets/v0.13.0/SHA256SUMS", "$old_digest  $asset_name\n")?
         let rollback = self_update_from(out, raft.cli.SelfUpdateArgs { check: false, version: .Some("0.13.0") }, api, exe)?
         assert rollback == 0
-        assert std.sys.Stdio.Capture.stdout_text()?.starts_with("raft 0.14.0 -> 0.13.0\n")
+        assert std.sys.Stdio.Capture.stdout_text()?.starts_with("raft 0.15.0 -> 0.13.0\n")
         assert std.sys.Fs.read_text(exe)? == old_script
         assert std.sys.Fs.list(tmp)?.len() == 0
     }
@@ -1565,7 +1565,7 @@ test "update cache freshness parsing" {
         std.sys.Env.Test.set("XDG_CACHE_HOME", cache_dir)
         std.sys.Fs.make_dir_all(std.path.join(cache_dir, "raft"))?
         let out = raft.output.Output { json: false }
-        let expected = "raft 99.0.0 is available (you have 0.14.0). Run: raft self-update\n"
+        let expected = "raft 99.0.0 is available (you have 0.15.0). Run: raft self-update\n"
         // Integer and float timestamps at the current instant are fresh.
         std.sys.Fs.write(cache_file, std.bytes.of_str("{\"checkedAt\": 0}"))?
         let int_fresh = update_check_api(out, .Locations, api)

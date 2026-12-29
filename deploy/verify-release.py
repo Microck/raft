@@ -65,13 +65,29 @@ def platform_asset():
     return f"raft-{system}-{machine}"
 
 
-def stage_package(stage, asset_name, cli):
+ASSET_NAME = re.compile(r"^raft-(?:linux|darwin)-(?:x64|arm64)$")
+
+
+def bundled_binaries(asset_name, cli):
+    """Include the host CLI and any architecture binaries staged for release."""
+    binaries = {asset_name: cli}
+    for directory in (ROOT / "cli-assets", ROOT / "dist"):
+        if not directory.is_dir():
+            continue
+        for path in sorted(directory.iterdir()):
+            if path.is_file() and ASSET_NAME.fullmatch(path.name) and path.name not in binaries:
+                binaries[path.name] = path
+    return binaries
+
+
+def stage_package(stage, binaries):
     stage.mkdir(parents=True)
     shutil.copy2(ROOT / "package.json", stage / "package.json")
     (stage / "bin").mkdir()
     shutil.copy2(ROOT / "bin/raft.js", stage / "bin/raft.js")
-    shutil.copy2(cli, stage / "bin" / asset_name)
-    (stage / "bin" / asset_name).chmod(0o755)
+    for name, source in binaries.items():
+        shutil.copy2(source, stage / "bin" / name)
+        (stage / "bin" / name).chmod(0o755)
     for name in ["LICENSE", "README.md"]:
         shutil.copy2(ROOT / name, stage / name)
     for directory in ["deploy", "docs", "images/incus"]:
@@ -82,7 +98,8 @@ def stage_package(stage, asset_name, cli):
     shutil.copy2(ROOT / ".github/assets/raft-logo.png", stage / ".github/assets/raft-logo.png")
 
 
-def inspect_tarball(tarball, cli, asset_name, version):
+def inspect_tarball(tarball, binaries, version):
+    expected_binaries = {f"package/bin/{name}": path for name, path in binaries.items()}
     with tarfile.open(tarball) as archive:
         names = set()
         for member in archive.getmembers():
@@ -98,9 +115,11 @@ def inspect_tarball(tarball, cli, asset_name, version):
             ):
                 raise ValueError("Python CLI module in release: " + member.name)
             content = archive.extractfile(member).read()
-            if member.name == f"package/bin/{asset_name}":
-                if content != cli.read_bytes():
-                    raise ValueError("npm binary differs from built CLI")
+            if member.name in expected_binaries:
+                if content != expected_binaries[member.name].read_bytes():
+                    raise ValueError("npm binary differs from built CLI: " + member.name)
+            elif member.name.startswith("package/bin/raft-"):
+                raise ValueError("Unexpected npm binary: " + member.name)
             elif path.suffix not in BINARY_SUFFIXES:
                 match = PRIVATE_TEXT.search(content.decode("utf-8", errors="replace"))
                 if match:
@@ -113,7 +132,7 @@ def inspect_tarball(tarball, cli, asset_name, version):
     required = {
         "package/package.json",
         "package/bin/raft.js",
-        f"package/bin/{asset_name}",
+        *expected_binaries,
         "package/LICENSE",
         "package/README.md",
         "package/deploy/deploy.py",
@@ -179,9 +198,12 @@ def main():
     if cli.resolve() != asset_path.resolve():
         shutil.copy2(cli, asset_path)
     asset_path.chmod(0o755)
+    binaries = bundled_binaries(asset_name, cli)
+    for stale in dist.glob("microck-raft-*.tgz"):
+        stale.unlink()
     with tempfile.TemporaryDirectory(prefix="raft-release-") as work:
         stage = Path(work) / "package"
-        stage_package(stage, asset_name, cli)
+        stage_package(stage, binaries)
         packed = json.loads(
             subprocess.check_output(
                 ["npm", "pack", "--json", "--ignore-scripts", "--pack-destination", str(dist)],
@@ -190,7 +212,7 @@ def main():
             )
         )[0]
         tarball = dist / packed["filename"]
-        inspect_tarball(tarball, cli, asset_name, version)
+        inspect_tarball(tarball, binaries, version)
         checksums = write_checksums(dist, [asset_name, tarball.name])
         verify_checksums(dist, checksums)
         with tempfile.TemporaryDirectory(prefix="raft-npm-") as prefix:
@@ -201,7 +223,7 @@ def main():
                 capture_output=True,
             )
             verify_cli(Path(prefix) / "bin/raft", prefix, version)
-    print(f"Release binary, npm archive and isolated installation passed ({version}, {asset_name})")
+    print(f"Release binary, npm archive and isolated installation passed ({version}, {', '.join(sorted(binaries))})")
 
 
 if __name__ == "__main__":

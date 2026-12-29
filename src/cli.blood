@@ -1597,7 +1597,7 @@ priv fn spec_for(path: str) -> Spec {
     } else if path == "host add" {
         actions.push(pos("location"))
         actions.push(required_value("--ssh", "ssh"))
-        actions.push(ActionSpec { option_strings: ["--image-release"], dest: "image_release", default: JVal.Str { value: "v0.14.0" }, group: 1 })
+        actions.push(ActionSpec { option_strings: ["--image-release"], dest: "image_release", default: JVal.Str { value: "v0.15.0" }, group: 1 })
         actions.push(value_group("--image-archive", "image_archive", 1))
         actions.push(flag_group("--build", "build", 1))
         actions.push(flag("--dry-run", "dry_run"))
@@ -3237,7 +3237,7 @@ test "help and completions text" {
     assert help_text("config set").contains("usage: raft config set")
     assert usage_text("new").starts_with("usage: raft new")
     assert usage_text("new").ends_with("\n")
-    assert version_text() == "0.14.0"
+    assert version_text() == "0.15.0"
     assert completions(.Bash).contains("_raft_complete") && completions(.Bash).ends_with("\n")
     assert completions(.Zsh).starts_with("#compdef raft")
     assert completions(.Fish).contains("__raft_complete")
@@ -3281,7 +3281,7 @@ test "parse namespaces and defaults" {
     let mcp2 = parse(["mcp", "install", "claude-code", "--location", "lab"])?
     assert ns_str(mcp2.ns, "location") == "lab"
     let host = parse(["host", "add", "lab", "--ssh", "x"])?
-    assert ns_str(host.ns, "image_release") == "v0.14.0"
+    assert ns_str(host.ns, "image_release") == "v0.15.0"
     assert !ns_bool(host.ns, "build")
     let vm = parse(["new", "--vm"])?
     assert ns_has(vm.ns, "vm") && ns_bool(vm.ns, "vm")

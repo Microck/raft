@@ -251,6 +251,11 @@ jobs:
           export PATH="$HOME/.blood/bin:$PATH"
           blood --version
           blood build --release -o dist/raft
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: raft-cli-*
+          merge-multiple: true
+          path: cli-assets
       - name: Verify release version and build CLI packages
         shell: bash
         run: |
@@ -268,11 +273,6 @@ jobs:
           pattern: raft-dev-*
           merge-multiple: true
           path: release-assets
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          pattern: raft-cli-*
-          merge-multiple: true
-          path: cli-assets
       - name: Verify assets and prepare release notes
         shell: bash
         run: |
