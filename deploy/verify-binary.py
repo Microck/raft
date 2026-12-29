@@ -19,6 +19,7 @@ X86_V3_MNEMONIC = re.compile(
     r"\s*(v(?!err\b|erw\b)[a-z0-9]+|andn|bextr|blsi|blsmsk|blsr|bzhi|"
     r"mulx|pdep|pext|rorx|sarx|shlx|shrx|lzcnt|movbe|fma[a-z0-9]*)\b"
 )
+INSTRUCTION = re.compile(r"^\s*[0-9a-f]+:\s+[0-9a-f]{2}", re.MULTILINE)
 ARM64_DOTPROD_MNEMONIC = re.compile(r"^\s*[0-9a-f]+:\s+[0-9a-f]{8}\s+(?:udot|sdot)\b")
 
 
@@ -44,6 +45,29 @@ def infer_target(path):
     return f"{system}-{machine}"
 
 
+def require_tool(*names):
+    """Return the first installed tool; a missing tool must fail the check, not skip it."""
+    for name in names:
+        tool = shutil.which(name)
+        if tool:
+            return tool
+    raise ValueError(f"Required inspection tool is missing: {' or '.join(names)}")
+
+
+def inspect(command):
+    try:
+        return subprocess.check_output(command, text=True, stderr=subprocess.PIPE)
+    except subprocess.CalledProcessError as error:
+        raise ValueError(f"{command[0]} failed: {error.stderr.strip()}") from error
+
+
+def disassemble(tool, path):
+    output = inspect([tool, "-d", str(path)])
+    if not INSTRUCTION.search(output):
+        raise ValueError(f"{tool} produced no disassembly for {path}")
+    return output
+
+
 def check_elf(path, expected_machine, label):
     data = path.read_bytes()
     if len(data) < 64 or data[:4] != b"\x7fELF":
@@ -54,25 +78,18 @@ def check_elf(path, expected_machine, label):
     if machine != expected_machine:
         raise ValueError(f"{path} has ELF machine {machine}, expected {expected_machine} ({label})")
 
-    if shutil.which("readelf"):
-        segments = subprocess.check_output(["readelf", "-lW", str(path)], text=True)
-        if re.search(r"^\s*INTERP\b", segments, re.MULTILINE):
-            raise ValueError(f"{path} is dynamically linked (PT_INTERP present); expected static musl")
-        versions = subprocess.check_output(["readelf", "-VW", str(path)], text=True)
-        glibc = sorted(set(re.findall(r"GLIBC_[0-9.]+", versions)))
-        if glibc:
-            raise ValueError(f"{path} references GLIBC versions {glibc}; expected static musl")
+    readelf = require_tool("readelf")
+    segments = inspect([readelf, "-lW", str(path)])
+    if re.search(r"^\s*INTERP\b", segments, re.MULTILINE):
+        raise ValueError(f"{path} is dynamically linked (PT_INTERP present); expected static musl")
+    versions = inspect([readelf, "-VW", str(path)])
+    glibc = sorted(set(re.findall(r"GLIBC_[0-9.]+", versions)))
+    if glibc:
+        raise ValueError(f"{path} references GLIBC versions {glibc}; expected static musl")
 
 
 def check_x86_isa(path):
-    tool = shutil.which("objdump") or shutil.which("llvm-objdump")
-    if not tool:
-        return
-    args = [tool, "-d", str(path)]
-    try:
-        output = subprocess.check_output(args, text=True, stderr=subprocess.DEVNULL)
-    except subprocess.CalledProcessError:
-        return
+    output = disassemble(require_tool("objdump", "llvm-objdump"), path)
     counts = Counter()
     samples = {}
     for line in output.splitlines():
@@ -90,17 +107,9 @@ def check_x86_isa(path):
 
 
 def check_arm64_isa(path):
-    tool = None
-    if platform.machine() in {"aarch64", "arm64"} and shutil.which("objdump"):
-        tool = shutil.which("objdump")
-    elif shutil.which("aarch64-linux-gnu-objdump"):
-        tool = shutil.which("aarch64-linux-gnu-objdump")
-    if not tool:
-        return
-    try:
-        output = subprocess.check_output([tool, "-d", str(path)], text=True, stderr=subprocess.DEVNULL)
-    except subprocess.CalledProcessError:
-        return
+    native = platform.machine() in {"aarch64", "arm64"}
+    tool = require_tool("objdump" if native else "aarch64-linux-gnu-objdump")
+    output = disassemble(tool, path)
     hits = [line.strip() for line in output.splitlines() if ARM64_DOTPROD_MNEMONIC.match(line)]
     if hits:
         raise ValueError(f"{path} contains {len(hits)} Armv8.2 dotprod instructions (e.g. {hits[0]})")
@@ -113,13 +122,17 @@ def check_macho_arm64(path):
     cputype = struct.unpack_from("<I", data, 4)[0]
     if cputype != 0x0100000C:
         raise ValueError(f"{path} has Mach-O cputype {hex(cputype)}, expected ARM64 (0x0100000c)")
-    otool = shutil.which("otool")
-    if otool:
-        libs = run([otool, "-L", str(path)])
-        for line in libs.splitlines()[1:]:
-            dep = line.strip().split(" ", 1)[0]
-            if dep.startswith("/opt/homebrew/") or dep.startswith("/usr/local/"):
-                raise ValueError(f"{path} links non-system dynamic library: {dep}")
+    # Read the load commands here so the Linux release job can check the Mac binary too.
+    dylib_commands = {0xC, 0x80000018, 0x8000001F}  # LC_LOAD_DYLIB, weak, re-export
+    offset = 32
+    for _ in range(struct.unpack_from("<I", data, 16)[0]):
+        command, size = struct.unpack_from("<II", data, offset)
+        if command in dylib_commands:
+            start = offset + struct.unpack_from("<I", data, offset + 8)[0]
+            library = data[start : offset + size].split(b"\0", 1)[0].decode()
+            if not library.startswith(("/usr/lib/", "/System/Library/")):
+                raise ValueError(f"{path} links non-system dynamic library: {library}")
+        offset += size
 
 
 def check_pe_x64(path):

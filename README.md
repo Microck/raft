@@ -32,7 +32,7 @@ https://github.com/user-attachments/assets/ad6b0e67-1e33-4e36-a51b-401f29901eae
 follow the [setup guide](docs/operations.mdx) to install the CLI, configure SSH,
 set up Incus and download or build an image.
 
-install the CLI on Linux or macOS:
+install the CLI on Linux, macOS or Windows:
 
 ```sh
 npm install -g @microck/raft
@@ -43,7 +43,7 @@ raft --version
 | --- | --- |
 | host | dedicated ARM64 or AMD64 Ubuntu host, 2 CPUs, 8 GiB RAM, 80 GiB free disk, plus the pool size if you enable own box disks |
 | host access | SSH and passwordless sudo |
-| controller | Linux or macOS, SSH and SCP; npm or a native release binary for installation |
+| controller | Linux, macOS on Apple silicon or Windows x64, SSH and SCP; npm or a native release binary for installation |
 
 then onboard a dedicated Ubuntu host over key-based SSH. `raft host add` checks
 the host, shows its plan, provisions Incus, imports a verified image and runs a

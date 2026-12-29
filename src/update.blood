@@ -165,6 +165,18 @@ pub fn is_hex64(text: str) -> bool {
     true
 }
 
+/// SHA-256 digest from tool output. certutil prints the path first, so its digest must fill a line.
+pub fn digest_from_output(text: str, whole_line: bool) -> Option<str> {
+    for line in text.split("\n") {
+        let tokens = line.split_whitespace()
+        if whole_line && tokens.len() != 1 { continue }
+        for token in tokens {
+            if is_hex64(token) { return .Some(std.text.lower(token)) }
+        }
+    }
+    .None
+}
+
 pub fn sha256_file(path: str) -> str needs { std.sys.Process } fails { raft.core.RaftError } {
     let candidates: Vec<Vec<str>> = [
         ["sha256sum", path.clone()],
@@ -178,10 +190,8 @@ pub fn sha256_file(path: str) -> str needs { std.sys.Process } fails { raft.core
             std.sys.IoError { .. } => continue,
         }
         if result.code != 0 { continue }
-        for token in result.stdout_text().split_whitespace() {
-            if is_hex64(token) {
-                return std.text.lower(token)
-            }
+        if digest_from_output(result.stdout_text(), argv[0] == "certutil") is .Some(digest) {
+            return digest
         }
     }
     fail .Operation { message: "No SHA-256 tool found (sha256sum, shasum or certutil)" }
@@ -285,26 +295,26 @@ pub fn current_executable() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Proc
     argv0
 }
 
+/// Windows path with forward slashes and no verbatim prefix.
 priv fn normalize_slash_path(path: str) -> str {
-    let out = ""
-    for i in 0..path.len() {
-        let b = path.byte(i)
-        if b == 92u8 {
-            out.push("/")
-        } else {
-            out.push(path[i..i + 1])
-        }
-    }
-    if out.starts_with("//?/") {
+    let out = path.replace("\\", "/")
+    if out.starts_with("//?/UNC/") {
+        "//${out[8..out.len()]}"
+    } else if out.starts_with("//?/") {
         out[4..out.len()].clone()
     } else {
         out
     }
 }
 
+/// Normalize only on Windows: a backslash is an ordinary filename character on POSIX.
+priv fn host_slash_path(path: str) -> str {
+    if std.os.target() is .Windows { normalize_slash_path(path) } else { path.clone() }
+}
+
 priv fn path_under_dir(exe: str, dir: str) -> bool {
-    let exe_n = normalize_slash_path(exe)
-    let dir_n = normalize_slash_path(dir)
+    let exe_n = host_slash_path(exe)
+    let dir_n = host_slash_path(dir)
     if std.os.target() is .Windows {
         let exe_l = std.text.lower(exe_n)
         let dir_l = std.text.lower(dir_n)
@@ -358,7 +368,7 @@ pub fn install_channel(executable: str) -> (str, str) needs { std.sys.Fs } fails
     if uv_tool_root(exe) is .Some(root) {
         fail .Operation { message: "raft runs from a uv tool install at $root; uv wheels are no longer published. Reinstall with npm (`npm install -g @microck/raft`) or the release binary from https://github.com/Microck/raft/releases" }
     }
-    let pkg_norm = normalize_slash_path(package)
+    let pkg_norm = host_slash_path(package)
     if pkg_norm.contains("/node_modules/") || pkg_norm.ends_with("/node_modules") {
         fail .Operation { message: "self-update manages npm global installs and native release binaries; $exe is neither. Reinstall with the tool you used, from a release verified against its SHA256SUMS: https://github.com/Microck/raft/releases" }
     }
@@ -399,8 +409,7 @@ priv fn uv_tool_root(exe: str) -> Option<str> needs { std.sys.Fs } {
     .None
 }
 
-priv fn strip_suffix_root(package: str, suffix: str) -> Option<str> {
-    let norm = normalize_slash_path(package)
+priv fn strip_suffix_root(norm: str, suffix: str) -> Option<str> {
     let cmp = if std.os.target() is .Windows { std.text.lower(norm) } else { norm.clone() }
     if cmp == suffix {
         return .Some("/")
@@ -415,17 +424,19 @@ priv fn strip_suffix_root(package: str, suffix: str) -> Option<str> {
 }
 
 priv fn npm_root_of(package: str) -> Option<str> {
-    if strip_suffix_root(package, "/lib/node_modules/@microck/raft") is .Some(root) {
+    let norm = host_slash_path(package)
+    if strip_suffix_root(norm, "/lib/node_modules/@microck/raft") is .Some(root) {
         return .Some(root)
     }
-    strip_suffix_root(package, "/lib/node_modules/@microck/raft/bin")
+    strip_suffix_root(norm, "/lib/node_modules/@microck/raft/bin")
 }
 
 priv fn win_npm_root_of(package: str) -> Option<str> {
-    if strip_suffix_root(package, "/node_modules/@microck/raft") is .Some(root) {
+    let norm = normalize_slash_path(package)
+    if strip_suffix_root(norm, "/node_modules/@microck/raft") is .Some(root) {
         return .Some(root)
     }
-    strip_suffix_root(package, "/node_modules/@microck/raft/bin")
+    strip_suffix_root(norm, "/node_modules/@microck/raft/bin")
 }
 
 priv fn exists_opt(path: str) -> bool needs { std.sys.Fs } {
@@ -860,9 +871,22 @@ test "windows npm path classification helpers" {
     assert win_npm_root_of("C:\\Users\\me\\AppData\\Roaming\\npm\\node_modules\\@microck\\raft\\bin") == .Some("C:/Users/me/AppData/Roaming/npm")
     assert win_npm_root_of("C:\\Users\\me\\AppData\\Roaming\\npm\\node_modules\\@microck\\raft") == .Some("C:/Users/me/AppData/Roaming/npm")
     assert win_npm_root_of("C:\\Tools") == .None
+    assert win_npm_root_of("\\\\?\\UNC\\server\\share\\npm\\node_modules\\@microck\\raft") == .Some("//server/share/npm")
+    assert win_npm_root_of("C:\\Users\\José\\npm\\node_modules\\@microck\\raft") == .Some("C:/Users/José/npm")
+    if !(std.os.target() is .Windows) {
+        assert npm_root_of("/tmp/a\\b/lib/node_modules/@microck/raft") == .Some("/tmp/a\\b")
+    }
     assert raft.host.is_windows_script("C:\\Program Files\\nodejs\\npm.cmd")
     assert raft.host.is_windows_script("C:\\Users\\me\\raft.CMD")
     assert !raft.host.is_windows_script("C:\\Tools\\raft.exe")
+}
+
+test "certutil digest is read from its own line" {
+    let in_path = std.text.repeat("a", 64)
+    let digest = std.text.repeat("b", 64)
+    let output = "SHA256 hash of C:\\x\\$in_path image.tar.gz:\r\n$digest\r\nCertUtil: -hashfile command completed successfully.\r\n"
+    assert digest_from_output(output, true) == .Some(digest.clone())
+    assert digest_from_output("$digest  image.tar.gz\n", false) == .Some(digest)
 }
 
 test "parse release metadata" {

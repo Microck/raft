@@ -28,8 +28,8 @@ adding CLI commands.
 
 Operational gaps include automatic snapshots, shared templates, snapshot file
 browsing, retained command history, process inspection and telemetry export.
-Smaller CLI gaps include reverse tunnels, shell completions, uniform JSON errors,
-friendly names and Windows controller support.
+Smaller CLI gaps include reverse tunnels, shell completions, uniform JSON errors
+and friendly names.
 
 VM kernel isolation and nested KVM require a different runtime mode. Raft's
 current container boundary cannot provide them through a flag. Browser-only
@@ -98,7 +98,7 @@ Tests verify Raft behavior, not hosted Boat infrastructure. See [verification](.
 | Process inspection command | ✅ | ❌ | Raft can execute guest tools such as ps, but has no first-class process/history API or stopped-box process samples |
 | Merge source into existing directories | ✅ | ✅ | Boat push replaces matching files in an existing destination. `sync` replaces matching files with Git filtering and checksum-based incremental transfer; it preserves guest-only files. Recursive upload still requires a new destination |
 | Human-readable names and current/self aliases | ✅ | ❌ | Raft uses exact location-qualified handles and ownership notes; no rename or implicit current-box selection |
-| Windows controllers | ✅ | ❌ | Raft's controller supports Linux and macOS; the Blood v0.0.26 binary has no Windows target. Native ARM64/AMD64 guest support is a separate capability |
+| Windows controllers | ✅ | ✅ | Raft supports Windows x64 controllers, except `raft run`, which needs POSIX signals. Native ARM64/AMD64 guest support is a separate capability |
 | Unresponsive-machine recovery | ✅ | ❌ | Boat recover power-cycles an unresponsive VM. Raft recover imports an archive and is not the equivalent operation |
 
 ## Reference check

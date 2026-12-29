@@ -11,7 +11,7 @@ Public releases must contain only reusable code, examples, and documentation. Ke
 
 Release `main` through the `native images` workflow with a semantic `release_tag`, such as `v0.7.0`. The tag must match the Blood package, CLI and npm versions. Clean upstream Debian bases provide the images.
 
-The workflow builds and inspects the native Blood CLI and npm package, tests the installed executable outside the checkout, and publishes `@microck/raft` using the repository's `NPM_TOKEN` secret with npm provenance. Only then does it create the GitHub release with the native CLI binary, npm tarball and verified image assets. Published versions are immutable; after partial publication, fix the failure and use a new patch version.
+The workflow builds and inspects the native Blood CLI and npm package, tests the installed executable outside the checkout, and publishes `@microck/raft` using the repository's `NPM_TOKEN` secret with npm provenance. Only then does it create the GitHub release with the native CLI binaries, npm tarball and verified image assets. Published versions are immutable; after partial publication, fix the failure and use a new patch version.
 
 ```sh
 gh workflow run images.yml --ref main -f release_tag=v0.7.0

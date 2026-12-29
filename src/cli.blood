@@ -1388,8 +1388,10 @@ pub fn completions(shell: Shell) -> str {
 
 pub const BASH_COMPLETION: str = """
 _raft_complete() {
+  # Slice before changing IFS: Bash 3.2 on macOS joins the slice into one word otherwise.
+  local words=("$${COMP_WORDS[@]:1:COMP_CWORD}")
   local IFS=$$'\\n'
-  COMPREPLY=( $$(raft _complete -- "$${COMP_WORDS[@]:1:COMP_CWORD}") )
+  COMPREPLY=( $$(raft _complete -- "$${words[@]}") )
 }
 complete -F _raft_complete raft
 

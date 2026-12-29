@@ -3476,32 +3476,6 @@ priv fn checked_image(spec: ImageCheck) -> str needs { std.sys.Env, std.sys.Fs, 
     fingerprint.clone()
 }
 
-priv fn sha256_file(path: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
-    let candidates: Vec<Vec<str>> = []
-    let first: Vec<str> = ["sha256sum", path.clone()]
-    candidates.push(first)
-    let second: Vec<str> = ["shasum", "-a", "256", path.clone()]
-    candidates.push(second)
-    let third: Vec<str> = ["certutil", "-hashfile", path.clone(), "SHA256"]
-    candidates.push(third)
-    for argv in candidates {
-        let result = try {
-            run_capture(argv, 0)?
-        } catch {
-            std.sys.IoError { .. } => continue,
-        }
-        if result.code == 0 {
-            for token in result.stdout_text().split_whitespace() {
-                let lower = std.text.lower(token)
-                if is_lower_hex64(lower) {
-                    return lower
-                }
-            }
-        }
-    }
-    fail .Operation { message: "Cannot compute SHA-256 of ${path}" }
-}
-
 priv fn is_release_tag(tag: str) -> bool {
     if !tag.starts_with("v") || tag.len() < 6 { return false }
     let rest = tag[1..].clone()
@@ -3532,7 +3506,7 @@ priv fn import_archive(spec: ImageImport) -> str needs { std.sys.Env, std.sys.Fs
     let archive = spec.archive
     let architecture = spec.architecture
     let image_type = spec.image_type
-    let expected = sha256_file(archive)?
+    let expected = raft.update.sha256_file(archive)?
     let args: Vec<str> = [expected]
     let fingerprint = script_host_stdin_file(host, ARCHIVE_IMAGE.clone(), args, archive)?
     checked_image(ImageCheck { host: host.clone(), fingerprint, architecture: architecture.clone(), image_type: image_type.clone() })?

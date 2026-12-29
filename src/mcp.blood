@@ -3449,7 +3449,8 @@ priv fn poll_active_tasks(server: Server, command: Vec<str>, env: Vec<str>, mut 
     std.Vec.drain_with(move old, drop_active)
 }
 
-priv fn serve_windows(server: Server, command: Vec<str>, env: Vec<str>, secret: Vec<u8>) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+/// Serve with a blocking reader thread, for platforms where stdin cannot be reopened non-blocking.
+priv fn serve_threaded(server: Server, command: Vec<str>, env: Vec<str>, secret: Vec<u8>) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
     let ch: std.sync.Channel<Option<Vec<u8>>> = std.sync.Channel.unbounded()
     let code: u8 = scope {
         let reader = fork {
@@ -3519,8 +3520,15 @@ pub fn serve(out: raft.output.Output, server: Server) -> u8 needs { std.sys.Env,
     let command = current_command()
     let env = child_env()
     let secret = make_secret()
-    if std.os.target() is .Windows {
-        return serve_windows(server, command, env, secret)
+    // Windows has no /dev/stdin. On macOS, opening it duplicates fd 0 and ignores O_NONBLOCK,
+    // so an idle read would block and stall every running tool call.
+    let threaded = match std.os.target() {
+        .Windows => true,
+        .MacOs => true,
+        _ => false,
+    }
+    if threaded {
+        return serve_threaded(server, command, env, secret)
     }
     let fd = try {
         std.sys.Fs.open("/dev/stdin", .ReadNonBlock)?

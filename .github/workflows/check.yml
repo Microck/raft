@@ -114,6 +114,7 @@ jobs:
           blood test --engine native
           BLOOD_CPU=generic blood build --release -o dist/raft
           python3 deploy/verify-binary.py dist/raft --target darwin-arm64
+      # verify-limits and verify-jobs run host code that needs Linux /proc and /dev/shm.
       - name: Verify macOS CLI suites and package
         env:
           RAFT_CLI: ${{ github.workspace }}/dist/raft
@@ -122,10 +123,8 @@ jobs:
           ./dist/raft --version
           python3 deploy/verify-inspection.py --portable
           python3 deploy/verify-inspection.py
-          python3 deploy/verify-limits.py
           python3 deploy/verify-image-tests.py
           python3 deploy/verify-run.py
-          python3 deploy/verify-jobs.py
           python3 deploy/verify-output.py
           python3 deploy/verify-features.py
           python3 deploy/verify-self-update.py

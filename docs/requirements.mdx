@@ -1,6 +1,6 @@
 ---
 title: Check your machines
-description: Choose a Linux or macOS controller and a dedicated Ubuntu host before installing Raft.
+description: Choose a controller and a dedicated Ubuntu host before installing Raft.
 ---
 
 # Check your machines
@@ -9,7 +9,7 @@ You need a controller to run the CLI and a dedicated host to run your boxes. You
 
 ## Prepare your controller
 
-Use Linux or macOS with OpenSSH and npm for the [recommended installation](./operations.mdx), or install a native release binary. Install Git for Git-filtered uploads and rsync for incremental sync. Your controller must reach the host over SSH without password prompts. Windows controllers are not supported by the native Blood binary.
+Use Linux (x64 or arm64), macOS on Apple silicon or Windows x64 with OpenSSH and npm for the [recommended installation](./operations.mdx), or install a native release binary. Install Git for Git-filtered uploads and rsync for incremental sync. Your controller must reach the host over SSH without password prompts. On Windows, use `raft new`, `raft exec` and `raft destroy` in place of `raft run`, which needs a POSIX controller.
 
 Host onboarding needs deployment files from the npm package or a source checkout; set `RAFT_DEPLOY_ROOT` to a checkout that contains `deploy/` when running a standalone binary.
 

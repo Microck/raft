@@ -362,6 +362,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends binutils binutils-aarch64-linux-gnu
           test "$GITHUB_REF" = refs/heads/main
           chmod 755 cli-assets/raft-linux-x64 cli-assets/raft-linux-arm64 cli-assets/raft-darwin-arm64
           for bin in raft-linux-x64 raft-linux-arm64 raft-darwin-arm64 raft-win32-x64.exe; do
