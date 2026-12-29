@@ -43,7 +43,7 @@ def inventory(location):
 
 
 def location_entry(location):
-    config = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "raft/incus.json"
+    config = Path.home() / ".config/raft/incus.json"
     return json.loads(config.read_text())[location]
 
 

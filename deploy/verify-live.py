@@ -33,7 +33,7 @@ def resolve_cli():
 
 CLI = resolve_cli()
 USER_AGENT = "OpenAI File Downloader, XaiImageApiFetch/1.0"
-CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "raft/incus.json"
+CONFIG = Path.home() / ".config/raft/incus.json"
 PROJECT = "raft"
 
 
