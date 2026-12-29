@@ -2575,7 +2575,7 @@ priv fn new_impl_inner(out: raft.output.Output, args: raft.cli.NewArgs, run_id: 
     setup.push(shared_cpus(cpu, "-c"))
     setup.push(READ_NOTE_POLICY.clone())
     setup.push(CHECK_NOTE.clone())
-    setup.push("\n\"$@\" -c user.raft.note=\"$note\"")
+    setup.push("\n\"$@\" -c user.raft.note=\"$$note\"")
     if run_id is .Some(_) {
         setup.push(" -c user.raft.expires=\"$(( $(date +%s) + lifetime ))\"")
     }
@@ -5196,6 +5196,7 @@ test "new out builds create transaction" {
         assert calls.contains("test 1 -le \"$(nproc)\"")
         assert calls.contains("Too little free disk for a box in the shared pool")
         assert calls.contains("user.raft.note=")
+        assert calls.contains("user.raft.note=\"$$note\"")
         assert calls.contains("purpose")
         let stderr = std.sys.Stdio.Capture.stderr_text()?
         assert stderr.contains("lab note: lab note\n")
