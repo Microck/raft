@@ -56,15 +56,8 @@ priv fn stream_mode(mode: StreamMode) -> std.sys.Stream {
     }
 }
 
-/// Run one child process with captured, inherited or merged streams.
-pub fn run(argv: Vec<str>, opts: RunOptions) -> raft.core.RunResult needs { std.sys.Process } fails { std.sys.IoError } {
-    if argv.len() == 0 {
-        return raft.core.RunResult { code: 1 }
-    }
-    let cmd = std.sys.command(argv[0])
-    for i in 1..argv.len() {
-        std.sys.arg(mut cmd, argv[i])
-    }
+/// Run one prepared child command with captured, inherited or merged streams.
+priv fn run_cmd(mut cmd: std.sys.Command, opts: RunOptions) -> raft.core.RunResult needs { std.sys.Process } fails { std.sys.IoError } {
     if opts.timeout_ns > 0 {
         std.sys.timeout(mut cmd, opts.timeout_ns)
     }
@@ -109,6 +102,54 @@ pub fn run(argv: Vec<str>, opts: RunOptions) -> raft.core.RunResult needs { std.
         stderr: err.into_vec(),
         timed_out: exit is .None,
     }
+}
+
+/// Run one child process with captured, inherited or merged streams.
+pub fn run(argv: Vec<str>, opts: RunOptions) -> raft.core.RunResult needs { std.sys.Process } fails { std.sys.IoError } {
+    if argv.len() == 0 {
+        return raft.core.RunResult { code: 1 }
+    }
+    let cmd = std.sys.command(argv[0])
+    for i in 1..argv.len() {
+        std.sys.arg(mut cmd, argv[i])
+    }
+    run_cmd(mut cmd, opts)?
+}
+
+/// True when path names a Windows batch script (.cmd or .bat, ASCII case-insensitive).
+pub fn is_windows_script(path: str) -> bool {
+    let lower = std.text.lower(path)
+    lower.ends_with(".cmd") || lower.ends_with(".bat")
+}
+
+priv fn quote_cmd_arg(arg: str) -> str fails { std.sys.IoError } {
+    if arg.contains("\0") || arg.contains("\r") || arg.contains("\n") || arg.contains("\"") {
+        fail std.sys.io(std.sys.IoKind.Invalid, arg)
+    }
+    "\"${arg}\""
+}
+
+/// Run a native binary directly, or a Windows .cmd/.bat script via COMSPEC /d /s /c.
+pub fn run_command_or_script(argv: Vec<str>, opts: RunOptions) -> raft.core.RunResult needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    if argv.len() == 0 {
+        return raft.core.RunResult { code: 1 }
+    }
+    if std.os.target() is .Windows && is_windows_script(argv[0]) {
+        let comspec = match std.sys.Env.var_non_empty("COMSPEC") {
+            .Some(v) => v,
+            .None => match std.sys.Env.var_non_empty("ComSpec") {
+                .Some(v) => v,
+                .None => "C:\\Windows\\System32\\cmd.exe",
+            },
+        }
+        let parts: Vec<str> = []
+        for item in argv {
+            parts.push(quote_cmd_arg(item)?)
+        }
+        let cmd = std.sys.Command.win_shell(comspec, std.text.join(parts, " "))
+        return run_cmd(mut cmd, opts)?
+    }
+    run(argv, opts)?
 }
 
 /// Run one child process with inherited stdio and return its shell exit status.
@@ -621,6 +662,50 @@ pub fn which(program: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     std.sys.which(program, .BinaryOnly)
 }
 
+/// Locate an executable or Windows script (.cmd/.bat) on PATH.
+pub fn which_any(program: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    std.sys.which(program, .AllowScripts)
+}
+
+/// Host-native path helpers using std.path.host_flavor() (Windows drive/backslash aware).
+pub fn path_join(base: str, child: str) -> str {
+    std.path.join_in(std.path.host_flavor(), base, child)
+}
+
+pub fn path_parent(path: str) -> Option<str> {
+    try {
+        Option.Some(std.path.parent_in(std.path.host_flavor(), path)?)
+    } catch {
+        std.NotFound { .. } => Option.None,
+    }
+}
+
+pub fn path_file_name(path: str) -> Option<str> {
+    try {
+        Option.Some(std.path.file_name_in(std.path.host_flavor(), path)?)
+    } catch {
+        std.NotFound { .. } => Option.None,
+    }
+}
+
+pub fn path_is_abs(path: str) -> bool {
+    std.path.is_abs_in(std.path.host_flavor(), path)
+}
+
+pub fn path_normalize(path: str) -> str {
+    std.path.normalize_in(std.path.host_flavor(), path)
+}
+
+pub fn temp_dir() -> str needs { std.sys.Env } {
+    for name in ["TMPDIR", "TEMP", "TMP"] {
+        match std.sys.Env.var(name) {
+            .Some(v) => if !v.is_empty() { return v },
+            .None => {},
+        }
+    }
+    if std.os.target() is .Windows { "C:\\Windows\\Temp" } else { "/tmp" }
+}
+
 pub fn home_dir() -> str needs { std.sys.Env } {
     match std.sys.Env.var("HOME") {
         .Some(v) => v,
@@ -629,19 +714,19 @@ pub fn home_dir() -> str needs { std.sys.Env } {
 }
 
 pub fn config_path() -> str needs { std.sys.Env } {
-    std.path.join(home_dir(), ".config/raft/incus.json")
+    path_join(path_join(path_join(home_dir(), ".config"), "raft"), "incus.json")
 }
 
 pub fn defaults_config_path() -> str needs { std.sys.Env } {
-    std.path.join(home_dir(), ".config/raft/config.json")
+    path_join(path_join(path_join(home_dir(), ".config"), "raft"), "config.json")
 }
 
 pub fn update_cache_path() -> str needs { std.sys.Env } {
     let xdg = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
     if !xdg.is_empty() {
-        std.path.join(xdg, "raft/update.json")
+        path_join(path_join(xdg, "raft"), "update.json")
     } else {
-        std.path.join(home_dir(), ".cache/raft/update.json")
+        path_join(path_join(path_join(home_dir(), ".cache"), "raft"), "update.json")
     }
 }
 
@@ -705,9 +790,10 @@ test "run stream file sink and read failures" {
             _ => assert false,
         }
         assert std.sys.Fs.read_text(path)? == "payload"
-        let failed = run_to_file(["sh", "-c", "printf payload"], "/dev/full", std.u64.MAX, { => Option.None }, 20_000_000, false)
+        let bad_sink = if std.os.target() is .Linux { "/dev/full" } else { t.path() }
+        let failed = run_to_file(["sh", "-c", "printf payload"], bad_sink, std.u64.MAX, { => Option.None }, 20_000_000, false)
         match failed {
-            .Failed { message } => assert message == "Cannot write /dev/full",
+            .Failed { message } => assert message == "Cannot write ${bad_sink}",
             _ => assert false,
         }
         let read_failed = run_stdin_file(["cat"], t.path(), std.u64.MAX, { => Option.None }, 20_000_000, false)

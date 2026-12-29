@@ -2911,11 +2911,29 @@ priv fn cleanup_backup_dir(path: str) needs { std.sys.Fs } {
     }
 }
 
-priv fn create_private_backup_dir(parent: str) -> str needs { std.sys.Fs } fails { raft.core.RaftError } {
+priv fn enforce_windows_private_acl(path: str) -> () needs { std.sys.Env, std.sys.Process } fails { raft.core.RaftError } {
+    let user = match std.sys.Env.var_non_empty("USERNAME") {
+        .Some(v) => v,
+        .None => match std.sys.Env.var_non_empty("USER") {
+            .Some(v) => v,
+            .None => fail .Operation { message: "Backup storage must support private file permissions" },
+        },
+    }
+    let acl = try {
+        raft.host.run(["icacls", path.clone(), "/inheritance:r", "/grant:r", "${user}:F"], raft.host.RunOptions.capture())?
+    } catch {
+        std.sys.IoError { .. } => fail .Operation { message: "Backup storage must support private file permissions" },
+    }
+    if acl.code != 0 {
+        fail .Operation { message: "Backup storage must support private file permissions" }
+    }
+}
+
+priv fn create_private_backup_dir(parent: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
     let (pid, seed) = std.sys.Fs.temp_seed("backup")
     let attempt: u64 = 0
     while attempt < 1000 {
-        let candidate = std.path.join(parent, ".raft-backup-${pid}-${seed + attempt}")
+        let candidate = raft.host.path_join(parent, ".raft-backup-${pid}-${seed + attempt}")
         let created = try {
             std.sys.Fs.create_dir_mode(candidate, 0o700)?
             true
@@ -2932,7 +2950,23 @@ priv fn create_private_backup_dir(parent: str) -> str needs { std.sys.Fs } fails
                     fail .Operation { message: "Cannot inspect backup archive" }
                 }
             }
-            if !(st.kind is .Dir) || (st.mode & 0o077) != 0 {
+            if !(st.kind is .Dir) {
+                cleanup_backup_dir(candidate)
+                fail .Operation { message: "Backup storage must support private file permissions" }
+            }
+            if std.os.target() is .Windows {
+                let acl_ok = try {
+                    enforce_windows_private_acl(candidate)?
+                    true
+                } catch {
+                    raft.core.RaftError.Operation { .. } => false,
+                    raft.core.RaftError.Usage { .. } => false,
+                }
+                if !acl_ok {
+                    cleanup_backup_dir(candidate)
+                    fail .Operation { message: "Backup storage must support private file permissions" }
+                }
+            } else if (st.mode & 0o077) != 0 {
                 cleanup_backup_dir(candidate)
                 fail .Operation { message: "Backup storage must support private file permissions" }
             }
@@ -2957,10 +2991,10 @@ pub fn backup_out(out: raft.output.Output, args: raft.cli.TransferArgs, location
     if exists {
         fail .Operation { message: "Backup destination already exists; choose a new path" }
     }
-    let parent = std.path.parent(destination) ?? ""
+    let parent = raft.host.path_parent(destination) ?? ""
     let staging = create_private_backup_dir(parent)?
     defer cleanup_backup_dir(staging)
-    let temp = std.path.join(staging, "backup.tar.gz")
+    let temp = raft.host.path_join(staging, "backup.tar.gz")
     let fd = try {
         std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .ReadWriteCreateNew, 0o600)?
     } catch {
@@ -2975,7 +3009,9 @@ pub fn backup_out(out: raft.output.Output, args: raft.cli.TransferArgs, location
         }
     }
     std.sys.Fs.close_quiet(move fd)
-    if (stat.mode & 0o077) != 0 {
+    if std.os.target() is .Windows {
+        enforce_windows_private_acl(temp)?
+    } else if (stat.mode & 0o077) != 0 {
         fail .Operation { message: "Backup storage must support private file permissions" }
     }
     let script = "${REQUIRE_STOPPED}exec incus --project raft export \"$1\" - --compression gzip"
@@ -3193,12 +3229,12 @@ priv fn file_exists(path: str) -> bool needs { std.sys.Fs } {
 }
 
 priv fn deploy_root() -> str needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
-    let marker = "deploy/install-incus.sh"
+    let marker = raft.host.path_join("deploy", "install-incus.sh")
     if std.sys.Env.var("RAFT_DEPLOY_ROOT") is .Some(value) {
-        if file_exists(std.path.join(value, marker)) {
+        if file_exists(raft.host.path_join(value, marker)) {
             return value.clone()
         }
-        if file_exists(std.path.join(value, "install-incus.sh")) {
+        if file_exists(raft.host.path_join(value, "install-incus.sh")) {
             return value.clone()
         }
     }
@@ -3207,19 +3243,19 @@ priv fn deploy_root() -> str needs { std.sys.Env, std.sys.Fs } fails { raft.core
     } catch {
         std.sys.IoError { .. } => std.sys.Env.var("PWD") ?? ".",
     }
-    if !cwd.is_empty() && file_exists(std.path.join(cwd, marker)) {
+    if !cwd.is_empty() && file_exists(raft.host.path_join(cwd, marker)) {
         return cwd.clone()
     }
     let argv0 = std.os.argv0_bytes()
     if argv0 is .Some(raw) {
         let self_text = std.bytes.to_str(raw.view_of()) ?? ""
         if !self_text.is_empty() {
-            let parent = std.path.parent(self_text) ?? ""
-            if !parent.is_empty() && file_exists(std.path.join(parent, marker)) {
+            let parent = raft.host.path_parent(self_text) ?? ""
+            if !parent.is_empty() && file_exists(raft.host.path_join(parent, marker)) {
                 return parent.clone()
             }
-            let grand = std.path.parent(parent) ?? ""
-            if !grand.is_empty() && file_exists(std.path.join(grand, marker)) {
+            let grand = raft.host.path_parent(parent) ?? ""
+            if !grand.is_empty() && file_exists(raft.host.path_join(grand, marker)) {
                 return grand.clone()
             }
         }
@@ -3446,6 +3482,8 @@ priv fn sha256_file(path: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.P
     candidates.push(first)
     let second: Vec<str> = ["shasum", "-a", "256", path.clone()]
     candidates.push(second)
+    let third: Vec<str> = ["certutil", "-hashfile", path.clone(), "SHA256"]
+    candidates.push(third)
     for argv in candidates {
         let result = try {
             run_capture(argv, 0)?
@@ -3453,11 +3491,11 @@ priv fn sha256_file(path: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.P
             std.sys.IoError { .. } => continue,
         }
         if result.code == 0 {
-            let text = result.stdout_text().trim().clone()
-            let space = text.find(" ") ?? std.u64.MAX
-            let digest = if space == std.u64.MAX { text.clone() } else { text[0..space].clone() }
-            if is_lower_hex64(digest) {
-                return digest
+            for token in result.stdout_text().split_whitespace() {
+                let lower = std.text.lower(token)
+                if is_lower_hex64(lower) {
+                    return lower
+                }
             }
         }
     }
