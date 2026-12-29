@@ -113,6 +113,13 @@ def check_macho_arm64(path):
     cputype = struct.unpack_from("<I", data, 4)[0]
     if cputype != 0x0100000C:
         raise ValueError(f"{path} has Mach-O cputype {hex(cputype)}, expected ARM64 (0x0100000c)")
+    otool = shutil.which("otool")
+    if otool:
+        libs = run([otool, "-L", str(path)])
+        for line in libs.splitlines()[1:]:
+            dep = line.strip().split(" ", 1)[0]
+            if dep.startswith("/opt/homebrew/") or dep.startswith("/usr/local/"):
+                raise ValueError(f"{path} links non-system dynamic library: {dep}")
 
 
 def check_pe_x64(path):

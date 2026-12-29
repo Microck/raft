@@ -122,14 +122,43 @@ pub fn is_windows_script(path: str) -> bool {
     lower.ends_with(".cmd") || lower.ends_with(".bat")
 }
 
-priv fn quote_cmd_arg(arg: str) -> str fails { std.sys.IoError } {
-    if arg.contains("\0") || arg.contains("\r") || arg.contains("\n") || arg.contains("\"") {
-        fail std.sys.io(std.sys.IoKind.Invalid, arg)
+priv fn build_win_script_command(comspec: str, argv: Vec<str>) -> std.sys.Command needs { std.sys.Env } fails { std.sys.IoError } {
+    // Pass each argument through a dedicated RAFT_CMD_ARG_<i> environment variable and
+    // run cmd.exe /d /v:off /s /c so cmd expands only our variable names in a single pass
+    // without expanding literal %VAR% or !VAR! tokens inside user paths.
+    let env: Vec<str> = []
+    for pair in std.sys.Env.vars() {
+        if !std.text.lower(pair.0).starts_with("raft_cmd_arg_") {
+            env.push("${pair.0}=${pair.1}")
+        }
     }
-    "\"${arg}\""
+    let parts: Vec<str> = []
+    for i in 0..argv.len() {
+        let item = argv[i]
+        if item.contains("\0") || item.contains("\r") || item.contains("\n") || item.contains("\"") {
+            fail std.sys.io(std.sys.IoKind.Invalid, item)
+        }
+        if item.is_empty() {
+            parts.push("\"\"")
+        } else {
+            let key = "RAFT_CMD_ARG_${i}"
+            env.push("${key}=${item}")
+            parts.push("\"%${key}%\"")
+        }
+    }
+    let raw = std.text.join(parts, " ")
+    let cmd = std.sys.command(comspec)
+    cmd.args.push("/d")
+    cmd.args.push("/v:off")
+    cmd.args.push("/s")
+    cmd.args.push("/c")
+    cmd.args.push(raw.clone())
+    cmd.raw_win_args = .Some("/d /v:off /s /c \"${raw}\"")
+    cmd.env = .Some(env)
+    cmd
 }
 
-/// Run a native binary directly, or a Windows .cmd/.bat script via COMSPEC /d /s /c.
+/// Run a native binary directly, or a Windows .cmd/.bat script via COMSPEC /d /v:off /s /c.
 pub fn run_command_or_script(argv: Vec<str>, opts: RunOptions) -> raft.core.RunResult needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
     if argv.len() == 0 {
         return raft.core.RunResult { code: 1 }
@@ -142,11 +171,7 @@ pub fn run_command_or_script(argv: Vec<str>, opts: RunOptions) -> raft.core.RunR
                 .None => "C:\\Windows\\System32\\cmd.exe",
             },
         }
-        let parts: Vec<str> = []
-        for item in argv {
-            parts.push(quote_cmd_arg(item)?)
-        }
-        let cmd = std.sys.Command.win_shell(comspec, std.text.join(parts, " "))
+        let cmd = build_win_script_command(comspec, argv)?
         return run_cmd(mut cmd, opts)?
     }
     run(argv, opts)?
@@ -760,6 +785,23 @@ pub fn remove_file(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
 
 pub fn rename(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.rename(from, to)?
+}
+
+test "windows script command passes literal percent paths through env" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("RAFT_CMD_ARG_0", "stale")
+        let cmd = build_win_script_command("C:\\Windows\\System32\\cmd.exe", [
+            "C:\\Tools\\npm.cmd",
+            "install",
+            "--prefix",
+            "C:\\Tools\\%USERNAME%\\npm",
+        ])?
+        assert cmd.raw_win_args == .Some("/d /v:off /s /c \"\"%RAFT_CMD_ARG_0%\" \"%RAFT_CMD_ARG_1%\" \"%RAFT_CMD_ARG_2%\" \"%RAFT_CMD_ARG_3%\"\"")
+        let env = cmd.env ?? []
+        assert env.contains("RAFT_CMD_ARG_0=C:\\Tools\\npm.cmd")
+        assert env.contains("RAFT_CMD_ARG_3=C:\\Tools\\%USERNAME%\\npm")
+        assert !env.contains("RAFT_CMD_ARG_0=stale")
+    }
 }
 
 test "shell argv and paths" {

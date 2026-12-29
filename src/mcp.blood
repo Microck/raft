@@ -5443,11 +5443,21 @@ test "mcp harness paths and entries" {
         std.sys.Env.Test.unset("XDG_CONFIG_HOME")
         std.sys.Env.Test.unset("CLAUDE_CONFIG_DIR")
         std.sys.Env.Test.unset("CODEX_HOME")
+        let expected_claude_desktop = if std.os.target() is .MacOs {
+            "/home/tester/Library/Application Support/Claude/claude_desktop_config.json"
+        } else {
+            "/home/tester/.config/Claude/claude_desktop_config.json"
+        }
+        let expected_vscode = if std.os.target() is .MacOs {
+            "/home/tester/Library/Application Support/Code/User/mcp.json"
+        } else {
+            "/home/tester/.config/Code/User/mcp.json"
+        }
         assert (harness_path("claude-code") ?? "") == "/home/tester/.claude.json"
-        assert (harness_path("claude-desktop") ?? "") == "/home/tester/.config/Claude/claude_desktop_config.json"
+        assert (harness_path("claude-desktop") ?? "") == expected_claude_desktop
         assert (harness_path("codex") ?? "") == "/home/tester/.codex/config.toml"
         assert (harness_path("cursor") ?? "") == "/home/tester/.cursor/mcp.json"
-        assert (harness_path("vscode") ?? "") == "/home/tester/.config/Code/User/mcp.json"
+        assert (harness_path("vscode") ?? "") == expected_vscode
         assert (harness_path("windsurf") ?? "") == "/home/tester/.codeium/mcp_config.json"
         assert (harness_path("gemini") ?? "") == "/home/tester/.gemini/settings.json"
         assert (harness_path("antigravity") ?? "") == "/home/tester/.gemini/antigravity-cli/mcp_config.json"
@@ -5461,7 +5471,12 @@ test "mcp harness paths and entries" {
         assert (harness_path("claude-code") ?? "") == "/claude/.claude.json"
         assert (harness_path("codex") ?? "") == "/codex/config.toml"
         assert (harness_path("opencode") ?? "") == "/xdg/opencode/opencode.json"
-        assert (harness_path("claude-desktop") ?? "") == "/xdg/Claude/claude_desktop_config.json"
+        let expected_claude_xdg = if std.os.target() is .MacOs {
+            "/home/tester/Library/Application Support/Claude/claude_desktop_config.json"
+        } else {
+            "/xdg/Claude/claude_desktop_config.json"
+        }
+        assert (harness_path("claude-desktop") ?? "") == expected_claude_xdg
         assert harness_root("codex") == "mcp_servers"
         assert harness_root("vscode") == "servers"
         assert harness_root("opencode") == "mcp"

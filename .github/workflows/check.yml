@@ -1,7 +1,12 @@
 name: checks
 on:
   push:
+    branches:
+      - main
   pull_request:
+concurrency:
+  group: checks-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
 # Suites compare CLI stderr; verify-self-update.py re-enables the notice for itself.
@@ -137,6 +142,8 @@ jobs:
     steps:
       - name: Configure LF line endings for Blood
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           git config --global core.autocrlf false
           git config --global core.eol lf
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -148,6 +155,8 @@ jobs:
           python-version: '3.12'
       - name: Ensure LLVM Clang and lld-link on PATH
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           $candidates = @(
             "C:\Program Files\LLVM\bin",
             "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\Llvm\x64\bin",
@@ -179,6 +188,8 @@ jobs:
           & (Join-Path $found "lld-link.exe") --version
       - name: Install Blood v0.0.26
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           $script = Join-Path $env:RUNNER_TEMP "install-blood.ps1"
           curl.exe -fsSL --retry 3 --retry-delay 5 -o $script "https://raw.githubusercontent.com/anomalyco/blood/v0.0.26/tools/install/install.ps1"
           if ($LASTEXITCODE -ne 0) { throw "Failed to download Blood Windows installer" }
@@ -189,6 +200,8 @@ jobs:
         env:
           BLOOD_CPU: generic
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           blood --version
           blood check
@@ -199,6 +212,8 @@ jobs:
         env:
           RAFT_CLI: ${{ github.workspace }}\dist\raft.exe
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           .\dist\raft.exe --version
           if ($LASTEXITCODE -ne 0) { throw "raft.exe --version failed" }
           node bin/raft.js --version

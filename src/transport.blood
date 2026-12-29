@@ -4676,6 +4676,7 @@ test "capacity value matches policy fixtures" {
 }
 
 test "usage probe script runs against real mounts" {
+    if !(std.os.target() is .Linux) { return }
     provide { std.sys.SystemProcess } {
         let cmd = std.sys.command("python3")
         std.sys.arg(mut cmd, "-I")
@@ -4891,7 +4892,7 @@ test "remote argv and capture" {
         let home = t.path()
         std.sys.Env.Test.set("HOME", home)
         let body = r#"case "$1" in
-  *"incus --project raft list"*) printf '[{"name":"rf-0123456789abcdef","status":"Running","type":"container","config":{"user.raft":"true","user.raft.note":"{\"purpose\":\"test\"}","user.raft.expires":"123"},"expanded_config":{"limits.cpu":"2","limits.memory":"4GiB"},"expanded_devices":{"root":{"pool":"raft-data"}}}]' ;;
+  *"incus --project raft list"*) printf '%s' '[{"name":"rf-0123456789abcdef","status":"Running","type":"container","config":{"user.raft":"true","user.raft.note":"{\"purpose\":\"test\"}","user.raft.expires":"123"},"expanded_config":{"limits.cpu":"2","limits.memory":"4GiB"},"expanded_devices":{"root":{"pool":"raft-data"}}}]' ;;
   *"incus --project raft info"*) printf 'info-output\n' ;;
   *"incus --project raft fail"*) printf 'boom\n' >&2; exit 3 ;;
   *"python3 -c empty"*) exit 0 ;;
