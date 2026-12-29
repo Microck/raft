@@ -92,8 +92,7 @@ if [ -e "$dest" ] || [ -L "$dest" ]; then
   echo "Recursive destination already exists: $dest" >&2
   exit 1
 fi
-tmpdir=${TMPDIR:-/tmp}
-archive=$(mktemp "$tmpdir/.raft-archive-XXXXXX") || exit 1
+archive=$(mktemp "$parent/.raft-archive-XXXXXX") || exit 1
 staged=
 cleanup() {
   if [ -n "$staged" ]; then rm -rf -- "$staged" 2>/dev/null || :; fi
@@ -2706,6 +2705,7 @@ test "transfer argv uses guest protocol" {
     assert pack[3] == "sh" && pack[4] == "-c" && pack[5] == GUEST_PACK_SCRIPT
     assert pack[6] == "raft-files" && pack[7] == "pack" && pack[8] == "/workspace/tree with spaces"
     assert GUEST_UNPACK_SCRIPT.contains("mv -n -T")
+    assert GUEST_UNPACK_SCRIPT.contains("archive=$(mktemp \"$$parent/.raft-archive-XXXXXX\")")
     assert GUEST_UNPACK_SCRIPT.contains("Directory archive size mismatch; transfer did not complete")
     assert GUEST_PACK_SCRIPT.contains("tar --sort=name --format=posix")
     assert GUEST_PACK_SCRIPT.contains("Directory transfers reject special files")
