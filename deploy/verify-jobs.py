@@ -172,10 +172,16 @@ def native(location):
     destroyed = False
     try:
         deadline = time.monotonic() + 40
-        while live.raft(
-            "exec", box, "--", "systemctl", "show", "-p", "Version", check=False
-        ).returncode:
-            assert time.monotonic() < deadline, "Guest systemd did not become ready"
+        while True:
+            readiness = live.raft(
+                "exec", box, "--", "systemctl", "is-system-running", check=False
+            )
+            state = readiness.stdout.strip()
+            if state in {"running", "degraded"}:
+                break
+            assert time.monotonic() < deadline, (
+                f"Guest systemd did not become ready: {state or readiness.stderr.strip()}"
+            )
             time.sleep(0.2)
         completed = live.raft(
             "exec", box, "--detach", "--", "sh", "-c", "printf retained-output; exit 23"
