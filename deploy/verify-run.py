@@ -173,7 +173,11 @@ def native(location):
                     record = json.loads(line)
                 except ValueError:
                     continue
-                if record.get("type") == "stderr" and record.get("encoding") == "base64":
+                if (
+                    isinstance(record, dict)
+                    and record.get("type") == "stderr"
+                    and record.get("encoding") == "base64"
+                ):
                     texts.append(base64.b64decode(record["data"]).decode(errors="replace"))
             for text in texts:
                 for handle in re.findall(r"^raft run: allocated (.+)$", text, re.MULTILINE):
