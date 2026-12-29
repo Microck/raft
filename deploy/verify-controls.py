@@ -77,6 +77,18 @@ def wait_address(box):
     raise RuntimeError("Resumed workspace has no managed IPv4 address after 30 seconds")
 
 
+def wait_guest(box, development_image):
+    if development_image:
+        live.wait_running(box)
+        return
+    deadline = time.monotonic() + 40
+    while time.monotonic() < deadline:
+        if live.raft("exec", box, "--", "true", check=False).returncode == 0:
+            return
+        time.sleep(0.2)
+    raise RuntimeError("Guest did not become ready")
+
+
 def verify(source, target, directory, development_image=False):
     fixtures = []
     name = "rf-" + uuid.uuid4().hex[:16]
@@ -212,7 +224,7 @@ def verify(source, target, directory, development_image=False):
             assert not metadata["config"].get("user.raft.expires")
             assert "checkpoint" in live.raft("snapshots", restored).stdout
             live.raft("resume", restored, "--ttl", "600")
-            live.wait_running(restored)
+            wait_guest(restored, development_image)
             if development_image:
                 assert (
                     live.execute(
@@ -238,13 +250,13 @@ def verify(source, target, directory, development_image=False):
             live.raft("stop", restored)
             live.raft("restore", restored, "checkpoint")
             live.raft("resume", restored, "--ttl", "600")
-            live.wait_running(restored)
+            wait_guest(restored, development_image)
             assert live.execute(restored, "cat", "/workspace/proof") == "raft-backup-proof"
             restored_config = json.loads(live.raft("info", restored).stdout)["config"]
             assert restored_config["volatile.eth0.hwaddr"] != source_config["volatile.eth0.hwaddr"]
             if source == target:
                 live.raft("resume", box, "--ttl", "600")
-                live.wait_running(box)
+                wait_guest(box, development_image)
                 original_ip = wait_address(box)
                 recovered_ip = wait_address(restored)
                 assert original_ip != recovered_ip
