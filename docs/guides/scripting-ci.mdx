@@ -5,7 +5,7 @@ description: Parse output, wait for readiness, preserve exit codes, and recover 
 
 # Script the CLI
 
-You can call Raft from a Linux controller or trusted CI runner with Python 3.11.8+, OpenSSH and configured host access. Your SSH identity controls the host through sudo; do not expose it to untrusted code. For one-shot work, prefer [raft run](./ci-jobs.mdx) over writing your own allocation and cleanup logic.
+You can call Raft from a Linux or macOS controller or trusted CI runner with OpenSSH and configured host access. Your SSH identity controls the host through sudo; do not expose it to untrusted code. For one-shot work, prefer [raft run](./ci-jobs.mdx) over writing your own allocation and cleanup logic.
 
 ## Read output
 

@@ -11,8 +11,6 @@ import sys
 import time
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
-from raft import configuration, incus  # noqa: E402
 
 spec = importlib.util.spec_from_file_location("verify_live", ROOT / "deploy/verify-live.py")
 live = importlib.util.module_from_spec(spec)
@@ -63,7 +61,7 @@ def readiness(box, started, returned, desktop):
 
 
 def benchmark(location, samples, desktop):
-    host = configuration()[location]["ssh"]
+    host = live.configuration()[location]["ssh"]
     metadata = subprocess.run(
         ["ssh", "-T", "-o", "BatchMode=yes", host, "uname -m; nproc"],
         capture_output=True,
@@ -81,9 +79,9 @@ def benchmark(location, samples, desktop):
         "scope": "Cached local image; includes controller CLI and SSH; no host reboot or download",
         "samples": [],
     }
-    image = configuration()[location]["image"]
+    image = live.configuration()[location]["image"]
     volumes = json.loads(
-        incus(location, "storage", "volume", "list", "raft-data", "--format", "json")
+        live.incus(location, "storage", "volume", "list", "raft-data", "--format", "json")
     )
     report["imageVolumeCachedAtStart"] = any(
         volume["type"] == "image" and volume["name"] == image for volume in volumes
@@ -100,11 +98,11 @@ def benchmark(location, samples, desktop):
                 report["bootBlame"] = live.execute(box, "systemd-analyze", "blame")
                 report["bootCriticalChain"] = live.execute(box, "systemd-analyze", "critical-chain")
                 report["imageSizeBytes"] = json.loads(
-                    incus(
+                    live.incus(
                         location,
                         "image",
                         "list",
-                        configuration()[location]["image"],
+                        live.configuration()[location]["image"],
                         "--format",
                         "json",
                     )

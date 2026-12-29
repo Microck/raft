@@ -32,7 +32,7 @@ https://github.com/user-attachments/assets/ad6b0e67-1e33-4e36-a51b-401f29901eae
 follow the [setup guide](docs/operations.mdx) to install the CLI, configure SSH,
 set up Incus and download or build an image.
 
-install the CLI on Linux with Python 3.11.8+:
+install the CLI on Linux or macOS:
 
 ```sh
 npm install -g @microck/raft
@@ -43,7 +43,7 @@ raft --version
 | --- | --- |
 | host | dedicated ARM64 or AMD64 Ubuntu host, 2 CPUs, 8 GiB RAM, 80 GiB free disk, plus the pool size if you enable own box disks |
 | host access | SSH and passwordless sudo |
-| controller | Linux, Python 3.11.8+, SSH and SCP; npm or uv for installation |
+| controller | Linux or macOS, SSH and SCP; npm or a native release binary for installation |
 
 then onboard a dedicated Ubuntu host over key-based SSH. `raft host add` checks
 the host, shows its plan, provisions Incus, imports a verified image and runs a
@@ -73,8 +73,8 @@ raft plugin info cloud
 raft new --location cloud --disposable
 ```
 
-plugins own their dependencies and provider guarantees. the core CLI still needs
-only Python. see [user plugins](docs/guides/plugins.mdx) and the runnable
+plugins own their dependencies and provider guarantees. the core CLI is a native
+binary with no runtime dependency. see [user plugins](docs/guides/plugins.mdx) and the runnable
 [sandbox-sdk adapter](examples/sandbox-sdk/README.md).
 
 ## give an agent raft tools
@@ -180,12 +180,13 @@ records differences, sources and test coverage.
 | Dashboard and remote API | ✅ | ❌ | CLI and Sandbox SDK provider; no dashboard or remote API |
 | Managed agent conversations | ✅ | ❌ | Not implemented |
 | Automatic deletion and retention | ✅ | ✅ | Disposable deletion, optionally by default; per-host retention deletes boxes stopped for N hours; age-based prune with preview |
-| CLI self-update | ✅ | ✅ | Explicit `raft self-update` for npm and uv installs plus a daily stderr notice. Boat also updates itself after commands; Raft only notifies |
+| CLI self-update | ✅ | ✅ | Explicit `raft self-update` for npm global installs and native release binaries plus a daily stderr notice. Boat also updates itself after commands; Raft only notifies |
 
 ## verification and development
 
-run `uv sync --locked` to install dependencies and `uv run raft --help` to check
-the CLI. [verification](docs/verification.mdx) lists the real-host test suites.
+install Blood v0.0.26, then run `blood check`, `blood lint`, `blood test --engine native`
+and `blood build --release -o dist/raft` to check the CLI.
+[verification](docs/verification.mdx) lists the real-host test suites.
 they create disposable boxes and remove only their own fixtures.
 
 the optional `--restart-incus` check restarts the host's Incus daemon. run it on

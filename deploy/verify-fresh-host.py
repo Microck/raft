@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -20,13 +21,25 @@ USER_AGENT = "OpenAI File Downloader, XaiImageApiFetch/1.0"
 BASE = "https://cloud-images.ubuntu.com/noble/current/"
 
 
+def resolve_cli():
+    if os.environ.get("RAFT_CLI"):
+        return [os.environ["RAFT_CLI"]]
+    built = ROOT / "dist/raft"
+    if built.exists():
+        return [str(built)]
+    found = shutil.which("raft")
+    if found:
+        return [found]
+    raise RuntimeError("Build the CLI with `blood build --release -o dist/raft` or set RAFT_CLI")
+
+
 def run(*args, **kwargs):
     return subprocess.run(args, check=True, **kwargs)
 
 
 def verify_box_disks(env):
     """Own box disks are off after onboarding and a later redeploy can enable them."""
-    raft = [sys.executable, str(ROOT / "raft.py")]
+    raft = resolve_cli()
     deploy = [sys.executable, str(ROOT / "deploy/deploy.py"), "--location", "lab"]
     host = ["ssh", "raft-fresh"]
     doctor = subprocess.check_output([*raft, "doctor"], env=env, text=True)
@@ -324,7 +337,7 @@ def verify(archive):
                 else:
                     raise RuntimeError("Fresh VM SSH did not become ready")
                 run("ssh", "raft-fresh", "sudo cloud-init status --wait --long", env=env)
-                onboard = [sys.executable, str(ROOT / "raft.py"), "host", "add", "lab"]
+                onboard = [*resolve_cli(), "host", "add", "lab"]
                 onboard += ["--ssh", "raft-fresh"]
                 preview = subprocess.run(
                     [*onboard, "--dry-run"], env=env, capture_output=True, text=True, check=True

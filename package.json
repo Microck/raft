@@ -16,17 +16,11 @@
   },
   "os": [
     "linux",
-    "darwin",
-    "win32"
+    "darwin"
   ],
   "files": [
     "bin/raft.js",
-    "raft.py",
-    "raft_files.py",
-    "raft_run.py",
-    "raft_jobs.py", "raft_output.py",
-    "raft_plugins.py",
-    "raft_mcp.py",
+    "bin/raft-*",
     "deploy/*.py",
     "deploy/*.sh",
     "deploy/*.conf",

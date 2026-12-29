@@ -17,10 +17,132 @@ import time
 import urllib.request
 
 ROOT = Path(__file__).resolve().parent.parent
-CLI = [sys.executable, str(ROOT / "raft.py")]
+
+
+def resolve_cli():
+    if os.environ.get("RAFT_CLI"):
+        return [os.environ["RAFT_CLI"]]
+    built = ROOT / "dist/raft"
+    if built.exists():
+        return [str(built)]
+    found = shutil.which("raft")
+    if found:
+        return [found]
+    raise RuntimeError("Build the CLI with `blood build --release -o dist/raft` or set RAFT_CLI")
+
+
+CLI = resolve_cli()
 USER_AGENT = "OpenAI File Downloader, XaiImageApiFetch/1.0"
-sys.path.insert(0, str(ROOT))
-from raft import CONFIG, configuration, incus, remote, settings, transaction  # noqa: E402
+CONFIG = Path.home() / ".config/raft/incus.json"
+PROJECT = "raft"
+
+
+def configuration():
+    inventory = json.loads(CONFIG.read_text())
+    if not isinstance(inventory, dict) or not inventory:
+        raise ValueError("Configure at least one location in ~/.config/raft/incus.json")
+    return inventory
+
+
+def settings(location):
+    inventory = configuration()
+    if location not in inventory:
+        raise ValueError(f"Unknown location: {location}")
+    return inventory[location]
+
+
+def receive(command, destination, *, stdin=None):
+    """Write streamed bytes in Python: SSH can exit zero after a local write error."""
+    with tempfile.TemporaryFile() as errors:
+        with subprocess.Popen(
+            command, stdin=stdin, stdout=subprocess.PIPE, stderr=errors
+        ) as process:
+            try:
+                shutil.copyfileobj(process.stdout, destination)
+                returncode = process.wait()
+            except BaseException:
+                process.kill()
+                process.wait()
+                raise
+        errors.seek(0)
+        return subprocess.CompletedProcess(command, returncode, None, errors.read())
+
+
+def remote(
+    location, argv, *, capture=True, stdin=subprocess.DEVNULL, stdout=None, tty=False, locked=False
+):
+    entry = settings(location)
+    if "plugin" in entry:
+        raise ValueError(f"{location} is a plugin location; this operation requires Incus")
+    command = ["sudo", "-n"]
+    if locked:
+        command += ["flock", "/run/lock/raft-incus.lock"]
+    command += ["incus", "--project", PROJECT, *argv]
+    connection = [
+        "ssh",
+        *(["-tt"] if tty else ["-T"]),
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=10",
+        entry["ssh"],
+        shlex.join(command),
+    ]
+    if stdout is not None:
+        return receive(connection, stdout, stdin=stdin)
+    return subprocess.run(
+        connection,
+        stdin=stdin,
+        stdout=subprocess.PIPE if capture else None,
+        stderr=subprocess.PIPE if capture else None,
+        check=False,
+    )
+
+
+def transaction(location, script, *arguments, stdout=None):
+    command = [
+        "sudo",
+        "-n",
+        "flock",
+        "/run/lock/raft-incus.lock",
+        "sh",
+        "-c",
+        "set -eu\n" + script,
+        "raft",
+        *arguments,
+    ]
+    connection = [
+        "ssh",
+        "-n",
+        "-T",
+        "-o",
+        "BatchMode=yes",
+        settings(location)["ssh"],
+        shlex.join(command),
+    ]
+    if stdout is not None:
+        response = receive(connection, stdout)
+    else:
+        response = subprocess.run(connection, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if response.returncode:
+        raise RuntimeError(response.stderr.decode().strip())
+    return response.stdout.decode() if response.stdout is not None else ""
+
+
+def incus(location, *argv, locked=False):
+    response = remote(location, argv, locked=locked)
+    if response.returncode:
+        raise RuntimeError(response.stderr.decode(errors="replace").strip())
+    return response.stdout.decode()
+
+
+def inventory(location):
+    """Return native Incus records for Raft's boxes on the host."""
+    return [
+        box
+        for box in json.loads(incus(location, "list", "--fast", "--format", "json"))
+        if box["config"].get("user.raft") == "true"
+    ]
 
 # Suites run the CLI in a private HOME that holds only the location inventory, so
 # this controller's defaults for new (config.json) never reach them: a disposable
@@ -911,6 +1033,7 @@ def verify(location, extended=False, restart_incus=False, reboot_host=False):
         else:
             raise RuntimeError("Automatic host expiry did not stop the child")
         raft("resume", child, "--ttl", "300")
+        wait_running(child)
         assert execute(child, "cat", "/workspace/persistent") == "saved"
         print(f"{location}: scheduled TTL stop retained disk and resumed successfully", flush=True)
         incus(
@@ -924,6 +1047,7 @@ def verify(location, extended=False, restart_incus=False, reboot_host=False):
         raft("gc")
         assert json.loads(raft("info", child).stdout)["status"] == "Stopped"
         raft("resume", child, "--ttl", "2592000")
+        wait_running(child)
         assert execute(child, "cat", "/workspace/persistent") == "saved"
         assert (
             int(json.loads(raft("info", child).stdout)["config"]["user.raft.expires"])

@@ -2,5 +2,9 @@
 __pycache__/
 dist/
 .ruff_cache/
+.blood/
+node_modules/
+examples/sandbox-sdk/node_modules/
+/raft
 
 website/.e2e/

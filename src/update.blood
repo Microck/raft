@@ -1,0 +1,1616 @@
+/// Self-update: release metadata, checksum verification, channel installs and the passive update notice.
+namespace raft.update
+
+pub struct ReleaseAsset {
+    pub name: str = ""
+    pub url: str = ""
+}
+
+pub struct Release {
+    pub tag_name: str = ""
+    pub version: str = ""
+    pub html_url: str = ""
+    pub assets: Vec<ReleaseAsset> = []
+}
+
+/// One passive update check in flight. Linear because it owns the curl child.
+pub struct UpdateCheck {
+    child: Option<std.sys.IoChild> = .None
+}
+
+pub fn release_version(value: str) -> str fails { raft.core.RaftError } {
+    let _ = raft.core.parse_version(value)?
+    if value.starts_with("v") {
+        value[1..value.len()].clone()
+    } else {
+        value.clone()
+    }
+}
+
+pub fn update_message(latest: str) -> str {
+    "raft $latest is available (you have ${raft.core.VERSION}). Run: raft self-update"
+}
+
+pub fn parse_release(text: str) -> Release fails { raft.core.RaftError } {
+    try {
+        parse_release_json(text)?
+    } catch {
+        std.json.Bad { .. } => fail .Operation { message: "Release metadata is not valid JSON" },
+        raft.core.RaftError.Usage { message } => fail .Operation { message: message.clone() },
+        raft.core.RaftError.Operation { message } => fail .Operation { message: message.clone() },
+    }
+}
+
+priv fn parse_release_json(text: str) -> Release fails { std.json.Bad, raft.core.RaftError } {
+    let release = Release {}
+    let cur = std.json.Cursor.new(text)
+    if !(cur.kind()? is .Object) {
+        fail .Operation { message: "Release metadata is not a JSON object" }
+    }
+    while cur.next_field()? is .Some(f) {
+        let key = f.key_str()?
+        if key == "tag_name" {
+            release.tag_name = f.value.as_str()?
+        } else if key == "html_url" {
+            release.html_url = f.value.as_str()?
+        } else if key == "assets" {
+            let arr = f.value
+            while arr.next_elem()? is .Some(e) {
+                let asset = ReleaseAsset {}
+                let fields = e
+                while fields.next_field()? is .Some(af) {
+                    let name = af.key_str()?
+                    if name == "name" {
+                        asset.name = af.value.as_str()?
+                    } else if name == "browser_download_url" {
+                        asset.url = af.value.as_str()?
+                    } else {
+                        let value = af.value
+                        value.skip_value()?
+                    }
+                }
+                release.assets.push(asset)
+            }
+        } else {
+            let value = f.value
+            value.skip_value()?
+        }
+    }
+    if release.tag_name.is_empty() {
+        fail .Operation { message: "Release metadata has no tag_name" }
+    }
+    release.version = release_version(release.tag_name)?
+    release
+}
+
+pub fn fetch_text(url: str, timeout_seconds: u64) -> str needs { std.sys.Process } fails { raft.core.RaftError } {
+    let argv: Vec<str> = [
+        "curl", "-fsSL", "--max-time", "$timeout_seconds",
+        "-H", "User-Agent: ${raft.core.USER_AGENT}",
+        "-H", "Accept: application/vnd.github+json",
+        url.clone(),
+    ]
+    let opts = raft.host.RunOptions { timeout_ns: (timeout_seconds + 1) * 1_000_000_000 }
+    let result = try {
+        raft.host.run(argv, opts)?
+    } catch {
+        std.sys.IoError { .. } => fail .Operation { message: "Cannot run curl" },
+    }
+    if result.timed_out {
+        fail .Operation { message: "Release request timed out" }
+    }
+    if result.code != 0 {
+        fail .Operation { message: "Cannot fetch $url: ${result.stderr_text().trim()}" }
+    }
+    result.stdout_text()
+}
+
+pub fn fetch_file(url: str, path: str, timeout_seconds: u64) needs { std.sys.Process } fails { raft.core.RaftError } {
+    let argv: Vec<str> = [
+        "curl", "-fsSL", "--max-time", "$timeout_seconds",
+        "-H", "User-Agent: ${raft.core.USER_AGENT}",
+        "-H", "Accept: application/vnd.github+json",
+        "-o", path.clone(),
+        url.clone(),
+    ]
+    let opts = raft.host.RunOptions { timeout_ns: (timeout_seconds + 1) * 1_000_000_000 }
+    let result = try {
+        raft.host.run(argv, opts)?
+    } catch {
+        std.sys.IoError { .. } => fail .Operation { message: "Cannot run curl" },
+    }
+    if result.timed_out {
+        fail .Operation { message: "Download timed out" }
+    }
+    if result.code != 0 {
+        fail .Operation { message: "Cannot download $url: ${result.stderr_text().trim()}" }
+    }
+}
+
+pub fn release(api: str, version: Option<str>, timeout_seconds: u64) -> Release needs { std.sys.Process } fails { raft.core.RaftError } {
+    let requested: Option<str> = match version {
+        .Some(v) => if v.is_empty() { Option.None } else { Option.Some(v.clone()) },
+        .None => Option.None,
+    }
+    let url = match requested {
+        .Some(v) => "${api}/tags/v${v}",
+        .None => "${api}/latest",
+    }
+    let text = try {
+        fetch_text(url, timeout_seconds)?
+    } catch {
+        raft.core.RaftError.Operation { message } => {
+            if requested is .Some(v) && is_http_404(message) {
+                fail .Operation { message: "No published Raft release v$v" }
+            }
+            fail .Operation { message: message.clone() }
+        }
+        raft.core.RaftError.Usage { message } => fail .Operation { message: message.clone() },
+    }
+    parse_release(text)?
+}
+
+priv fn is_http_404(message: str) -> bool {
+    message.contains("returned error: 404") || message.contains("HTTP Error 404")
+}
+
+pub fn is_hex64(text: str) -> bool {
+    if text.len() != 64 { return false }
+    for i in 0..64 {
+        let b = text.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn sha256_file(path: str) -> str needs { std.sys.Process } fails { raft.core.RaftError } {
+    let candidates: Vec<Vec<str>> = [
+        ["sha256sum", path.clone()],
+        ["shasum", "-a", "256", path.clone()],
+        ["certutil", "-hashfile", path.clone(), "SHA256"],
+    ]
+    for argv in candidates {
+        let result = try {
+            raft.host.run(argv, raft.host.RunOptions.capture())?
+        } catch {
+            std.sys.IoError { .. } => continue,
+        }
+        if result.code != 0 { continue }
+        for token in result.stdout_text().split_whitespace() {
+            if is_hex64(token) {
+                return std.text.lower(token)
+            }
+        }
+    }
+    fail .Operation { message: "No SHA-256 tool found (sha256sum, shasum or certutil)" }
+}
+
+pub fn verified_asset(metadata: Release, directory: str, name: str) -> str needs { std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
+    let asset_link = asset_url(metadata, name)
+    let sums_link = asset_url(metadata, "SHA256SUMS")
+    let asset_link = match asset_link {
+        .Some(url) => url,
+        .None => fail .Operation { message: "Release ${metadata.tag_name} has no $name; nothing was installed" },
+    }
+    let sums_link = match sums_link {
+        .Some(url) => url,
+        .None => fail .Operation { message: "Release ${metadata.tag_name} has no SHA256SUMS; nothing was installed" },
+    }
+    let asset_path = std.path.join(directory, name)
+    let sums_path = std.path.join(directory, "SHA256SUMS")
+    fetch_file(asset_link, asset_path, 60)?
+    fetch_file(sums_link, sums_path, 60)?
+    let sums = try {
+        std.sys.Fs.read_text(sums_path)?
+    } catch {
+        std.sys.IoError { .. } => fail .Operation { message: "Cannot read SHA256SUMS" },
+        std.Malformed { .. } => fail .Operation { message: "SHA256SUMS is not valid UTF-8" },
+    }
+    let expected: Vec<str> = []
+    for line in sums.split("\n") {
+        let parts = line.split_whitespace()
+        if parts.len() == 2 && parts[1] == name {
+            expected.push(parts[0].clone())
+        }
+    }
+    let digest = sha256_file(asset_path)?
+    if expected.len() != 1 || expected[0] != digest {
+        fail .Operation { message: "$name does not match the release SHA256SUMS; nothing was installed" }
+    }
+    asset_path
+}
+
+/// Release asset name for the running platform, e.g. raft-linux-x64.
+pub fn platform_asset() -> str fails { raft.core.RaftError } {
+    let os_part = match std.os.target() {
+        .Linux => "linux",
+        .MacOs => "darwin",
+        .Windows => fail .Operation { message: "self-update does not publish Windows binaries yet" },
+        .Wasm => fail .Operation { message: "self-update does not support WebAssembly targets" },
+    }
+    let arch = match std.os.host_arch_raw() {
+        .Some(value) => value,
+        .None => fail .Operation { message: "Cannot determine the host CPU architecture for self-update" },
+    }
+    let arch_part = match arch {
+        .X86_64 => "x64",
+        .Aarch64 => "arm64",
+    }
+    "raft-${os_part}-${arch_part}"
+}
+
+priv fn asset_url(metadata: Release, name: str) -> Option<str> {
+    let found: Option<str> = .None
+    for asset in metadata.assets {
+        if asset.name == name {
+            found = .Some(asset.url.clone())
+        }
+    }
+    found
+}
+
+/// Release API base URL. RAFT_RELEASES_API overrides it so the compiled binary can
+/// be exercised against a local fixture server; Python's verify suite patches the constant.
+pub fn releases_api() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("RAFT_RELEASES_API") {
+        .Some(v) => if v.is_empty() { raft.core.RELEASES_API.clone() } else { v },
+        .None => raft.core.RELEASES_API.clone(),
+    }
+}
+
+/// Path of the running executable. argv0 is only a bare name when invoked through PATH,
+/// so fall back to the OS executable path before searching PATH.
+pub fn current_executable() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let argv0 = match std.os.argv0_bytes() {
+        .Some(bytes) => bytes.to_str() ?? "",
+        .None => "",
+    }
+    if argv0.contains("/") || argv0.contains("\\") {
+        return argv0
+    }
+    let self_path: Option<str> = try {
+        Option.Some(std.sys.Process.self_path()?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    if self_path is .Some(path) {
+        return path.clone()
+    }
+    if !argv0.is_empty() {
+        if raft.host.which(argv0) is .Some(path) {
+            return path.clone()
+        }
+    }
+    argv0
+}
+
+pub fn install_channel(executable: str) -> (str, str) needs { std.sys.Fs } fails { raft.core.RaftError } {
+    let exe = try {
+        std.path.resolve(executable)?
+    } catch {
+        std.sys.IoError { .. } => executable.clone(),
+    }
+    let package = std.path.parent(exe) ?? ""
+    if package.is_empty() {
+        fail .Operation { message: "self-update manages npm global installs and native release binaries; $exe is neither. Reinstall with the tool you used, from a release verified against its SHA256SUMS: https://github.com/Microck/raft/releases" }
+    }
+    if in_source_checkout(package) {
+        fail .Operation { message: "raft runs from the source checkout $package; update it with `git fetch --tags && git checkout vX.Y.Z` and rebuild with `blood build --release -o dist/raft`" }
+    }
+    if npm_root_of(package) is .Some(root) {
+        let pkg = std.path.join(root, "lib/node_modules/@microck/raft")
+        let bin = std.path.join(root, "bin/raft")
+        let js = std.path.join(pkg, "bin/raft.js")
+        let bin_resolved = resolve_opt(bin)
+        let js_resolved = resolve_opt(js)
+        if bin_resolved is .Some(bin_path) {
+            let matches_exe = bin_path == exe
+            let matches_js = match js_resolved {
+                .Some(js_path) => bin_path == js_path,
+                .None => false,
+            }
+            let inside_package = exe.starts_with("${pkg}/")
+            if matches_exe || (matches_js && inside_package) {
+                return ("npm", root.clone())
+            }
+        }
+    }
+    if uv_tool_root(exe) is .Some(root) {
+        fail .Operation { message: "raft runs from a uv tool install at $root; uv wheels are no longer published. Reinstall with npm (`npm install -g @microck/raft`) or the release binary from https://github.com/Microck/raft/releases" }
+    }
+    if package.contains("/node_modules/") || package.ends_with("/node_modules") {
+        fail .Operation { message: "self-update manages npm global installs and native release binaries; $exe is neither. Reinstall with the tool you used, from a release verified against its SHA256SUMS: https://github.com/Microck/raft/releases" }
+    }
+    let name = std.path.file_name(exe) ?? ""
+    if name == "raft" {
+        return ("binary", exe)
+    }
+    fail .Operation { message: "self-update manages npm global installs and native release binaries; $exe is neither. Reinstall with the tool you used, from a release verified against its SHA256SUMS: https://github.com/Microck/raft/releases" }
+}
+
+priv fn in_source_checkout(package: str) -> bool needs { std.sys.Fs } {
+    if exists_opt(std.path.join(package, ".git")) || exists_opt(std.path.join(package, "package.blood")) {
+        return true
+    }
+    let parent = std.path.parent(package) ?? ""
+    if parent.is_empty() || parent == package { return false }
+    exists_opt(std.path.join(parent, ".git")) || exists_opt(std.path.join(parent, "package.blood"))
+}
+
+priv fn uv_tool_root(exe: str) -> Option<str> needs { std.sys.Fs } {
+    let current = exe.clone()
+    while true {
+        let parent = std.path.parent(current) ?? ""
+        if parent.is_empty() || parent == current { break }
+        let base = std.path.file_name(parent) ?? ""
+        if base == "raft" {
+            let receipt = std.path.join(parent, "uv-receipt.toml")
+            if exists_opt(receipt) && exe.starts_with("${parent}/") {
+                return .Some(parent)
+            }
+        }
+        current = parent
+    }
+    .None
+}
+
+priv fn npm_root_of(package: str) -> Option<str> {
+    let suffix = "/lib/node_modules/@microck/raft"
+    if package == suffix {
+        return .Some("/")
+    }
+    if package.ends_with(suffix) {
+        let prefix = package[0..package.len() - suffix.len()].clone()
+        if prefix.is_empty() { return .Some("/") }
+        return .Some(prefix)
+    }
+    let bin_suffix = "/lib/node_modules/@microck/raft/bin"
+    if package == bin_suffix {
+        return .Some("/")
+    }
+    if package.ends_with(bin_suffix) {
+        let prefix = package[0..package.len() - bin_suffix.len()].clone()
+        if prefix.is_empty() { return .Some("/") }
+        return .Some(prefix)
+    }
+    .None
+}
+
+priv fn exists_opt(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn resolve_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        Option.Some(std.path.resolve(path)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+}
+
+pub fn save_update_check() needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let path = raft.host.update_cache_path()
+    let parent = std.path.parent(path) ?? ""
+    if !parent.is_empty() {
+        let _ = try {
+            std.sys.Fs.make_dir_all(parent)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    let raw_ns = std.sys.Clock.wall().ns
+    let ns = if raw_ns < 0 { 0 } else { raw_ns }
+    let seconds = ns / 1_000_000_000
+    let frac = ns % 1_000_000_000
+    let frac_text = ""
+    std.text.push_u64_pad_start(mut frac_text, frac.to_u64(), 9, std.text.Char('0'))
+    let line = "{\"checkedAt\":$seconds.$frac_text}"
+    let _ = try {
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(line))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn now_seconds() -> f64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns.to_f64() / 1_000_000_000.0
+}
+
+priv fn read_checked_at() -> Option<f64> needs { std.sys.Env, std.sys.Fs } {
+    let path = raft.host.update_cache_path()
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    let cur = std.json.Cursor.new(text)
+    let kind = try {
+        cur.kind()?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    if !(kind is .Object) { return .None }
+    while true {
+        let field = try {
+            cur.next_field()?
+        } catch {
+            std.json.Bad { .. } => return .None,
+        }
+        if field is .Some(f) {
+            let key = try {
+                f.key_str()?
+            } catch {
+                std.json.Bad { .. } => return .None,
+            }
+            if key == "checkedAt" {
+                let value = try {
+                    f.value.as_f64()?
+                } catch {
+                    std.json.Bad { .. } => return .None,
+                }
+                return .Some(value)
+            }
+            let value = f.value
+            let _ = try {
+                value.skip_value()?
+                true
+            } catch {
+                std.json.Bad { .. } => return .None,
+            }
+        } else {
+            break
+        }
+    }
+    .None
+}
+
+priv fn update_check_disabled() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("RAFT_NO_UPDATE_CHECK") {
+        .Some(v) => !v.is_empty(),
+        .None => false,
+    }
+}
+
+priv fn command_skips_notice(command: raft.cli.Command) -> bool {
+    match command {
+        .Version => true,
+        .Help { .. } => true,
+        .Completions { .. } => true,
+        .Complete { .. } => true,
+        .Mcp { .. } => true,
+        .SelfUpdate { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn spawn_fetch(url: str, timeout_seconds: u64) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    let argv: Vec<str> = [
+        "curl", "-fsSL", "--max-time", "$timeout_seconds",
+        "-H", "User-Agent: ${raft.core.USER_AGENT}",
+        "-H", "Accept: application/vnd.github+json",
+        url.clone(),
+    ]
+    let cmd = std.sys.command(argv[0])
+    for i in 1..argv.len() {
+        std.sys.arg(mut cmd, argv[i])
+    }
+    let child = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Pipe,
+            stdout: .Capture,
+            stderr: .Null,
+            own_group: false,
+            reset_sigpipe: false,
+        })?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    child.close_stdin()
+    .Some(child)
+}
+
+/// Start the passive release check for a command. Call before dispatch and finish the
+/// returned handle after dispatch (or discard it after Ctrl+C status 130).
+pub fn update_check(out: raft.output.Output, command: raft.cli.Command) -> UpdateCheck needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    update_check_api(out, command, releases_api())
+}
+
+priv fn update_check_api(out: raft.output.Output, command: raft.cli.Command, api: str) -> UpdateCheck needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if out.json || command_skips_notice(command) {
+        return UpdateCheck {}
+    }
+    if update_check_disabled() {
+        return UpdateCheck {}
+    }
+    let now = now_seconds()
+    if read_checked_at() is .Some(checked) {
+        let age = now - checked
+        if age >= 0.0 && age < raft.core.UPDATE_CHECK_INTERVAL.to_f64() {
+            return UpdateCheck {}
+        }
+    }
+    save_update_check()
+    let child = spawn_fetch("${api}/latest", raft.core.UPDATE_CHECK_TIMEOUT)
+    UpdateCheck { child }
+}
+
+/// Wait at most UPDATE_CHECK_TIMEOUT for the background fetch and print the stderr notice.
+pub fn UpdateCheck.finish(move check: UpdateCheck) needs { std.sys.Process, std.sys.Stdio } {
+    notice(move check)
+}
+
+priv fn notice(move check: UpdateCheck) needs { std.sys.Process, std.sys.Stdio } {
+    match move check.child {
+        .Some(c) => {
+            defer c.abort()
+            let exit: Option<std.sys.Exit> = try {
+                c.wait_within(raft.core.UPDATE_CHECK_TIMEOUT * 1_000_000_000)?
+            } catch {
+                std.sys.IoError { .. } => Option.None,
+            }
+            if exit is .Some(_) {
+                let out = std.bytes.Bytes.new()
+                let _ = try {
+                    while c.read_stdout_some(mut out)? > 0 {}
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                let text = out.to_str() ?? ""
+                let latest: Option<str> = try {
+                    let metadata = parse_release(text)?
+                    Option.Some(metadata.version)
+                } catch {
+                    raft.core.RaftError.Operation { .. } => Option.None,
+                    raft.core.RaftError.Usage { .. } => Option.None,
+                }
+                if latest is .Some(version) {
+                    let newer = try {
+                        raft.core.parse_version(version)? > raft.core.parse_version(raft.core.VERSION)?
+                    } catch {
+                        raft.core.RaftError.Operation { .. } => false,
+                        raft.core.RaftError.Usage { .. } => false,
+                    }
+                    if newer {
+                        let line = "${update_message(version)}\n"
+                        let _ = try {
+                            std.sys.Stdio.write_err_bytes(std.bytes.of_str(line))?
+                            true
+                        } catch {
+                            std.sys.IoError { .. } => false,
+                        }
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+}
+
+/// Abandon a check without waiting, for example after status 130.
+pub fn UpdateCheck.discard(move check: UpdateCheck) needs { std.sys.Process } {
+    discard(move check)
+}
+
+priv fn discard(move check: UpdateCheck) needs { std.sys.Process } {
+    match move check.child {
+        .Some(c) => c.abort(),
+        .None => {}
+    }
+}
+
+pub fn self_update(out: raft.output.Output, args: raft.cli.SelfUpdateArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { raft.core.RaftError } {
+    self_update_api(out, args, releases_api())?
+}
+
+pub fn self_update_api(out: raft.output.Output, args: raft.cli.SelfUpdateArgs, api: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { raft.core.RaftError } {
+    let executable = current_executable()
+    self_update_from(out, args, api, executable)?
+}
+
+pub fn self_update_from(out: raft.output.Output, args: raft.cli.SelfUpdateArgs, api: str, executable: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { raft.core.RaftError } {
+    if args.check {
+        let metadata = release(api, .None, 30)?
+        save_update_check()
+        if raft.core.parse_version(metadata.version)? > raft.core.parse_version(raft.core.VERSION)? {
+            print_out(out, update_message(metadata.version))
+            return raft.core.UPDATE_AVAILABLE
+        }
+        print_out(out, "raft ${raft.core.VERSION} is up to date (latest release: ${metadata.version})")
+        return 0
+    }
+    if args.version is .Some(requested) {
+        if raft.core.parse_version(requested)? == raft.core.parse_version(raft.core.VERSION)? {
+            print_out(out, "raft ${raft.core.VERSION} is already installed")
+            return 0
+        }
+    }
+    let (channel, root) = install_channel(executable)?
+    let npm_tool = if channel == "npm" {
+        match raft.host.which("npm") {
+            .Some(path) => path,
+            .None => fail .Operation { message: "npm installed raft but is not on PATH" },
+        }
+    } else {
+        ""
+    }
+    let metadata = release(api, args.version, 30)?
+    let target = metadata.version.clone()
+    if args.version is .None && raft.core.parse_version(target)? <= raft.core.parse_version(raft.core.VERSION)? {
+        print_out(out, "raft ${raft.core.VERSION} is up to date (latest release: $target)")
+        return 0
+    }
+    if channel == "npm" {
+        let install_argv: Vec<str> = [npm_tool, "install", "--global", "--prefix", root.clone(), "@microck/raft@${target}"]
+        let result = try {
+            raft.host.run(install_argv, merged_to_stdout())?
+        } catch {
+            std.sys.IoError { .. } => fail .Operation { message: "Cannot run npm" },
+        }
+        if result.stdout.len() > 0 {
+            let _ = try {
+                raft.output.stderr_bytes(out, result.stdout)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        }
+        if result.code != 0 {
+            fail .Operation { message: "npm install failed with exit code ${result.code}" }
+        }
+    } else {
+        let asset_name = platform_asset()?
+        let base = temp_base()
+        let work = std.path.join(base, "raft-update-${std.sys.Process.pid()}-${std.sys.Clock.wall().ns}")
+        let _ = try {
+            std.sys.Fs.make_dir_all(work)?
+            true
+        } catch {
+            std.sys.IoError { .. } => fail .Operation { message: "Cannot create $work" },
+        }
+        defer remove_tree_quiet(work)
+        let asset = verified_asset(metadata, work, asset_name)?
+        let _ = try {
+            raft.output.stderr_text(out, "Verified $asset_name against the release SHA256SUMS\n")?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let bytes = try {
+            std.sys.Fs.read(asset)?
+        } catch {
+            std.sys.IoError { .. } => fail .Operation { message: "Cannot read downloaded $asset_name" },
+        }
+        try {
+            std.sys.Fs.write(root, bytes)?
+        } catch {
+            std.sys.IoError { .. } => fail .Operation { message: "Cannot replace $root; check its permissions and retry" },
+        }
+    }
+    let installed_exe = if channel == "npm" { std.path.join(root, "bin/raft") } else { root.clone() }
+    let installed = try {
+        raft.host.run([installed_exe, "--version"], raft.host.RunOptions.capture())?
+    } catch {
+        std.sys.IoError { .. } => fail .Operation { message: "Cannot run the installed raft" },
+    }
+    if installed.code != 0 {
+        fail .Operation { message: "$channel installed raft but it failed to run" }
+    }
+    let reported = installed.stdout_text().trim().clone()
+    if reported != target {
+        fail .Operation { message: "$channel installed $reported, not $target" }
+    }
+    print_out(out, "raft ${raft.core.VERSION} -> $target")
+    print_out(out, "Release notes: ${metadata.html_url}")
+    print_out(out, "Hosts were not changed. Run `raft doctor`: if a host's worker differs from this CLI, redeploy that host from release ${metadata.tag_name}. `raft host add` now imports ${metadata.tag_name} images by default.")
+    0
+}
+
+priv fn print_out(out: raft.output.Output, text: str) needs { std.sys.Stdio } {
+    let _ = try {
+        raft.output.print_line(out, text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn merged_to_stdout() -> raft.host.RunOptions {
+    raft.host.RunOptions { stdout: .Capture, stderr: .MergeStdout }
+}
+
+priv fn temp_base() -> str needs { std.sys.Env } {
+    for name in ["TMPDIR", "TEMP", "TMP"] {
+        match std.sys.Env.var(name) {
+            .Some(v) => if !v.is_empty() { return v },
+            .None => {}
+        }
+    }
+    "/tmp"
+}
+
+priv fn remove_tree_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.remove_tree(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+test "parse release metadata" {
+    let metadata = parse_release("{\"tag_name\":\"v0.14.1\",\"html_url\":\"https://example.test/r\",\"assets\":[{\"name\":\"SHA256SUMS\",\"browser_download_url\":\"https://example.test/sums\",\"size\":12}]}")?
+    assert metadata.version == "0.14.1"
+    assert metadata.tag_name == "v0.14.1"
+    assert metadata.html_url == "https://example.test/r"
+    assert metadata.assets.len() == 1
+    assert metadata.assets[0].name == "SHA256SUMS"
+    assert metadata.assets[0].url == "https://example.test/sums"
+    let plain = parse_release("{\"tag_name\":\"1.2.3\",\"extra\":{\"nested\":[1,2,3]}}")?
+    assert plain.version == "1.2.3"
+    assert plain.html_url == ""
+    assert plain.assets.len() == 0
+}
+
+test "parse release rejects bad metadata" {
+    let invalid = try {
+        let _ = parse_release("not json")?
+        ""
+    } catch {
+        raft.core.RaftError.Operation { message } => message.clone(),
+        raft.core.RaftError.Usage { .. } => "usage",
+    }
+    assert invalid == "Release metadata is not valid JSON"
+    let array = try {
+        let _ = parse_release("[]")?
+        ""
+    } catch {
+        raft.core.RaftError.Operation { message } => message.clone(),
+        raft.core.RaftError.Usage { .. } => "usage",
+    }
+    assert array == "Release metadata is not a JSON object"
+    let missing = try {
+        let _ = parse_release("{\"html_url\":\"x\"}")?
+        ""
+    } catch {
+        raft.core.RaftError.Operation { message } => message.clone(),
+        raft.core.RaftError.Usage { .. } => "usage",
+    }
+    assert missing == "Release metadata has no tag_name"
+    let bad_version = try {
+        let _ = parse_release("{\"tag_name\":\"v1.2\"}")?
+        ""
+    } catch {
+        raft.core.RaftError.Operation { message } => message.clone(),
+        raft.core.RaftError.Usage { .. } => "usage",
+    }
+    assert bad_version == "Not a release version: v1.2"
+}
+
+test "release version strips v" {
+    assert release_version("v1.2.3")? == "1.2.3"
+    assert release_version("1.2.3")? == "1.2.3"
+    for text in ["1.2", "1.2.3-rc1", "", "v1.2.3.4", " 1.2.3", "1.2.3\n", "latest"] {
+        let rejected = try {
+            let _ = release_version(text)?
+            false
+        } catch {
+            raft.core.RaftError.Usage { .. } => true,
+            raft.core.RaftError.Operation { .. } => false,
+        }
+        assert rejected
+    }
+}
+
+test "version comparison is numeric" {
+    assert raft.core.parse_version("0.10.0")? > raft.core.parse_version("0.9.12")?
+    assert raft.core.parse_version("v1.2.3")? == raft.core.parse_version("1.2.3")?
+    assert raft.core.parse_version("0.14.0")? <= raft.core.parse_version("0.14.0")?
+    assert update_message("0.15.0") == "raft 0.15.0 is available (you have 0.14.0). Run: raft self-update"
+}
+
+test "hex digest validation" {
+    assert is_hex64("2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824")
+    assert is_hex64("2CF24DBA5FB0A30E26E83B2AC5B9E29E1B161E5C1FA7425E73043362938B9824")
+    assert !is_hex64("2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b982")
+    assert !is_hex64("2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824a")
+    assert !is_hex64("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz")
+}
+
+test "command skips notice" {
+    assert command_skips_notice(.Version)
+    assert command_skips_notice(.Help { topic: "" })
+    assert command_skips_notice(.Completions { shell: .Bash })
+    assert command_skips_notice(.Complete { words: [] })
+    assert command_skips_notice(.Mcp { args: raft.cli.McpArgs {} })
+    assert command_skips_notice(.SelfUpdate { args: raft.cli.SelfUpdateArgs {} })
+    assert !command_skips_notice(.Locations)
+    assert !command_skips_notice(.List { location: .None, all_projects: false })
+    assert !command_skips_notice(.Note { args: raft.cli.NoteArgs { target: "lab", text: .None } })
+}
+
+test "install channel detects source checkout" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/src/raft/.git")?
+        std.sys.Fs.write("/src/raft/raft", std.bytes.of_str(""))?
+        let refused = try {
+            let _ = install_channel("/src/raft/raft")?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message.contains("source checkout") && message.contains("blood build --release -o dist/raft"),
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert refused
+        std.sys.Fs.make_dir_all("/src/raft/dist")?
+        std.sys.Fs.write("/src/raft/dist/raft", std.bytes.of_str(""))?
+        let dist_refused = try {
+            let _ = install_channel("/src/raft/dist/raft")?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message.contains("source checkout"),
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert dist_refused
+        std.sys.Fs.make_dir_all("/src/checkout")?
+        std.sys.Fs.write("/src/checkout/package.blood", std.bytes.of_str(""))?
+        std.sys.Fs.write("/src/checkout/raft", std.bytes.of_str(""))?
+        let package_refused = try {
+            let _ = install_channel("/src/checkout/raft")?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message.contains("source checkout"),
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert package_refused
+    }
+}
+
+test "install channel refuses uv tool" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/tools/raft/bin")?
+        std.sys.Fs.write("/tools/raft/uv-receipt.toml", std.bytes.of_str(""))?
+        std.sys.Fs.write("/tools/raft/bin/raft", std.bytes.of_str(""))?
+        let refused = try {
+            let _ = install_channel("/tools/raft/bin/raft")?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message.contains("uv tool") && message.contains("no longer published"),
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert refused
+    }
+}
+
+test "install channel detects npm global install" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/prefix/lib/node_modules/@microck/raft/bin")?
+        std.sys.Fs.make_dir_all("/prefix/bin")?
+        std.sys.Fs.write("/prefix/lib/node_modules/@microck/raft/bin/raft-linux-x64", std.bytes.of_str(""))?
+        std.sys.Fs.write("/prefix/lib/node_modules/@microck/raft/bin/raft.js", std.bytes.of_str(""))?
+        std.sys.Fs.symlink("../lib/node_modules/@microck/raft/bin/raft.js", "/prefix/bin/raft")?
+        let (channel, root) = install_channel("/prefix/bin/raft")?
+        assert channel == "npm"
+        assert root == "/prefix"
+        let (pkg_channel, pkg_root) = install_channel("/prefix/lib/node_modules/@microck/raft/bin/raft-linux-x64")?
+        assert pkg_channel == "npm"
+        assert pkg_root == "/prefix"
+        let (js_channel, js_root) = install_channel("/prefix/lib/node_modules/@microck/raft/bin/raft.js")?
+        assert js_channel == "npm"
+        assert js_root == "/prefix"
+        std.sys.Fs.make_dir_all("/binprefix/lib/node_modules/@microck/raft/bin")?
+        std.sys.Fs.make_dir_all("/binprefix/bin")?
+        std.sys.Fs.write("/binprefix/lib/node_modules/@microck/raft/bin/raft", std.bytes.of_str(""))?
+        std.sys.Fs.symlink("../lib/node_modules/@microck/raft/bin/raft", "/binprefix/bin/raft")?
+        let (bin_channel, bin_root) = install_channel("/binprefix/bin/raft")?
+        assert bin_channel == "npm"
+        assert bin_root == "/binprefix"
+        std.sys.Fs.make_dir_all("/lib/node_modules/@microck/raft/bin")?
+        std.sys.Fs.make_dir_all("/bin")?
+        std.sys.Fs.write("/lib/node_modules/@microck/raft/bin/raft.js", std.bytes.of_str(""))?
+        std.sys.Fs.symlink("../lib/node_modules/@microck/raft/bin/raft.js", "/bin/raft")?
+        let (root_channel, root_prefix) = install_channel("/bin/raft")?
+        assert root_channel == "npm"
+        assert root_prefix == "/"
+    }
+}
+
+test "install channel refuses unmanaged layouts" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/work/loose")?
+        std.sys.Fs.write("/work/loose/other", std.bytes.of_str(""))?
+        let loose = try {
+            let _ = install_channel("/work/loose/other")?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message.contains("neither") && message.contains("https://github.com/Microck/raft/releases"),
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert loose
+        std.sys.Fs.write("/work/loose/raft", std.bytes.of_str(""))?
+        let (channel, root) = install_channel("/work/loose/raft")?
+        assert channel == "binary"
+        assert root == "/work/loose/raft"
+        std.sys.Fs.make_dir_all("/work/project/node_modules/@microck/raft/bin")?
+        std.sys.Fs.write("/work/project/node_modules/@microck/raft/bin/raft-linux-x64", std.bytes.of_str(""))?
+        let project = try {
+            let _ = install_channel("/work/project/node_modules/@microck/raft/bin/raft-linux-x64")?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message.contains("neither"),
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert project
+        std.sys.Fs.make_dir_all("/work/lib/node_modules/@microck/raft/bin")?
+        std.sys.Fs.write("/work/lib/node_modules/@microck/raft/bin/raft-linux-x64", std.bytes.of_str(""))?
+        let no_link = try {
+            let _ = install_channel("/work/lib/node_modules/@microck/raft/bin/raft-linux-x64")?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message.contains("neither"),
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert no_link
+        std.sys.Fs.make_dir_all("/work/tools/raft/bin")?
+        std.sys.Fs.write("/work/tools/raft/uv-receipt.toml", std.bytes.of_str(""))?
+        std.sys.Fs.write("/work/tools/raft/bin/raft", std.bytes.of_str(""))?
+        let uv = try {
+            let _ = install_channel("/work/tools/raft/bin/raft")?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message.contains("uv tool"),
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert uv
+    }
+}
+
+test "save update check writes cache" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        save_update_check()
+        assert std.sys.Fs.read_text("/home/tester/.cache/raft/update.json")? == "{\"checkedAt\":0.000000000}"
+        std.sys.Env.Test.set("XDG_CACHE_HOME", "/cache")
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 90_500_000_000 })
+        save_update_check()
+        assert std.sys.Fs.read_text("/cache/raft/update.json")? == "{\"checkedAt\":90.500000000}"
+    }
+}
+
+priv struct Fixture {
+    child: std.sys.IoChild
+    base: str
+}
+
+priv fn fixture_server_script() -> str {
+    r#"import http.server, os, sys, time
+root = sys.argv[1]
+log = sys.argv[2]
+delay_file = sys.argv[3]
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        try:
+            delay = float(open(delay_file).read().strip() or "0")
+        except Exception:
+            delay = 0.0
+        if delay > 0:
+            time.sleep(delay)
+        with open(log, "a") as f:
+            f.write(self.path + "\n")
+            f.write("UA=" + self.headers.get("User-Agent", "") + "\n")
+            f.write("Accept=" + self.headers.get("Accept", "") + "\n")
+        p = os.path.join(root, self.path.lstrip("/"))
+        if os.path.isfile(p):
+            data = open(p, "rb").read()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        else:
+            self.send_error(404)
+    def log_message(self, *a):
+        pass
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+print(srv.server_address[1], flush=True)
+srv.serve_forever()
+"#
+}
+
+priv fn start_fixture(root: str, log: str, delay_file: str) -> Option<Fixture> needs { std.sys.Process } {
+    let cmd = std.sys.command("python3")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, fixture_server_script())
+    std.sys.arg(mut cmd, root)
+    std.sys.arg(mut cmd, log)
+    std.sys.arg(mut cmd, delay_file)
+    let child = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: false })?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    child.close_stdin()
+    let buf = std.bytes.Bytes.new()
+    let port = ""
+    while true {
+        let n = try { child.read_stdout_some(mut buf)? } catch { std.sys.IoError { .. } => 0 }
+        if n == 0 { break }
+        let text = buf.to_str() ?? ""
+        let nl = text.find("\n") ?? std.u64.MAX
+        if nl != std.u64.MAX {
+            port = text[0..nl].trim().clone()
+            break
+        }
+    }
+    if port.is_empty() {
+        child.abort()
+        return .None
+    }
+    .Some(Fixture { child, base: "http://127.0.0.1:$port" })
+}
+
+priv fn write_fixture_file(root: str, rel: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(root, rel)
+    let parent = std.path.parent(path) ?? ""
+    if !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    std.sys.Fs.write(path, std.bytes.of_str(content))?
+}
+
+priv fn make_executable(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, 0o755)?
+}
+
+priv fn release_json(base: str, version: str, asset_name: str) -> str {
+    let tag = "v$version"
+    let assets = ""
+    if !asset_name.is_empty() {
+        assets = "{\"name\":\"$asset_name\",\"browser_download_url\":\"$base/assets/$tag/$asset_name\"},{\"name\":\"SHA256SUMS\",\"browser_download_url\":\"$base/assets/$tag/SHA256SUMS\"}"
+    }
+    "{\"tag_name\":\"$tag\",\"html_url\":\"$base/releases/tag/$tag\",\"assets\":[$assets]}"
+}
+
+priv fn read_log(log: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        Option.Some(std.sys.Fs.read_text(log)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+        std.Malformed { .. } => Option.None,
+    }
+}
+
+priv fn request_count(log: str) -> u64 needs { std.sys.Fs } {
+    let text = match read_log(log) {
+        .Some(t) => t,
+        .None => return 0,
+    }
+    let count: u64 = 0
+    for line in text.split("\n") {
+        if line.starts_with("/") { count += 1 }
+    }
+    count
+}
+
+priv fn set_delay(delay_file: str, seconds: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(delay_file, std.bytes.of_str(seconds))?
+}
+
+test "release fetch and 404 against local server" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Fixed } {
+        let dir = std.test.TempDir.new_in("/tmp", "raft-update-release")?
+        defer dir.close_quiet()
+        let root = std.path.join(dir.path(), "www")
+        let log = std.path.join(dir.path(), "log.txt")
+        let delay = std.path.join(dir.path(), "delay.txt")
+        let started = start_fixture(root, log, delay)
+        let .Some(server) = started else { return }
+        let Fixture { child, base } = server
+        defer child.abort()
+        write_fixture_file(root, "api/latest", release_json(base, "0.15.0", ""))?
+        write_fixture_file(root, "api/tags/v0.14.1", release_json(base, "0.14.1", ""))?
+        write_fixture_file(root, "assets/file.txt", "downloaded")?
+        let api = "${base}/api"
+        let latest = release(api, .None, 5)?
+        assert latest.version == "0.15.0"
+        let tagged = release(api, .Some("0.14.1"), 5)?
+        assert tagged.version == "0.14.1"
+        let missing = try {
+            let _ = release(api, .Some("98.0.0"), 5)?
+            ""
+        } catch {
+            raft.core.RaftError.Operation { message } => message.clone(),
+            raft.core.RaftError.Usage { .. } => "usage",
+        }
+        assert missing == "No published Raft release v98.0.0"
+        let latest_missing = try {
+            let _ = release("${base}/missing", .None, 5)?
+            ""
+        } catch {
+            raft.core.RaftError.Operation { message } => message.clone(),
+            raft.core.RaftError.Usage { .. } => "usage",
+        }
+        assert latest_missing.contains("404") && !latest_missing.contains("No published")
+        let refused = try {
+            let _ = release("http://127.0.0.1:9/api", .Some("1.404.0"), 5)?
+            ""
+        } catch {
+            raft.core.RaftError.Operation { message } => message.clone(),
+            raft.core.RaftError.Usage { .. } => "usage",
+        }
+        assert !refused.contains("No published")
+        let download_path = std.path.join(dir.path(), "downloaded.txt")
+        fetch_file("${base}/assets/file.txt", download_path, 5)?
+        assert std.sys.Fs.read_text(download_path)? == "downloaded"
+        let log_text = read_log(log) ?? ""
+        assert log_text.contains("UA=OpenAI File Downloader, XaiImageApiFetch/1.0")
+        assert log_text.contains("Accept=application/vnd.github+json")
+        assert log_text.contains("/api/latest")
+        assert log_text.contains("/api/tags/v0.14.1")
+        assert log_text.contains("/assets/file.txt")
+    }
+}
+
+test "sha256 file and verified asset" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Fixed } {
+        let dir = std.test.TempDir.new_in("/tmp", "raft-update-asset")?
+        defer dir.close_quiet()
+        let hello = std.path.join(dir.path(), "hello.txt")
+        std.sys.Fs.write(hello, std.bytes.of_str("hello"))?
+        let digest = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+        assert sha256_file(hello)? == digest
+        let root = std.path.join(dir.path(), "www")
+        let log = std.path.join(dir.path(), "log.txt")
+        let delay = std.path.join(dir.path(), "delay.txt")
+        let started = start_fixture(root, log, delay)
+        let .Some(server) = started else { return }
+        let Fixture { child, base } = server
+        defer child.abort()
+        let asset_name = "raft-linux-x64"
+        write_fixture_file(root, "api/latest", release_json(base, "99.0.0", asset_name))?
+        write_fixture_file(root, "assets/v99.0.0/$asset_name", "hello")?
+        write_fixture_file(root, "assets/v99.0.0/SHA256SUMS", "$digest  $asset_name\n")?
+        let metadata = release("${base}/api", .None, 5)?
+        let work = std.path.join(dir.path(), "work")
+        std.sys.Fs.make_dir_all(work)?
+        let asset = verified_asset(metadata, work, asset_name)?
+        assert asset == std.path.join(work, asset_name)
+        assert std.sys.Fs.read_text(asset)? == "hello"
+        write_fixture_file(root, "assets/v99.0.0/SHA256SUMS", "0000000000000000000000000000000000000000000000000000000000000000  $asset_name\n")?
+        let mismatch = try {
+            let _ = verified_asset(metadata, work, asset_name)?
+            ""
+        } catch {
+            raft.core.RaftError.Operation { message } => message.clone(),
+            raft.core.RaftError.Usage { .. } => "usage",
+        }
+        assert mismatch == "$asset_name does not match the release SHA256SUMS; nothing was installed"
+        write_fixture_file(root, "assets/v99.0.0/SHA256SUMS", "$digest  raft-linux-arm64\n")?
+        let wrong_name = try {
+            let _ = verified_asset(metadata, work, asset_name)?
+            ""
+        } catch {
+            raft.core.RaftError.Operation { message } => message.clone(),
+            raft.core.RaftError.Usage { .. } => "usage",
+        }
+        assert wrong_name == "$asset_name does not match the release SHA256SUMS; nothing was installed"
+        let no_asset = parse_release(release_json(base, "99.0.0", ""))?
+        let missing_asset = try {
+            let _ = verified_asset(no_asset, work, asset_name)?
+            ""
+        } catch {
+            raft.core.RaftError.Operation { message } => message.clone(),
+            raft.core.RaftError.Usage { .. } => "usage",
+        }
+        assert missing_asset == "Release v99.0.0 has no $asset_name; nothing was installed"
+        let only_asset = parse_release("{\"tag_name\":\"v99.0.0\",\"html_url\":\"$base/releases/tag/v99.0.0\",\"assets\":[{\"name\":\"$asset_name\",\"browser_download_url\":\"$base/assets/v99.0.0/$asset_name\"}]}")?
+        let missing_sums = try {
+            let _ = verified_asset(only_asset, work, asset_name)?
+            ""
+        } catch {
+            raft.core.RaftError.Operation { message } => message.clone(),
+            raft.core.RaftError.Usage { .. } => "usage",
+        }
+        assert missing_sums == "Release v99.0.0 has no SHA256SUMS; nothing was installed"
+    }
+}
+
+test "passive notice against local server" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        let dir = std.test.TempDir.new_in("/tmp", "raft-update-notice")?
+        defer dir.close_quiet()
+        let root = std.path.join(dir.path(), "www")
+        let log = std.path.join(dir.path(), "log.txt")
+        let delay = std.path.join(dir.path(), "delay.txt")
+        let started = start_fixture(root, log, delay)
+        let .Some(server) = started else { return }
+        let Fixture { child, base } = server
+        defer child.abort()
+        write_fixture_file(root, "api/latest", release_json(base, "99.0.0", ""))?
+        let api = "${base}/api"
+        let cache = std.path.join(dir.path(), "cache")
+        std.sys.Env.Test.set("XDG_CACHE_HOME", cache)
+        let out = raft.output.Output { json: false }
+        let expected = "raft 99.0.0 is available (you have 0.14.0). Run: raft self-update\n"
+        let first = update_check_api(out, .Locations, api)
+        notice(move first)
+        assert std.sys.Stdio.Capture.stderr_text()? == expected
+        assert request_count(log) == 1
+        let cached = std.sys.Fs.read_text(std.path.join(cache, "raft/update.json"))?
+        assert cached == "{\"checkedAt\":0.000000000}"
+        std.sys.Stdio.Capture.clear_stderr()
+        let second = update_check_api(out, .Locations, api)
+        notice(move second)
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert request_count(log) == 1
+        let skipped = update_check_api(out, .SelfUpdate { args: raft.cli.SelfUpdateArgs {} }, api)
+        notice(move skipped)
+        let completions = update_check_api(out, .Completions { shell: .Bash }, api)
+        notice(move completions)
+        let complete = update_check_api(out, .Complete { words: [] }, api)
+        notice(move complete)
+        let mcp = update_check_api(out, .Mcp { args: raft.cli.McpArgs {} }, api)
+        notice(move mcp)
+        let json_check = update_check_api(raft.output.Output { json: true }, .Locations, api)
+        notice(move json_check)
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert request_count(log) == 1
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 25 * 3600 * 1_000_000_000 })
+        std.sys.Env.Test.set("RAFT_NO_UPDATE_CHECK", "1")
+        let disabled = update_check_api(out, .Locations, api)
+        notice(move disabled)
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert request_count(log) == 1
+        std.sys.Env.Test.set("RAFT_NO_UPDATE_CHECK", "0")
+        let zero_disabled = update_check_api(out, .Locations, api)
+        notice(move zero_disabled)
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert request_count(log) == 1
+        std.sys.Env.Test.unset("RAFT_NO_UPDATE_CHECK")
+        let stale = update_check_api(out, .Locations, api)
+        notice(move stale)
+        assert std.sys.Stdio.Capture.stderr_text()? == expected
+        assert request_count(log) == 2
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 25 * 3600 * 1_000_000_000 })
+        let unreachable = update_check_api(out, .Locations, "http://127.0.0.1:9/api")
+        notice(move unreachable)
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        let refreshed = std.sys.Fs.read_text(std.path.join(cache, "raft/update.json"))?
+        assert refreshed == "{\"checkedAt\":180000.000000000}"
+        let after_failure = update_check_api(out, .Locations, api)
+        notice(move after_failure)
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert request_count(log) == 2
+        std.sys.Fs.remove(std.path.join(cache, "raft/update.json"))?
+        set_delay(delay, "5")?
+        let hanging = update_check_api(out, .Locations, api)
+        notice(move hanging)
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        set_delay(delay, "0")?
+    }
+}
+
+priv fn fake_raft_script() -> str {
+    r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  dir="$(dirname "$(readlink -f "$0")")"
+  if [ -f "$dir/version" ]; then cat "$dir/version"; else cat "$dir/../version"; fi
+fi
+"#
+}
+
+priv fn fake_npm_script() -> str {
+    r#"#!/bin/sh
+prefix=""
+target=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --prefix) prefix="$2"; shift 2 ;;
+    @microck/raft@*) target="${1#@microck/raft@}"; shift ;;
+    *) shift ;;
+  esac
+done
+echo "npm installing $target into $prefix"
+echo "npm stderr line" >&2
+if [ -n "$prefix" ]; then
+  printf '%s\n' "$target" > "$prefix/lib/node_modules/@microck/raft/version"
+fi
+exit 0
+"#
+}
+
+test "self update check and version guards" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        let dir = std.test.TempDir.new_in("/tmp", "raft-update-check")?
+        defer dir.close_quiet()
+        let root = std.path.join(dir.path(), "www")
+        let log = std.path.join(dir.path(), "log.txt")
+        let delay = std.path.join(dir.path(), "delay.txt")
+        let started = start_fixture(root, log, delay)
+        let .Some(server) = started else { return }
+        let Fixture { child, base } = server
+        defer child.abort()
+        let api = "${base}/api"
+        std.sys.Env.Test.set("XDG_CACHE_HOME", std.path.join(dir.path(), "cache"))
+        let out = raft.output.Output { json: false }
+        write_fixture_file(root, "api/latest", release_json(base, "99.0.0", ""))?
+        let newer = self_update_from(out, raft.cli.SelfUpdateArgs { check: true, version: .None }, api, "/nonexistent")?
+        assert newer == raft.core.UPDATE_AVAILABLE
+        assert std.sys.Stdio.Capture.stdout_text()? == "raft 99.0.0 is available (you have 0.14.0). Run: raft self-update\n"
+        assert std.sys.Fs.exists(std.path.join(dir.path(), "cache/raft/update.json"))?
+        std.sys.Stdio.Capture.clear_stdout()
+        write_fixture_file(root, "api/latest", release_json(base, "0.14.0", ""))?
+        let current = self_update_from(out, raft.cli.SelfUpdateArgs { check: true, version: .None }, api, "/nonexistent")?
+        assert current == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "raft 0.14.0 is up to date (latest release: 0.14.0)\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        let same = self_update_from(out, raft.cli.SelfUpdateArgs { check: false, version: .Some("0.14.0") }, "http://127.0.0.1:9/api", "/nonexistent")?
+        assert same == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "raft 0.14.0 is already installed\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        let same_v = self_update_from(out, raft.cli.SelfUpdateArgs { check: false, version: .Some("v0.14.0") }, "http://127.0.0.1:9/api", "/nonexistent")?
+        assert same_v == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "raft 0.14.0 is already installed\n"
+        let checkout = std.path.join(dir.path(), "checkout")
+        std.sys.Fs.make_dir_all(std.path.join(checkout, ".git"))?
+        std.sys.Fs.write(std.path.join(checkout, "raft"), std.bytes.of_str(""))?
+        let before = request_count(log)
+        let refused: u8 = try {
+            let _ = self_update_from(out, raft.cli.SelfUpdateArgs { check: false, version: .None }, api, std.path.join(checkout, "raft"))?
+            0
+        } catch {
+            raft.core.RaftError.Operation { message } => { assert message.contains("source checkout"); 1 },
+            raft.core.RaftError.Usage { .. } => 2,
+        }
+        assert refused == 1
+        assert request_count(log) == before
+    }
+}
+
+test "self update npm channel" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        let dir = std.test.TempDir.new_in("/tmp", "raft-update-npm")?
+        defer dir.close_quiet()
+        let root = std.path.join(dir.path(), "www")
+        let log = std.path.join(dir.path(), "log.txt")
+        let delay = std.path.join(dir.path(), "delay.txt")
+        let started = start_fixture(root, log, delay)
+        let .Some(server) = started else { return }
+        let Fixture { child, base } = server
+        defer child.abort()
+        let api = "${base}/api"
+        let prefix = std.path.join(dir.path(), "npm")
+        let pkg = std.path.join(prefix, "lib/node_modules/@microck/raft")
+        std.sys.Fs.make_dir_all(std.path.join(pkg, "bin"))?
+        std.sys.Fs.make_dir_all(std.path.join(prefix, "bin"))?
+        let exe = std.path.join(pkg, "bin/raft-linux-x64")
+        std.sys.Fs.write(exe, std.bytes.of_str(fake_raft_script()))?
+        make_executable(exe)?
+        std.sys.Fs.write(std.path.join(pkg, "bin/raft.js"), std.bytes.of_str(fake_raft_script()))?
+        make_executable(std.path.join(pkg, "bin/raft.js"))?
+        std.sys.Fs.write(std.path.join(pkg, "version"), std.bytes.of_str("0.14.0\n"))?
+        std.sys.Fs.symlink("../lib/node_modules/@microck/raft/bin/raft.js", std.path.join(prefix, "bin/raft"))?
+        let fakebin = std.path.join(dir.path(), "fakebin")
+        std.sys.Fs.make_dir_all(fakebin)?
+        let npm = std.path.join(fakebin, "npm")
+        std.sys.Fs.write(npm, std.bytes.of_str(fake_npm_script()))?
+        make_executable(npm)?
+        std.sys.Env.Test.set("PATH", "${fakebin}:/usr/bin:/bin")
+        std.sys.Env.Test.set("XDG_CACHE_HOME", std.path.join(dir.path(), "cache"))
+        let out = raft.output.Output { json: false }
+        write_fixture_file(root, "api/latest", release_json(base, "99.0.0", ""))?
+        let code = self_update_from(out, raft.cli.SelfUpdateArgs { check: false, version: .None }, api, exe)?
+        assert code == 0
+        let stdout = std.sys.Stdio.Capture.stdout_text()?
+        assert stdout == "raft 0.14.0 -> 99.0.0\nRelease notes: ${base}/releases/tag/v99.0.0\nHosts were not changed. Run `raft doctor`: if a host's worker differs from this CLI, redeploy that host from release v99.0.0. `raft host add` now imports v99.0.0 images by default.\n"
+        let stderr = std.sys.Stdio.Capture.stderr_text()?
+        assert stderr.contains("npm installing 99.0.0 into $prefix")
+        assert stderr.contains("npm stderr line")
+        assert std.sys.Fs.read_text(std.path.join(pkg, "version"))? == "99.0.0\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        write_fixture_file(root, "api/latest", release_json(base, "0.14.0", ""))?
+        let up_to_date = self_update_from(out, raft.cli.SelfUpdateArgs { check: false, version: .None }, api, exe)?
+        assert up_to_date == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "raft 0.14.0 is up to date (latest release: 0.14.0)\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        write_fixture_file(root, "api/tags/v0.13.0", release_json(base, "0.13.0", ""))?
+        let rollback = self_update_from(out, raft.cli.SelfUpdateArgs { check: false, version: .Some("0.13.0") }, api, exe)?
+        assert rollback == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.starts_with("raft 0.14.0 -> 0.13.0\n")
+        assert std.sys.Fs.read_text(std.path.join(pkg, "version"))? == "0.13.0\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let missing: u8 = try {
+            let _ = self_update_from(out, raft.cli.SelfUpdateArgs { check: false, version: .Some("98.0.0") }, api, exe)?
+            0
+        } catch {
+            raft.core.RaftError.Operation { message } => { assert message == "No published Raft release v98.0.0"; 1 },
+            raft.core.RaftError.Usage { .. } => 2,
+        }
+        assert missing == 1
+        let empty_path = std.path.join(dir.path(), "empty")
+        std.sys.Fs.make_dir_all(empty_path)?
+        std.sys.Env.Test.set("PATH", empty_path)
+        let no_npm: u8 = try {
+            let _ = self_update_from(out, raft.cli.SelfUpdateArgs { check: false, version: .None }, api, exe)?
+            0
+        } catch {
+            raft.core.RaftError.Operation { message } => { assert message == "npm installed raft but is not on PATH"; 1 },
+            raft.core.RaftError.Usage { .. } => 2,
+        }
+        assert no_npm == 1
+    }
+}
+
+test "self update binary channel" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        let dir = std.test.TempDir.new_in("/tmp", "raft-update-binary")?
+        defer dir.close_quiet()
+        let root = std.path.join(dir.path(), "www")
+        let log = std.path.join(dir.path(), "log.txt")
+        let delay = std.path.join(dir.path(), "delay.txt")
+        let started = start_fixture(root, log, delay)
+        let .Some(server) = started else { return }
+        let Fixture { child, base } = server
+        defer child.abort()
+        let api = "${base}/api"
+        let bin = std.path.join(dir.path(), "bin")
+        std.sys.Fs.make_dir_all(bin)?
+        let exe = std.path.join(bin, "raft")
+        std.sys.Fs.write(exe, std.bytes.of_str(fake_raft_script()))?
+        make_executable(exe)?
+        std.sys.Fs.write(std.path.join(bin, "version"), std.bytes.of_str("0.14.0\n"))?
+        let tmp = std.path.join(dir.path(), "tmp")
+        std.sys.Fs.make_dir_all(tmp)?
+        std.sys.Env.Test.set("TMPDIR", tmp)
+        std.sys.Env.Test.set("XDG_CACHE_HOME", std.path.join(dir.path(), "cache"))
+        let out = raft.output.Output { json: false }
+        let asset_name = platform_asset()?
+        assert asset_name.starts_with("raft-")
+        assert asset_name.len() > 5
+        let asset_script = "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 99.0.0; fi\n"
+        let asset_path = std.path.join(dir.path(), "asset")
+        std.sys.Fs.write(asset_path, std.bytes.of_str(asset_script))?
+        let digest = sha256_file(asset_path)?
+        write_fixture_file(root, "api/latest", release_json(base, "99.0.0", asset_name))?
+        write_fixture_file(root, "assets/v99.0.0/$asset_name", asset_script)?
+        write_fixture_file(root, "assets/v99.0.0/SHA256SUMS", "$digest  $asset_name\n")?
+        let code = self_update_from(out, raft.cli.SelfUpdateArgs { check: false, version: .None }, api, exe)?
+        assert code == 0
+        let stdout = std.sys.Stdio.Capture.stdout_text()?
+        assert stdout == "raft 0.14.0 -> 99.0.0\nRelease notes: ${base}/releases/tag/v99.0.0\nHosts were not changed. Run `raft doctor`: if a host's worker differs from this CLI, redeploy that host from release v99.0.0. `raft host add` now imports v99.0.0 images by default.\n"
+        let stderr = std.sys.Stdio.Capture.stderr_text()?
+        assert stderr.contains("Verified $asset_name against the release SHA256SUMS")
+        assert std.sys.Fs.read_text(exe)? == asset_script
+        assert std.sys.Fs.list(tmp)?.len() == 0
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        // A checksum mismatch refuses and leaves the executable intact.
+        std.sys.Fs.write(exe, std.bytes.of_str(fake_raft_script()))?
+        make_executable(exe)?
+        std.sys.Fs.write(std.path.join(bin, "version"), std.bytes.of_str("0.14.0\n"))?
+        write_fixture_file(root, "assets/v99.0.0/SHA256SUMS", "0000000000000000000000000000000000000000000000000000000000000000  $asset_name\n")?
+        let mismatch: u8 = try {
+            let _ = self_update_from(out, raft.cli.SelfUpdateArgs { check: false, version: .None }, api, exe)?
+            0
+        } catch {
+            raft.core.RaftError.Operation { message } => { assert message == "$asset_name does not match the release SHA256SUMS; nothing was installed"; 1 },
+            raft.core.RaftError.Usage { .. } => 2,
+        }
+        assert mismatch == 1
+        assert std.sys.Fs.read_text(exe)? == fake_raft_script()
+        assert std.sys.Fs.read_text(std.path.join(bin, "version"))? == "0.14.0\n"
+        assert std.sys.Fs.list(tmp)?.len() == 0
+        // A release without the platform asset refuses.
+        write_fixture_file(root, "api/latest", release_json(base, "99.0.0", ""))?
+        let missing_asset: u8 = try {
+            let _ = self_update_from(out, raft.cli.SelfUpdateArgs { check: false, version: .None }, api, exe)?
+            0
+        } catch {
+            raft.core.RaftError.Operation { message } => { assert message == "Release v99.0.0 has no $asset_name; nothing was installed"; 1 },
+            raft.core.RaftError.Usage { .. } => 2,
+        }
+        assert missing_asset == 1
+        assert std.sys.Fs.read_text(std.path.join(bin, "version"))? == "0.14.0\n"
+        // Up-to-date and explicit downgrade.
+        write_fixture_file(root, "api/latest", release_json(base, "0.14.0", ""))?
+        let up_to_date = self_update_from(out, raft.cli.SelfUpdateArgs { check: false, version: .None }, api, exe)?
+        assert up_to_date == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("up to date")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let old_script = "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 0.13.0; fi\n"
+        let old_path = std.path.join(dir.path(), "old-asset")
+        std.sys.Fs.write(old_path, std.bytes.of_str(old_script))?
+        let old_digest = sha256_file(old_path)?
+        write_fixture_file(root, "api/tags/v0.13.0", release_json(base, "0.13.0", asset_name))?
+        write_fixture_file(root, "assets/v0.13.0/$asset_name", old_script)?
+        write_fixture_file(root, "assets/v0.13.0/SHA256SUMS", "$old_digest  $asset_name\n")?
+        let rollback = self_update_from(out, raft.cli.SelfUpdateArgs { check: false, version: .Some("0.13.0") }, api, exe)?
+        assert rollback == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.starts_with("raft 0.14.0 -> 0.13.0\n")
+        assert std.sys.Fs.read_text(exe)? == old_script
+        assert std.sys.Fs.list(tmp)?.len() == 0
+    }
+}
+
+test "update cache freshness parsing" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        let dir = std.test.TempDir.new_in("/tmp", "raft-update-cache")?
+        defer dir.close_quiet()
+        let root = std.path.join(dir.path(), "www")
+        let log = std.path.join(dir.path(), "log.txt")
+        let delay = std.path.join(dir.path(), "delay.txt")
+        let started = start_fixture(root, log, delay)
+        let .Some(server) = started else { return }
+        let Fixture { child, base } = server
+        defer child.abort()
+        write_fixture_file(root, "api/latest", release_json(base, "99.0.0", ""))?
+        let api = "${base}/api"
+        let cache_dir = std.path.join(dir.path(), "cache")
+        let cache_file = std.path.join(cache_dir, "raft/update.json")
+        std.sys.Env.Test.set("XDG_CACHE_HOME", cache_dir)
+        std.sys.Fs.make_dir_all(std.path.join(cache_dir, "raft"))?
+        let out = raft.output.Output { json: false }
+        let expected = "raft 99.0.0 is available (you have 0.14.0). Run: raft self-update\n"
+        // Integer and float timestamps at the current instant are fresh.
+        std.sys.Fs.write(cache_file, std.bytes.of_str("{\"checkedAt\": 0}"))?
+        let int_fresh = update_check_api(out, .Locations, api)
+        notice(move int_fresh)
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert request_count(log) == 0
+        std.sys.Fs.write(cache_file, std.bytes.of_str("{\"checkedAt\": 0.0}"))?
+        let float_fresh = update_check_api(out, .Locations, api)
+        notice(move float_fresh)
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert request_count(log) == 0
+        // A future timestamp counts as stale.
+        std.sys.Fs.write(cache_file, std.bytes.of_str("{\"checkedAt\": 100.0}"))?
+        let future = update_check_api(out, .Locations, api)
+        notice(move future)
+        assert std.sys.Stdio.Capture.stderr_text()? == expected
+        assert request_count(log) == 1
+        assert std.sys.Fs.read_text(cache_file)? == "{\"checkedAt\":0.000000000}"
+        std.sys.Stdio.Capture.clear_stderr()
+        // Invalid, missing and non-numeric timestamps count as stale.
+        std.sys.Fs.write(cache_file, std.bytes.of_str("not json"))?
+        let invalid = update_check_api(out, .Locations, api)
+        notice(move invalid)
+        assert std.sys.Stdio.Capture.stderr_text()? == expected
+        assert request_count(log) == 2
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Fs.write(cache_file, std.bytes.of_str("{\"checkedAt\":\"abc\"}"))?
+        let non_numeric = update_check_api(out, .Locations, api)
+        notice(move non_numeric)
+        assert std.sys.Stdio.Capture.stderr_text()? == expected
+        assert request_count(log) == 3
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Fs.write(cache_file, std.bytes.of_str("{\"other\":1}"))?
+        let missing = update_check_api(out, .Locations, api)
+        notice(move missing)
+        assert std.sys.Stdio.Capture.stderr_text()? == expected
+        assert request_count(log) == 4
+        std.sys.Stdio.Capture.clear_stderr()
+        // An empty RAFT_NO_UPDATE_CHECK does not disable the check.
+        std.sys.Env.Test.set("RAFT_NO_UPDATE_CHECK", "")
+        std.sys.Fs.write(cache_file, std.bytes.of_str("{\"checkedAt\": 0.0}"))?
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 25 * 3600 * 1_000_000_000 })
+        let empty_env = update_check_api(out, .Locations, api)
+        notice(move empty_env)
+        assert std.sys.Stdio.Capture.stderr_text()? == expected
+        assert request_count(log) == 5
+    }
+}

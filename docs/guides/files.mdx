@@ -32,7 +32,7 @@ raft download "$box" /workspace/my-project ./project-copy --recursive
 
 Both destinations must be absent, including symlinks, and their parents must exist. Raft publishes a complete tree; it does not merge into an existing directory. Use another destination name if a previous copy exists.
 
-You keep file contents, executable bits, empty directories, internal hardlinks and relative symlinks within the tree. Links that escape the tree, devices, sockets and FIFOs are rejected. You need Python 3.11.8+ in the guest and enough controller scratch space for the directory archive.
+You keep file contents, executable bits, empty directories, internal hardlinks and relative symlinks within the tree. Links that escape the tree, devices, sockets and FIFOs are rejected. You need GNU `tar` and POSIX shell tools in the guest and enough controller scratch space for the directory archive.
 
 If the project runs as `developer`, change its uploaded ownership:
 

@@ -1,22 +1,67 @@
 """Verify portable recovery between real hosts using a Debian fixture or full image."""
 
 import argparse
+import importlib.util
 import json
 from pathlib import Path
+import re
 import sys
 import tempfile
 import time
 import uuid
-
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from raft import address, incus, inventory, parse_handle, transaction  # noqa: E402
-import importlib.util  # noqa: E402
 
 spec = importlib.util.spec_from_file_location(
     "verify_live", Path(__file__).with_name("verify-live.py")
 )
 live = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(live)
+
+
+def parse_handle(value):
+    location, separator, name = value.partition(":")
+    if not separator or not name or any(ord(char) < 32 or ord(char) == 127 for char in value):
+        raise ValueError("Use the location-qualified handle returned by new")
+    entry = live.settings(location)
+    if "plugin" not in entry and not re.fullmatch(r"rf-[a-f0-9]{16}", name):
+        raise ValueError("Use the location-qualified handle returned by new")
+    return location, name
+
+
+def inventory(location):
+    return [
+        box
+        for box in json.loads(live.incus(location, "list", "--fast", "--format", "json"))
+        if box["config"].get("user.raft") == "true"
+    ]
+
+
+def address(location, name, wait=30):
+    box = next((item for item in inventory(location) if item["name"] == name), None)
+    if box is None:
+        raise ValueError("Raft box not found")
+    vm = box["type"] == "virtual-machine"
+    mac = box["config"].get("volatile.eth0.hwaddr") if vm else None
+    if vm and mac is None:
+        raise ValueError("VM has no managed eth0 hardware address; check that it is running")
+    command = ["ip", "-json", "addr", "show"]
+    if not vm:
+        command += ["dev", "eth0"]
+    deadline = time.monotonic() + wait
+    while True:
+        response = live.raft("exec", f"{location}:{name}", "--", *command, check=False)
+        if response.returncode == 0:
+            for interface in json.loads(response.stdout):
+                if vm and interface.get("address") != mac:
+                    continue
+                for candidate in interface["addr_info"]:
+                    if candidate["family"] == "inet" and candidate["scope"] == "global":
+                        return candidate["local"]
+        elif not vm or time.monotonic() >= deadline:
+            raise RuntimeError(response.stderr.strip())
+        if time.monotonic() >= deadline:
+            device = "managed" if vm else "eth0"
+            raise ValueError(f"Running box has no {device} IPv4 address after {wait} s")
+        time.sleep(0.5)
 
 
 def wait_address(box):
@@ -32,6 +77,18 @@ def wait_address(box):
     raise RuntimeError("Resumed workspace has no managed IPv4 address after 30 seconds")
 
 
+def wait_guest(box, development_image):
+    if development_image:
+        live.wait_running(box)
+        return
+    deadline = time.monotonic() + 40
+    while time.monotonic() < deadline:
+        if live.raft("exec", box, "--", "true", check=False).returncode == 0:
+            return
+        time.sleep(0.2)
+    raise RuntimeError("Guest did not become ready")
+
+
 def verify(source, target, directory, development_image=False):
     fixtures = []
     name = "rf-" + uuid.uuid4().hex[:16]
@@ -44,7 +101,7 @@ def verify(source, target, directory, development_image=False):
             fixtures.append(box)
             live.wait_running(box)
         else:
-            transaction(
+            live.transaction(
                 source,
                 'incus --project raft launch images:debian/13 "$1" '
                 "-c user.raft=true -c limits.cpu=1 -c limits.memory=1GiB; "
@@ -52,7 +109,7 @@ def verify(source, target, directory, development_image=False):
                 name,
             )
             fixtures.append(box)
-            incus(source, "exec", name, "--", "mkdir", "-p", "/workspace")
+            live.incus(source, "exec", name, "--", "mkdir", "-p", "/workspace")
             live.execute(
                 box,
                 "bash",
@@ -167,8 +224,8 @@ def verify(source, target, directory, development_image=False):
             assert not metadata["config"].get("user.raft.expires")
             assert "checkpoint" in live.raft("snapshots", restored).stdout
             live.raft("resume", restored, "--ttl", "600")
+            wait_guest(restored, development_image)
             if development_image:
-                live.wait_running(restored)
                 assert (
                     live.execute(
                         restored,
@@ -193,11 +250,13 @@ def verify(source, target, directory, development_image=False):
             live.raft("stop", restored)
             live.raft("restore", restored, "checkpoint")
             live.raft("resume", restored, "--ttl", "600")
+            wait_guest(restored, development_image)
             assert live.execute(restored, "cat", "/workspace/proof") == "raft-backup-proof"
             restored_config = json.loads(live.raft("info", restored).stdout)["config"]
             assert restored_config["volatile.eth0.hwaddr"] != source_config["volatile.eth0.hwaddr"]
             if source == target:
                 live.raft("resume", box, "--ttl", "600")
+                wait_guest(box, development_image)
                 original_ip = wait_address(box)
                 recovered_ip = wait_address(restored)
                 assert original_ip != recovered_ip

@@ -1,0 +1,844 @@
+/// Detached job records, status JSON and logs/cancel command handlers.
+namespace raft.jobs
+
+pub const ROOT: str = "/var/lib/raft-jobs"
+pub const JOBS_SCRIPT: str = r#""""Host-owned, bounded results for guest systemd jobs.
+
+The controller sends this stdlib-only module to the host. Supervisors are
+transient host services, so closing the controller cannot lose result capture.
+"""
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # Host-side locking runs on Linux; allow controller import on Windows.
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import time
+
+ROOT = Path("/var/lib/raft-jobs")
+LOG_LIMIT = 1024 * 1024
+RECORD_LIMIT = 512
+RETENTION = 7 * 86400
+TERMINAL = {"completed", "cancelled", "interrupted", "failed"}
+STATES = TERMINAL | {"starting", "running"}
+
+
+def sync_directory(directory):
+    descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def save(directory, record):
+    staged = directory / "result.tmp"
+    with staged.open("w") as output:
+        json.dump(record, output)
+        output.flush()
+        os.fsync(output.fileno())
+    staged.replace(directory / "result.json")
+    sync_directory(directory)
+
+
+def load(directory):
+    path = directory / "result.json"
+    try:
+        record = json.loads(path.read_text())
+        if (
+            not isinstance(record, dict)
+            or record.get("job") != directory.name
+            or not isinstance(record.get("box"), str)
+            or not isinstance(record.get("bootId"), str)
+            or not isinstance(record.get("state"), str)
+            or record["state"] not in STATES
+            or (record["state"] in TERMINAL and type(record.get("finishedAt")) is not int)
+        ):
+            raise ValueError("Invalid job record")
+        return record
+    except (FileNotFoundError, ValueError) as error:
+        raise ValueError(
+            f"Detached job not found or its record is unreadable: {path}. "
+            "It may have expired; inspect the host record and retained output if present."
+        ) from error
+
+
+def boot_id():
+    return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+
+
+@contextmanager
+def private_store(root, create=False):
+    if create:
+        root.mkdir(mode=0o700, exist_ok=True)
+        sync_directory(root.parent)
+    descriptor = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    metadata = os.fstat(descriptor)
+    if metadata.st_uid != os.geteuid() or stat.S_IMODE(metadata.st_mode) != 0o700:
+        os.close(descriptor)
+        raise ValueError("Job store must be owned by the host operator with mode 0700")
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def capture(directory, command):
+    """Drain all output while retaining only the first LOG_LIMIT bytes on disk."""
+    dropped = 0
+    kept = 0
+    with (directory / "output").open("wb", buffering=0) as log:
+        with subprocess.Popen(
+            command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL
+        ) as process:
+            while chunk := process.stdout.read1(65536):
+                remaining = max(0, LOG_LIMIT - kept)
+                retained = chunk[:remaining]
+                if retained:
+                    log.write(retained)
+                kept += len(retained)
+                dropped += len(chunk) - len(retained)
+            status = process.wait()
+        os.fsync(log.fileno())
+    return status, dropped
+
+
+def worker(root, name, job):
+    directory = root / job
+    with private_store(root):
+        record = load(directory)
+        record.update(state="running", startedAt=int(time.time()))
+        save(directory, record)
+    command = [
+        "incus",
+        "--project",
+        "raft",
+        "exec",
+        name,
+        "--",
+        "systemd-run",
+        "--quiet",
+        "--wait",
+        "--pipe",
+        # Simple services treat several termination signals as success and discard
+        # their exit metadata. Oneshot retains those failures for inspection below.
+        "--service-type=oneshot",
+        "--unit",
+        job,
+        "--property=WorkingDirectory=/workspace",
+        "--",
+        *record["command"],
+    ]
+    try:
+        status, dropped = capture(directory, command)
+        # During shutdown the guest can still answer queries and return a payload
+        # status. Inspect the manager as well, including for zero-exit handlers.
+        inspected = subprocess.run(
+            [
+                "incus",
+                "--project",
+                "raft",
+                "exec",
+                name,
+                "--",
+                "sh",
+                "-c",
+                'systemctl show "$1" -p ExecMainCode -p ExecMainStatus -p SubState '
+                "&& systemctl show -p SystemState",
+                "raft-job-status",
+                job,
+            ],
+            capture_output=True,
+            timeout=60,
+        )
+        properties = dict(
+            line.split("=", 1)
+            for line in inspected.stdout.decode(errors="replace").splitlines()
+            if "=" in line
+        )
+        confirmed = (
+            inspected.returncode == 0
+            and properties.get("SystemState") not in {None, "stopping"}
+            and (
+                status == 0
+                or (
+                    properties.get("ExecMainCode", "0") != "0"
+                    and properties.get("SubState") != "running"
+                )
+            )
+        )
+        exit_code = None
+        if confirmed:
+            exit_code = 0 if status == 0 else int(properties["ExecMainStatus"])
+            if status != 0 and properties["ExecMainCode"] != "1":
+                exit_code += 128
+        record.update(
+            state="completed" if confirmed else "interrupted",
+            exitCode=exit_code,
+            droppedBytes=dropped,
+        )
+    except subprocess.TimeoutExpired:
+        # Only the post-run inspection has a timeout; an unknown result is not success.
+        record.update(state="interrupted", exitCode=None, droppedBytes=dropped)
+    except Exception as error:
+        record.update(state="failed", exitCode=None, error=str(error))
+    with private_store(root):
+        if (directory / "cancelled").exists():
+            record.update(state="cancelled", exitCode=None)
+        record.pop("command", None)
+        record["finishedAt"] = int(time.time())
+        save(directory, record)
+
+
+def prune(root):
+    # The store lock serializes reconciliation with worker result commits.
+    now = int(time.time())
+    current_boot = boot_id()
+    records = []
+    for directory in root.iterdir():
+        if directory.is_dir():
+            try:
+                records.append((directory, load(directory)))
+            except ValueError:
+                # Preserve damaged records and logs for inspection. A direct query
+                # still reports the record error, without disabling unrelated jobs.
+                continue
+    units = [
+        "raft-" + record["job"]
+        for _, record in records
+        if record["state"] not in TERMINAL and record["bootId"] == current_boot
+    ]
+    states = {}
+    if units:
+        try:
+            response = subprocess.run(
+                ["systemctl", "show", "-p", "Id", "-p", "ActiveState", *units],
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=10,
+            )
+        except subprocess.TimeoutExpired as error:
+            raise RuntimeError(
+                "Timed out reconciling detached jobs; retry the operation"
+            ) from error
+        for block in response.stdout.strip().split("\n\n"):
+            fields = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
+            if "Id" in fields:
+                states[fields["Id"].removesuffix(".service")] = fields.get("ActiveState")
+    for directory, record in records:
+        if record["state"] not in TERMINAL:
+            alive = record["bootId"] == current_boot and states.get("raft-" + record["job"]) in {
+                "active",
+                "activating",
+                "deactivating",
+            }
+            if not alive:
+                record.update(state="interrupted", exitCode=None, finishedAt=now)
+                record.pop("command", None)
+                save(directory, record)
+        if record["state"] in TERMINAL and now - record["finishedAt"] >= RETENTION:
+            shutil.rmtree(directory)
+
+
+def start(root, name, job, payload, source):
+    if len(list(root.iterdir())) >= RECORD_LIMIT:
+        raise ValueError("Job store is full; results expire seven days after completion")
+    directory = root / job
+    directory.mkdir(mode=0o700)
+    try:
+        record = {
+            "job": job,
+            "box": name,
+            "state": "starting",
+            "exitCode": None,
+            "startedAt": None,
+            "finishedAt": None,
+            "droppedBytes": None,
+            "bootId": boot_id(),
+            "command": payload,
+        }
+        (directory / "output").touch(mode=0o600)
+        save(directory, record)
+        sync_directory(root)
+    except Exception:
+        # No supervisor has been submitted, so a partial allocation is safe to remove.
+        shutil.rmtree(directory)
+        raise
+    try:
+        response = subprocess.run(
+            [
+                "systemd-run",
+                "--quiet",
+                "--no-block",
+                "--collect",
+                "--unit",
+                "raft-" + job,
+                "--property=UMask=0077",
+                "--",
+                "python3",
+                "-c",
+                source,
+                "worker",
+                name,
+                job,
+            ],
+            capture_output=True,
+            timeout=10,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError(
+            f"Timed out submitting {job}; inspect its retained status before retrying"
+        ) from error
+    if response.returncode:
+        shutil.rmtree(directory)
+        raise RuntimeError(response.stderr.decode(errors="replace").strip())
+    print(job)
+
+
+def main(root=ROOT):
+    os.umask(0o077)
+    action, name, job = sys.argv[1:4]
+    if not re.fullmatch(r"rf-[a-f0-9]{16}", name) or not re.fullmatch(r"rfcmd-[a-f0-9]{32}", job):
+        raise ValueError("Invalid workspace or job identity")
+    if action == "worker":
+        worker(root, name, job)
+        return
+    if action == "start":
+        payload = json.loads(sys.argv[4])
+        if (
+            not isinstance(payload, list)
+            or not payload
+            or not all(isinstance(arg, str) and "\0" not in arg for arg in payload)
+        ):
+            raise ValueError("A detached job requires command arguments without NUL")
+        # The caller holds the host lifecycle lock. Probe before taking the
+        # shared job-store lock so an unresponsive guest cannot block other jobs.
+        try:
+            probe = subprocess.run(
+                ["incus", "--project", "raft", "exec", name, "--", "true"],
+                capture_output=True,
+                timeout=10,
+            )
+        except subprocess.TimeoutExpired as error:
+            raise RuntimeError("Workspace did not respond; no job was created") from error
+        if probe.returncode:
+            raise RuntimeError(
+                "Workspace is unavailable; no job was created: "
+                + probe.stderr.decode(errors="replace").strip()
+            )
+    with private_store(root, action == "start"):
+        prune(root)
+        if action == "start":
+            start(root, name, job, payload, sys.argv[5])
+            return
+        directory = root / job
+        record = load(directory)
+        if record["box"] != name:
+            raise ValueError("Detached job does not belong to this workspace")
+        if action == "status":
+            print(
+                json.dumps(
+                    {
+                        key: value
+                        for key, value in record.items()
+                        if key not in {"command", "bootId"}
+                    }
+                )
+            )
+        elif action == "logs":
+            sys.stdout.buffer.write((directory / "output").read_bytes())
+        elif action == "cancel":
+            if record["state"] in {"completed", "cancelled"}:
+                return
+            marker = directory / "cancelled"
+            marker.touch(mode=0o600)
+            try:
+                response = subprocess.run(
+                    ["incus", "--project", "raft", "exec", name, "--", "systemctl", "stop", job],
+                    capture_output=True,
+                    timeout=120,
+                )
+            except subprocess.TimeoutExpired as error:
+                raise RuntimeError(
+                    "Timed out stopping the guest job; the cancellation request remains recorded. "
+                    "Inspect the job and retry cancel."
+                ) from error
+            if response.returncode:
+                marker.unlink()
+                raise RuntimeError(
+                    "Could not cancel job; it may still be starting: "
+                    + response.stderr.decode(errors="replace").strip()
+                )
+            if record["state"] in TERMINAL:
+                # Reconciliation already confirmed the supervisor is gone, so
+                # cancel must finalize the result instead of waiting for a worker.
+                record.update(state="cancelled", exitCode=None, finishedAt=int(time.time()))
+                save(directory, record)
+        else:
+            raise ValueError("Unknown job operation")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except FileNotFoundError:
+        sys.exit("Detached job not found or its retained result has expired")
+    except (ValueError, RuntimeError, OSError) as error:
+        sys.exit(str(error))
+"#
+
+/// Run one SSH command with the controller environment, capturing both streams.
+priv fn run_ssh(argv: Vec<str>) -> raft.core.RunResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
+    let program = match raft.host.which("ssh") {
+        .Some(path) => path,
+        .None => fail .Operation { message: "Cannot run ssh" },
+    }
+    let cmd = std.sys.command(program)
+    for i in 1..argv.len() {
+        std.sys.arg(mut cmd, argv[i])
+    }
+    cmd.env = .Some(raft.host.env_list())
+    let output = try {
+        std.sys.run_bytes(cmd, 0)?
+    } catch {
+        std.sys.IoError { .. } => fail .Operation { message: "Cannot run ssh" },
+    }
+    raft.core.RunResult {
+        code: raft.core.exit_code(output.status),
+        stdout: output.stdout,
+        stderr: output.stderr,
+        timed_out: output.timed_out,
+    }
+}
+
+priv fn run_transaction(location: str, script: str, arguments: Vec<str>) -> raft.core.RunResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
+    let entry = raft.config.settings(location)?
+    if entry.is_plugin() {
+        fail .Operation { message: "$location is a plugin location; this operation requires Incus" }
+    }
+    let command: Vec<str> = ["sudo", "-n", "flock", raft.transport.INCUS_LOCK.clone(), "sh", "-c", "set -eu\n${script}", "raft"]
+    for arg in arguments {
+        command.push(arg.clone())
+    }
+    let ssh: Vec<str> = ["ssh", "-n", "-T", "-o", "BatchMode=yes", entry.ssh, raft.core.shell_join(command)]
+    let result = run_ssh(ssh)?
+    if result.code != 0 {
+        fail .Operation { message: result.stderr_text().trim().clone() }
+    }
+    result
+}
+
+priv fn json_string_array(values: Vec<str>) -> str {
+    let out = "["
+    for i in 0..values.len() {
+        if i > 0 {
+            out.push(", ")
+        }
+        out.push(raft.output.json_quote(values[i]))
+    }
+    out.push("]")
+    out
+}
+
+/// Submit a detached job start transaction and return the host-printed job ID.
+/// Wave 3 promotes this to `pub` and calls it from `lifecycle.exec` when
+/// `args.detach` is true, generating `rfcmd-` plus 32 lowercase hex characters.
+pub fn launch_detached(location: str, name: str, job: str, payload: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
+    if !raft.core.is_box_name(name) || !raft.core.is_job_id(job) {
+        fail .Operation { message: "Invalid workspace or job identity" }
+    }
+    if payload.len() == 0 {
+        fail .Operation { message: "A detached job requires command arguments without NUL" }
+    }
+    for arg in payload {
+        if arg.contains("\0") {
+            fail .Operation { message: "A detached job requires command arguments without NUL" }
+        }
+    }
+    let payload_json = json_string_array(payload)
+    let script = "exec python3 -c \"$1\" start \"$2\" \"$3\" \"$4\" \"$1\""
+    let arguments: Vec<str> = [JOBS_SCRIPT.clone(), name.clone(), job.clone(), payload_json]
+    let result = run_transaction(location, script, arguments)?
+    result.stdout_text().trim().clone()
+}
+
+priv fn job_target(handle: str, job: str) -> raft.core.BoxHandle needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+    let box = try {
+        raft.core.parse_handle(handle)?
+    } catch {
+        raft.core.RaftError.Usage { message } => fail .Operation { message },
+        raft.core.RaftError.Operation { message } => fail .Operation { message },
+    }
+    let entry = raft.config.settings(box.location)?
+    if entry.is_plugin() {
+        fail .Operation { message: "${box.location} is a plugin location; this operation requires Incus" }
+    }
+    if !raft.core.is_box_name(box.name) {
+        fail .Operation { message: "Use the location-qualified handle returned by new" }
+    }
+    if !raft.core.is_job_id(job) {
+        fail .Operation { message: "Use the job ID returned by exec --detach" }
+    }
+    box
+}
+
+priv fn host_job_action(box: raft.core.BoxHandle, action: str, job: str) -> raft.core.RunResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
+    let entry = raft.config.settings(box.location)?
+    let command: Vec<str> = ["sudo", "-n", "python3", "-c", JOBS_SCRIPT.clone(), action.clone(), box.name.clone(), job.clone()]
+    let argv = raft.host.ssh_argv(entry.ssh, raft.core.shell_join(command), false)
+    let result = run_ssh(argv)?
+    if result.code != 0 {
+        fail .Operation { message: result.stderr_text().trim().clone() }
+    }
+    result
+}
+
+pub fn logs(out: raft.output.Output, handle: str, job: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { raft.core.RaftError } {
+    let box = job_target(handle, job)?
+    let result = host_job_action(box, "logs", job)?
+    if result.stdout.len() > 0 {
+        let _ = try {
+            raft.output.stdout_bytes(out, result.stdout)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    0
+}
+
+pub fn status(out: raft.output.Output, handle: str, job: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { raft.core.RaftError } {
+    let box = job_target(handle, job)?
+    let result = host_job_action(box, "status", job)?
+    let parsed = try {
+        std.json.Value.parse(result.stdout_text().trim().clone())?
+    } catch {
+        std.json.Bad { .. } => fail .Operation { message: "Expecting value" },
+    }
+    let json = match parsed {
+        .Object { keys, values } => {
+            let updated = false
+            for i in 0..std.buf.len(keys) {
+                if std.buf.get(keys, i) == "box" {
+                    std.buf.set(mut values, i, std.json.Value.Str { value: handle.clone() })
+                    updated = true
+                }
+            }
+            if !updated {
+                std.buf.push(mut keys, "box")
+                std.buf.push(mut values, std.json.Value.Str { value: handle.clone() })
+            }
+            raft.output.py_json(std.json.Value.Object { keys, values })
+        }
+        _ => fail .Operation { message: "Invalid job record" },
+    }
+    let _ = try {
+        raft.output.data_json(out, json)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    0
+}
+
+pub fn cancel(out: raft.output.Output, handle: str, job: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { raft.core.RaftError } {
+    let box = job_target(handle, job)?
+    let result = host_job_action(box, "cancel", job)?
+    if result.stdout.len() > 0 {
+        let _ = try {
+            raft.output.stdout_bytes(out, result.stdout)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    0
+}
+
+priv fn jobs_fixture_ssh() -> str {
+    r#"#!/bin/sh
+trace="${RAFT_JOBS_TRACE:-}"
+if [ -n "$trace" ]; then
+  printf '%s\n' "$@" >> "$trace"
+fi
+cmd=""
+for arg in "$@"; do cmd="$arg"; done
+case "$cmd" in
+  *"rfcmd-00000000000000000000000000000000"*)
+    printf 'Detached job not found or its retained result has expired\n' >&2
+    exit 1
+    ;;
+  *"rfcmd-ffffffffffffffffffffffffffffffff"*)
+    printf '{"job": "rfcmd-ffffffffffffffffffffffffffffffff", "box": "rf-0123456789abcdef", "state": "completed", "exitCode": 7, "startedAt": 100, "finishedAt": 105, "droppedBytes": 0, "bootId": "boot", "command": ["true"]}\n'
+    exit 0
+    ;;
+  *"rfcmd-11111111111111111111111111111111"*)
+    printf '{"job": "rfcmd-11111111111111111111111111111111", "box": "rf-0123456789abcdef", "state": "running", "exitCode": null, "startedAt": 100, "finishedAt": null, "droppedBytes": null, "bootId": "boot"}\n'
+    exit 0
+    ;;
+  *"rfcmd-22222222222222222222222222222222"*)
+    printf 'raw\nbytes'
+    exit 0
+    ;;
+  *"rfcmd-33333333333333333333333333333333"*)
+    printf 'Timed out stopping the guest job; the cancellation request remains recorded. Inspect the job and retry cancel.\n' >&2
+    exit 1
+    ;;
+  *"rfcmd-44444444444444444444444444444444"*)
+    printf 'Could not cancel job; it may still be starting: unit not found\n' >&2
+    exit 1
+    ;;
+  *"rfcmd-55555555555555555555555555555555"*)
+    exit 0
+    ;;
+  *"rfcmd-66666666666666666666666666666666"*)
+    printf 'Detached job not found or its record is unreadable: /var/lib/raft-jobs/rfcmd-66666666666666666666666666666666/result.json. It may have expired; inspect the host record and retained output if present.\n' >&2
+    exit 1
+    ;;
+  *"rfcmd-77777777777777777777777777777777"*)
+    printf 'rfcmd-77777777777777777777777777777777\n'
+    exit 0
+    ;;
+  *"rfcmd-88888888888888888888888888888888"*)
+    i=0
+    while [ "$i" -lt 2000 ]; do
+      printf '0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789'
+      i=$((i + 1))
+    done
+    exit 0
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+"#
+}
+
+priv fn write_executable(path: str, content: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o755)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(content))?
+}
+
+priv fn jobs_fixture_env(root: std.test.TempDir) -> (str, str) needs { std.sys.Fs, std.sys.Env.TestControl } fails { std.sys.IoError } {
+    let bin = root.join("bin")?
+    let home = root.join("home")?
+    let config = std.path.join(home, ".config/raft")
+    let trace = root.join("trace.txt")?
+    std.sys.Fs.make_dir_all(bin)?
+    std.sys.Fs.make_dir_all(config)?
+    let ssh = std.path.join(bin, "ssh")
+    write_executable(ssh, jobs_fixture_ssh())?
+    let inventory = "{\"lab\": {\"ssh\": \"fixture\", \"image\": \"\"}, \"cloud\": {\"plugin\": [\"/bin/true\"]}}"
+    std.sys.Fs.write(std.path.join(config, "incus.json"), std.bytes.of_str(inventory))?
+    std.sys.Env.Test.set("HOME", home)
+    std.sys.Env.Test.set("PATH", "${bin}:/usr/bin:/bin")
+    std.sys.Env.Test.set("RAFT_JOBS_TRACE", trace)
+    (bin, trace)
+}
+
+test "job status logs and cancel via host" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Stdio.Capture } {
+        let root = std.test.TempDir.with_prefix("raft-jobs-")?
+        defer root.close_quiet()
+        let (_, trace) = jobs_fixture_env(root)?
+        let out = raft.output.Output { json: false }
+        let handle = "lab:rf-0123456789abcdef"
+        let completed = "rfcmd-ffffffffffffffffffffffffffffffff"
+        assert status(out, handle, completed)? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"job\": \"rfcmd-ffffffffffffffffffffffffffffffff\", \"box\": \"lab:rf-0123456789abcdef\", \"state\": \"completed\", \"exitCode\": 7, \"startedAt\": 100, \"finishedAt\": 105, \"droppedBytes\": 0, \"bootId\": \"boot\", \"command\": [\"true\"]}\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        let running = "rfcmd-11111111111111111111111111111111"
+        assert status(out, handle, running)? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"job\": \"rfcmd-11111111111111111111111111111111\", \"box\": \"lab:rf-0123456789abcdef\", \"state\": \"running\", \"exitCode\": null, \"startedAt\": 100, \"finishedAt\": null, \"droppedBytes\": null, \"bootId\": \"boot\"}\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        let logs_job = "rfcmd-22222222222222222222222222222222"
+        assert logs(out, handle, logs_job)? == 0
+        assert std.sys.Stdio.Capture.stdout_bytes() == std.bytes.of_str("raw\nbytes")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stdout()
+        let large_job = "rfcmd-88888888888888888888888888888888"
+        assert logs(out, handle, large_job)? == 0
+        assert std.sys.Stdio.Capture.stdout_bytes().len() == 200000
+        std.sys.Stdio.Capture.clear_stdout()
+        let cancel_job = "rfcmd-55555555555555555555555555555555"
+        assert cancel(out, handle, cancel_job)? == 0
+        assert std.sys.Stdio.Capture.stdout_bytes().len() == 0
+        let trace_text = std.sys.Fs.read_text(trace)?
+        assert trace_text.contains("-T")
+        assert trace_text.contains("BatchMode=yes")
+        assert trace_text.contains("ConnectTimeout=10")
+        assert trace_text.contains("fixture")
+        assert trace_text.contains("sudo -n python3 -c")
+        assert trace_text.contains("status rf-0123456789abcdef rfcmd-ffffffffffffffffffffffffffffffff")
+        assert trace_text.contains("logs rf-0123456789abcdef rfcmd-22222222222222222222222222222222")
+        assert trace_text.contains("cancel rf-0123456789abcdef rfcmd-55555555555555555555555555555555")
+        assert trace_text.contains("ROOT = Path(\"/var/lib/raft-jobs\")")
+    }
+}
+
+test "job status json mode and host errors" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Stdio.Capture } {
+        let root = std.test.TempDir.with_prefix("raft-jobs-")?
+        defer root.close_quiet()
+        let _ = jobs_fixture_env(root)?
+        let handle = "lab:rf-0123456789abcdef"
+        let out = raft.output.Output { json: true }
+        assert status(out, handle, "rfcmd-ffffffffffffffffffffffffffffffff")? == 0
+        let stdout = std.sys.Stdio.Capture.stdout_text()?
+        assert stdout.contains("\"type\"")
+        assert stdout.contains("\"data\"")
+        assert stdout.contains("\"exitCode\": 7")
+        let missing = try {
+            let _ = logs(out, handle, "rfcmd-00000000000000000000000000000000")?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message == "Detached job not found or its retained result has expired",
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert missing
+        let timeout = try {
+            let _ = cancel(out, handle, "rfcmd-33333333333333333333333333333333")?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message == "Timed out stopping the guest job; the cancellation request remains recorded. Inspect the job and retry cancel.",
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert timeout
+        let stop_failed = try {
+            let _ = cancel(out, handle, "rfcmd-44444444444444444444444444444444")?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message == "Could not cancel job; it may still be starting: unit not found",
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert stop_failed
+        let unreadable = try {
+            let _ = status(out, handle, "rfcmd-66666666666666666666666666666666")?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message == "Detached job not found or its record is unreadable: /var/lib/raft-jobs/rfcmd-66666666666666666666666666666666/result.json. It may have expired; inspect the host record and retained output if present.",
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert unreadable
+    }
+}
+
+test "job target validation" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Stdio.Capture } {
+        let root = std.test.TempDir.with_prefix("raft-jobs-")?
+        defer root.close_quiet()
+        let (_, trace) = jobs_fixture_env(root)?
+        let out = raft.output.Output { json: false }
+        let cases: Vec<(str, str, str)> = [
+            ("invalid", "rfcmd-ffffffffffffffffffffffffffffffff", "Use the location-qualified handle returned by new"),
+            ("missing:rf-0123456789abcdef", "rfcmd-ffffffffffffffffffffffffffffffff", "Unknown location: missing"),
+            ("lab:notabox", "rfcmd-ffffffffffffffffffffffffffffffff", "Use the location-qualified handle returned by new"),
+            ("lab:rf-0123456789abcdef", "invalid", "Use the job ID returned by exec --detach"),
+            ("cloud:rf-0123456789abcdef", "rfcmd-ffffffffffffffffffffffffffffffff", "cloud is a plugin location; this operation requires Incus"),
+        ]
+        for item in cases {
+            let refused = try {
+                let _ = status(out, item.0, item.1)?
+                false
+            } catch {
+                raft.core.RaftError.Operation { message } => message == item.2,
+                raft.core.RaftError.Usage { .. } => false,
+            }
+            assert refused
+        }
+        let exists = try {
+            std.sys.Fs.exists(trace)?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert !exists
+    }
+}
+
+test "launch detached job transaction" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess } {
+        let root = std.test.TempDir.with_prefix("raft-jobs-")?
+        defer root.close_quiet()
+        let (_, trace) = jobs_fixture_env(root)?
+        let job = "rfcmd-77777777777777777777777777777777"
+        let payload: Vec<str> = ["echo", "hi"]
+        let printed = launch_detached("lab", "rf-0123456789abcdef", job, payload)?
+        assert printed == job
+        let trace_text = std.sys.Fs.read_text(trace)?
+        assert trace_text.contains("flock")
+        assert trace_text.contains("/run/lock/raft-incus.lock")
+        assert trace_text.contains("exec python3 -c \"$1\" start \"$2\" \"$3\" \"$4\" \"$1\"")
+        assert trace_text.contains("rf-0123456789abcdef")
+        assert trace_text.contains("rfcmd-77777777777777777777777777777777")
+        assert trace_text.contains("[\"echo\", \"hi\"]")
+        let bad_name = try {
+            let _ = launch_detached("lab", "bad", job, payload)?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message == "Invalid workspace or job identity",
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert bad_name
+        let bad_job = try {
+            let _ = launch_detached("lab", "rf-0123456789abcdef", "bad", payload)?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message == "Invalid workspace or job identity",
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert bad_job
+        let empty = try {
+            let _ = launch_detached("lab", "rf-0123456789abcdef", job, [])?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message == "A detached job requires command arguments without NUL",
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert empty
+        let nul = try {
+            let _ = launch_detached("lab", "rf-0123456789abcdef", job, ["echo", "a\0b"])?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message == "A detached job requires command arguments without NUL",
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert nul
+    }
+}
+
+test "embedded host jobs script behavior" {
+    provide { std.sys.SystemProcess } {
+        let code = "import json, os, sys, tempfile, time\nfrom pathlib import Path\nns = {'__name__': 'raft_jobs'}\nexec(${raft.output.json_quote(JOBS_SCRIPT)}, ns)\nroot = Path(tempfile.mkdtemp())\nwith ns['private_store'](root, create=True):\n    pass\nstatus, dropped = ns['capture'](root, [sys.executable, '-c', 'import os,sys; os.write(1,b\"x\"*(2*1024*1024)); os.write(2,b\"err\"); sys.exit(7)'])\nassert status == 7 and dropped == ns['LOG_LIMIT'] + 3\nassert (root / 'output').read_bytes() == b'x' * ns['LOG_LIMIT']\nold = root / ('rfcmd-' + 'a' * 32)\nold.mkdir()\nns['save'](old, {'job': old.name, 'box': 'rf-' + 'a' * 16, 'state': 'completed', 'exitCode': 7, 'finishedAt': int(time.time()) - ns['RETENTION'] - 1, 'bootId': 'old'})\nns['prune'](root)\nassert not old.exists()\nroot.chmod(0o755)\ntry:\n    with ns['private_store'](root):\n        raise AssertionError('world-readable store accepted')\nexcept ValueError:\n    pass\nprint('ok')"
+        let cmd = std.sys.command("python3")
+        std.sys.arg(mut cmd, "-I")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, code)
+        let result = std.sys.Process.run_status(cmd)?
+        assert result.status is .Code { code: 0 }
+        assert std.text.from_utf8_lossy(result.stdout) == "ok\n"
+    }
+}
+
+test "embedded host jobs script" {
+    assert JOBS_SCRIPT.len() == 13937
+    assert JOBS_SCRIPT.starts_with("\"\"\"Host-owned, bounded results for guest systemd jobs.")
+    assert JOBS_SCRIPT.contains("ROOT = Path(\"/var/lib/raft-jobs\")")
+    assert JOBS_SCRIPT.contains("LOG_LIMIT = 1024 * 1024")
+    assert JOBS_SCRIPT.contains("RECORD_LIMIT = 512")
+    assert JOBS_SCRIPT.contains("RETENTION = 7 * 86400")
+    assert JOBS_SCRIPT.contains("Invalid workspace or job identity")
+    assert JOBS_SCRIPT.contains("A detached job requires command arguments without NUL")
+    assert JOBS_SCRIPT.contains("Detached job not found or its retained result has expired")
+    assert JOBS_SCRIPT.ends_with("sys.exit(str(error))\n")
+}

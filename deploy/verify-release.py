@@ -4,38 +4,150 @@ This complements a secret scanner and manual history review. It is not a proof
 that every possible personal identifier has been removed.
 """
 
+import hashlib
 import json
+import os
 from pathlib import Path, PurePosixPath
+import platform
 import re
+import shutil
 import subprocess
-import sys
-import tempfile
 import tarfile
-import zipfile
+import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
-from raft import __version__  # noqa: E402
-
 FORBIDDEN = {".git", ".jj", ".venv", ".ruff_cache", "__pycache__"}
+DELETED_MODULES = {
+    "raft.py",
+    "raft_output.py",
+    "raft_files.py",
+    "raft_jobs.py",
+    "raft_run.py",
+    "raft_plugins.py",
+    "raft_mcp.py",
+}
+BINARY_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".woff", ".woff2"}
 PRIVATE_TEXT = re.compile(r"/(?:home|Users)/[^\s<>]+|[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}")
 
 
-def inspect(name, content):
-    path = PurePosixPath(name)
-    if path.is_absolute() or ".." in path.parts or FORBIDDEN.intersection(path.parts):
-        raise ValueError("Private metadata or unsafe archive member: " + name)
-    if path.suffix == ".pyc":
-        raise ValueError("Compiled cache in release: " + name)
-    # Source archives also contain binary branding assets; scan their readable bytes.
-    match = PRIVATE_TEXT.search(content.decode("utf-8", errors="replace"))
-    if match:
-        raise ValueError("Private path or email in release member: " + name)
+def resolve_cli():
+    if os.environ.get("RAFT_CLI"):
+        return Path(os.environ["RAFT_CLI"])
+    return ROOT / "dist/raft"
 
 
-def verify_cli(executable, directory):
-    version = subprocess.check_output([str(executable), "--version"], cwd=directory, text=True)
-    if version.strip() != __version__:
+def package_blood_version():
+    text = (ROOT / "package.blood").read_text()
+    match = re.search(r'version:\s*"([^"]+)"', text)
+    if not match:
+        raise ValueError("package.blood has no version")
+    return match.group(1)
+
+
+def core_version():
+    text = (ROOT / "src/core.blood").read_text()
+    match = re.search(r'pub const VERSION: str = "([^"]+)"', text)
+    if not match:
+        raise ValueError("src/core.blood has no VERSION")
+    return match.group(1)
+
+
+def platform_asset():
+    system = {"Linux": "linux", "Darwin": "darwin"}.get(platform.system())
+    machine = {
+        "x86_64": "x64",
+        "AMD64": "x64",
+        "arm64": "arm64",
+        "aarch64": "arm64",
+    }.get(platform.machine())
+    if not system or not machine:
+        raise ValueError(f"Unsupported release platform: {platform.system()} {platform.machine()}")
+    return f"raft-{system}-{machine}"
+
+
+def stage_package(stage, asset_name, cli):
+    stage.mkdir(parents=True)
+    shutil.copy2(ROOT / "package.json", stage / "package.json")
+    (stage / "bin").mkdir()
+    shutil.copy2(ROOT / "bin/raft.js", stage / "bin/raft.js")
+    shutil.copy2(cli, stage / "bin" / asset_name)
+    (stage / "bin" / asset_name).chmod(0o755)
+    for name in ["LICENSE", "README.md"]:
+        shutil.copy2(ROOT / name, stage / name)
+    for directory in ["deploy", "docs", "images/incus"]:
+        shutil.copytree(ROOT / directory, stage / directory)
+    (stage / "skills/raft-cli").mkdir(parents=True)
+    shutil.copy2(ROOT / "skills/raft-cli/SKILL.md", stage / "skills/raft-cli/SKILL.md")
+    (stage / ".github/assets").mkdir(parents=True)
+    shutil.copy2(ROOT / ".github/assets/raft-logo.png", stage / ".github/assets/raft-logo.png")
+
+
+def inspect_tarball(tarball, cli, asset_name, version):
+    with tarfile.open(tarball) as archive:
+        names = set()
+        for member in archive.getmembers():
+            if not member.isfile():
+                raise ValueError("Unexpected npm archive member: " + member.name)
+            path = PurePosixPath(member.name)
+            if path.is_absolute() or ".." in path.parts or FORBIDDEN.intersection(path.parts):
+                raise ValueError("Private metadata or unsafe archive member: " + member.name)
+            if path.suffix == ".pyc":
+                raise ValueError("Compiled cache in release: " + member.name)
+            if path.name in DELETED_MODULES or (
+                len(path.parts) == 2 and re.fullmatch(r"raft.*\.py", path.name)
+            ):
+                raise ValueError("Python CLI module in release: " + member.name)
+            content = archive.extractfile(member).read()
+            if member.name == f"package/bin/{asset_name}":
+                if content != cli.read_bytes():
+                    raise ValueError("npm binary differs from built CLI")
+            elif path.suffix not in BINARY_SUFFIXES:
+                match = PRIVATE_TEXT.search(content.decode("utf-8", errors="replace"))
+                if match:
+                    raise ValueError("Private path or email in release member: " + member.name)
+            names.add(member.name)
+            if member.name == "package/package.json":
+                metadata = json.loads(content)
+                if metadata["version"] != version:
+                    raise ValueError("npm package version differs from release version")
+    required = {
+        "package/package.json",
+        "package/bin/raft.js",
+        f"package/bin/{asset_name}",
+        "package/LICENSE",
+        "package/README.md",
+        "package/deploy/deploy.py",
+        "package/images/incus/AGENTS.md",
+        "package/images/incus/build.sh",
+        "package/docs/incus.example.json",
+        "package/skills/raft-cli/SKILL.md",
+        "package/.github/assets/raft-logo.png",
+    }
+    if not required <= names:
+        missing = ", ".join(sorted(required - names))
+        raise ValueError("npm package lacks required runtime files: " + missing)
+
+
+def write_checksums(dist, names):
+    lines = []
+    for name in names:
+        digest = hashlib.sha256((dist / name).read_bytes()).hexdigest()
+        lines.append(f"{digest}  {name}\n")
+    checksums = dist / "SHA256SUMS"
+    checksums.write_text("".join(lines))
+    return checksums
+
+
+def verify_checksums(dist, checksums):
+    for line in checksums.read_text().splitlines():
+        digest, name = line.split("  ", 1)
+        if hashlib.sha256((dist / name).read_bytes()).hexdigest() != digest:
+            raise ValueError("SHA256SUMS mismatch for " + name)
+
+
+def verify_cli(executable, directory, version):
+    version_output = subprocess.check_output([str(executable), "--version"], cwd=directory, text=True)
+    if version_output.strip() != version:
         raise ValueError("Installed CLI version differs from release source")
     for command in [["--help"], ["upload", "--help"], ["new", "--help"], ["prune", "--help"]]:
         output = subprocess.check_output([str(executable), *command], cwd=directory, text=True)
@@ -48,131 +160,48 @@ def verify_cli(executable, directory):
         raise ValueError("Installed CLI did not preserve argument-error exit status")
 
 
-def verify_npm():
-    metadata = json.loads((ROOT / "package.json").read_text())
-    if metadata["version"] != __version__:
-        raise ValueError("npm version differs from Python release version")
-    packed = json.loads(
-        subprocess.check_output(
-            ["npm", "pack", "--json", "--ignore-scripts", "--pack-destination", str(ROOT / "dist")],
-            cwd=ROOT,
-            text=True,
-        )
-    )[0]
-    package = ROOT / "dist" / packed["filename"]
-    with tarfile.open(package) as archive:
-        names = set()
-        for member in archive.getmembers():
-            if not member.isfile():
-                raise ValueError("Unexpected npm archive member: " + member.name)
-            content = archive.extractfile(member).read()
-            inspect(member.name, content)
-            names.add(member.name)
-            if member.name in {
-                "package/raft.py",
-                "package/raft_files.py",
-                "package/raft_run.py",
-                "package/raft_jobs.py",
-                "package/raft_output.py",
-                "package/raft_plugins.py",
-                "package/raft_mcp.py",
-            }:
-                if content != (ROOT / PurePosixPath(member.name).name).read_bytes():
-                    raise ValueError("npm runtime differs from canonical Python source")
-        required = {
-            "package/raft.py",
-            "package/raft_files.py",
-            "package/raft_run.py",
-            "package/raft_jobs.py",
-            "package/raft_output.py",
-            "package/raft_plugins.py",
-            "package/raft_mcp.py",
-            "package/LICENSE",
-            "package/deploy/deploy.py",
-            "package/images/incus/AGENTS.md",
-            "package/images/incus/build.sh",
-            "package/docs/incus.example.json",
-            "package/skills/raft-cli/SKILL.md",
-        }
-        if not required <= names:
-            raise ValueError("npm package lacks required runtime files")
-    with tempfile.TemporaryDirectory(prefix="raft-npm-") as work:
-        subprocess.run(
-            ["npm", "install", "--global", "--prefix", work, "--ignore-scripts", str(package)],
-            cwd=work,
-            check=True,
-            capture_output=True,
-        )
-        verify_cli(Path(work) / "bin/raft", work)
-    print("npm archive and isolated executable installation passed")
-
-
 def main():
-    sources = list((ROOT / "dist").glob("*.tar.gz"))
-    wheels = list((ROOT / "dist").glob("*.whl"))
-    if len(sources) != 1 or len(wheels) != 1:
-        raise ValueError("Build exactly one source archive and wheel before checking")
-    with tarfile.open(sources[0]) as archive:
-        members = archive.getmembers()
-        for member in members:
-            if not member.isfile():
-                raise ValueError("Unexpected non-file member: " + member.name)
-            inspect(member.name, archive.extractfile(member).read())
-        names = {PurePosixPath(member.name).parts[1] for member in members}
-        if (
-            not {
-                "raft.py",
-                "raft_files.py",
-                "raft_run.py",
-                "raft_jobs.py",
-                "raft_output.py",
-                "raft_plugins.py",
-                "raft_mcp.py",
-                "deploy",
-                "docs",
-                "images",
-                "skills",
-                "LICENSE",
-            }
-            <= names
-        ):
-            raise ValueError("Source archive missing installation resources")
-    with zipfile.ZipFile(wheels[0]) as archive:
-        for name in archive.namelist():
-            inspect(name, archive.read(name))
-        if not {
-            "raft.py",
-            "raft_files.py",
-            "raft_run.py",
-            "raft_jobs.py",
-            "raft_output.py",
-            "raft_plugins.py",
-            "raft_mcp.py",
-        } <= set(archive.namelist()):
-            raise ValueError("Wheel missing CLI module")
-    # A new environment avoids both editable checkouts and uv's cached same-version
-    # tool environments. Run the installed entry point outside the source tree.
-    with tempfile.TemporaryDirectory(prefix="raft-wheel-") as work:
-        environment = Path(work) / "venv"
-        python = environment / "bin/python"
-        subprocess.run(["uv", "venv", "--python", sys.executable, str(environment)], check=True)
-        subprocess.run(
-            ["uv", "pip", "install", "--no-cache", "--python", str(python), str(wheels[0])],
-            check=True,
-        )
-        verify_cli(environment / "bin/raft", work)
-        subprocess.run(
-            [
-                str(python),
-                "-I",
-                "-c",
-                "import raft, raft_files, raft_run, raft_jobs, raft_output, raft_plugins, raft_mcp",
-            ],
-            cwd=work,
-            check=True,
-        )
-    verify_npm()
-    print("Release archives and isolated wheel installation passed")
+    cli = resolve_cli()
+    if not cli.is_file() or not os.access(cli, os.X_OK):
+        raise ValueError(f"Build the CLI first with `blood build --release -o dist/raft`: {cli}")
+    dist = ROOT / "dist"
+    dist.mkdir(exist_ok=True)
+    version = package_blood_version()
+    if json.loads((ROOT / "package.json").read_text())["version"] != version:
+        raise ValueError("npm version differs from package.blood version")
+    if core_version() != version:
+        raise ValueError("src/core.blood VERSION differs from package.blood version")
+    reported = subprocess.check_output([str(cli), "--version"], text=True).strip()
+    if reported != version:
+        raise ValueError("Built CLI version differs from package.blood version")
+    asset_name = platform_asset()
+    asset_path = dist / asset_name
+    if cli.resolve() != asset_path.resolve():
+        shutil.copy2(cli, asset_path)
+    asset_path.chmod(0o755)
+    with tempfile.TemporaryDirectory(prefix="raft-release-") as work:
+        stage = Path(work) / "package"
+        stage_package(stage, asset_name, cli)
+        packed = json.loads(
+            subprocess.check_output(
+                ["npm", "pack", "--json", "--ignore-scripts", "--pack-destination", str(dist)],
+                cwd=stage,
+                text=True,
+            )
+        )[0]
+        tarball = dist / packed["filename"]
+        inspect_tarball(tarball, cli, asset_name, version)
+        checksums = write_checksums(dist, [asset_name, tarball.name])
+        verify_checksums(dist, checksums)
+        with tempfile.TemporaryDirectory(prefix="raft-npm-") as prefix:
+            subprocess.run(
+                ["npm", "install", "--global", "--prefix", prefix, "--ignore-scripts", str(tarball)],
+                cwd=prefix,
+                check=True,
+                capture_output=True,
+            )
+            verify_cli(Path(prefix) / "bin/raft", prefix, version)
+    print(f"Release binary, npm archive and isolated installation passed ({version}, {asset_name})")
 
 
 if __name__ == "__main__":

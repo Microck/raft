@@ -9,7 +9,7 @@ description: Upload trusted source, run one command, collect reports, and delete
 
 Use trusted jobs on dedicated hosts only. Your controller's host SSH identity has passwordless sudo and can control all boxes. Do not expose it to unreviewed pull requests or fork jobs. Boxes share the host kernel, not VM isolation.
 
-You need a [configured location](../operations.mdx), a compatible expiry worker, verified SSH host keys and batch authentication. Git-filtered upload needs Git on the Linux controller. Raft does not forward your environment, GitHub login or SSH agent, or inject managed secrets. Never copy a host private key into a guest.
+You need a [configured location](../operations.mdx), a compatible expiry worker, verified SSH host keys and batch authentication. Git-filtered upload needs Git on the controller. Raft does not forward your environment, GitHub login or SSH agent, or inject managed secrets. Never copy a host private key into a guest.
 
 ## Run tests and collect a report
 

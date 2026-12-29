@@ -9,13 +9,13 @@ import subprocess
 import sys
 import time
 
-# Checked by CHECK_WORKER in raft.py; bump both together. 2 added retention.
+# Checked by CHECK_WORKER in src/transport.blood; bump both together. 2 added retention.
 PROTOCOL = 2
 
 PREFIX = ["incus", "--project", "raft"]
 # Stopped-box retention set by `raft policy LOCATION --delete-stopped-after
 # HOURS` on the Incus project, and when it was set. Mirrors RETENTION_KEY in
-# raft.py, whose delete_at() reports the same deadline this worker enforces.
+# src/core.blood, whose delete_at() reports the same deadline this worker enforces.
 RETENTION_KEY = "user.raft.delete-stopped-after"
 
 

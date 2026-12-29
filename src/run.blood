@@ -1,0 +1,1982 @@
+/// One-shot CI run orchestration: validation, Git filtering and the run handler.
+namespace raft.run
+
+pub const DEFAULT_TIMEOUT: u64 = 600
+pub const GRACE: u64 = 30
+pub const LEASE_MARGIN: u64 = 120
+
+/// Host-only cancellation marker helpers. /run is cleared on reboot, when
+/// queued SSH processes also die. Never put root-created markers in
+/// world-writable /run/lock or follow symlinks.
+pub const CANCELLATIONS: str = r#"import os, re, stat, sys
+CANCEL_ROOT = "/run/raft-ci-cancelled"
+def cancel_directory(create=False):
+    if create:
+        try:
+            os.mkdir(CANCEL_ROOT, 0o700)
+        except FileExistsError:
+            pass
+    try:
+        directory = os.open(CANCEL_ROOT, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        if create:
+            raise
+        return None
+    metadata = os.fstat(directory)
+    if metadata.st_uid != os.geteuid() or stat.S_IMODE(metadata.st_mode) != 0o700:
+        os.close(directory)
+        raise RuntimeError('Unsafe CI cancellation directory; refusing to use it')
+    return directory
+
+def cancellation(token, record=False):
+    if not re.fullmatch('[a-f0-9]{32}', token):
+        raise ValueError('Invalid CI run identity')
+    directory = cancel_directory(record)
+    if directory is None:
+        return False
+    try:
+        if record:
+            try:
+                marker = os.open(token, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                                 0o600, dir_fd=directory)
+            except FileExistsError:
+                pass
+            else:
+                os.close(marker)
+        try:
+            os.stat(token, dir_fd=directory, follow_symlinks=False)
+            return True
+        except FileNotFoundError:
+            return False
+    finally:
+        os.close(directory)
+"#
+
+pub const CHECK_CANCELLED: str = r#"import os, re, stat, sys
+CANCEL_ROOT = "/run/raft-ci-cancelled"
+def cancel_directory(create=False):
+    if create:
+        try:
+            os.mkdir(CANCEL_ROOT, 0o700)
+        except FileExistsError:
+            pass
+    try:
+        directory = os.open(CANCEL_ROOT, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        if create:
+            raise
+        return None
+    metadata = os.fstat(directory)
+    if metadata.st_uid != os.geteuid() or stat.S_IMODE(metadata.st_mode) != 0o700:
+        os.close(directory)
+        raise RuntimeError('Unsafe CI cancellation directory; refusing to use it')
+    return directory
+
+def cancellation(token, record=False):
+    if not re.fullmatch('[a-f0-9]{32}', token):
+        raise ValueError('Invalid CI run identity')
+    directory = cancel_directory(record)
+    if directory is None:
+        return False
+    try:
+        if record:
+            try:
+                marker = os.open(token, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                                 0o600, dir_fd=directory)
+            except FileExistsError:
+                pass
+            else:
+                os.close(marker)
+        try:
+            os.stat(token, dir_fd=directory, follow_symlinks=False)
+            return True
+        except FileNotFoundError:
+            return False
+    finally:
+        os.close(directory)
+
+if cancellation(sys.argv[1]):
+    sys.exit('CI run was cancelled before creation')
+"#
+
+/// The caller holds the existing host lifecycle lock around this entire program.
+pub const CLEANUP: str = r#"import os, re, stat, sys
+CANCEL_ROOT = "/run/raft-ci-cancelled"
+def cancel_directory(create=False):
+    if create:
+        try:
+            os.mkdir(CANCEL_ROOT, 0o700)
+        except FileExistsError:
+            pass
+    try:
+        directory = os.open(CANCEL_ROOT, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        if create:
+            raise
+        return None
+    metadata = os.fstat(directory)
+    if metadata.st_uid != os.geteuid() or stat.S_IMODE(metadata.st_mode) != 0o700:
+        os.close(directory)
+        raise RuntimeError('Unsafe CI cancellation directory; refusing to use it')
+    return directory
+
+def cancellation(token, record=False):
+    if not re.fullmatch('[a-f0-9]{32}', token):
+        raise ValueError('Invalid CI run identity')
+    directory = cancel_directory(record)
+    if directory is None:
+        return False
+    try:
+        if record:
+            try:
+                marker = os.open(token, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                                 0o600, dir_fd=directory)
+            except FileExistsError:
+                pass
+            else:
+                os.close(marker)
+        try:
+            os.stat(token, dir_fd=directory, follow_symlinks=False)
+            return True
+        except FileNotFoundError:
+            return False
+    finally:
+        os.close(directory)
+import json, subprocess, sys
+name, token, creation = sys.argv[1:]
+if creation not in ("pending", "acknowledged"):
+    sys.exit("Invalid CI creation state")
+if creation == "pending":
+    cancellation(token, record=True)
+def boxes():
+    result = subprocess.run(['incus', '--project', 'raft', 'list', name, '--format', 'json'],
+                            check=True, stdout=subprocess.PIPE)
+    return [box for box in json.loads(result.stdout) if box['name'] == name]
+found = boxes()
+if not found:
+    sys.exit(0)
+config = found[0].get('config', {})
+if len(found) != 1 or config.get('user.raft') != 'true' or config.get('user.raft.run') != token:
+    sys.exit('Refusing cleanup: box ownership does not match this run')
+subprocess.run(['incus', '--project', 'raft', 'delete', name, '--force'], check=True)
+if boxes():
+    sys.exit('Run cleanup deletion was not confirmed')
+"#
+
+@derive(Copy, Eq)
+enum Backend {
+    Live
+    Fixture
+}
+
+@derive(Copy)
+struct RunTuning {
+    pub grace_ns: u64 = 30_000_000_000
+    pub poll_ns: u64 = 20_000_000
+    pub readiness_sleep_ns: u64 = 200_000_000
+}
+
+struct RunState {
+    status: u8 = 1
+    allocated: Option<(str, str)> = .None
+    creation_acknowledged: bool = false
+    started: bool = false
+    began_ns: u64 = 0
+    deadline_ns: u64 = 0
+}
+
+enum MainOutcome {
+    CommandExited { code: u8 }
+    PluginReturned { code: u8 }
+    Failed { message: str }
+    Stopped { status: u8, message: str }
+}
+
+/// Guest paths must be absolute and contain no `..` or NUL. Normalization
+/// matches Python PurePosixPath: collapse duplicate slashes, `.` and trailing
+/// slashes, but preserve exactly two leading slashes.
+pub fn guest_path(value: str) -> str fails { raft.core.RaftError } {
+    if !value.starts_with("/") || value.contains("\0") {
+        fail .Operation { message: "Guest paths must be absolute and contain no '..' or NUL" }
+    }
+    let double_leading = value.starts_with("//") && !value.starts_with("///")
+    let parts: Vec<str> = []
+    for part in value.split("/") {
+        if part.is_empty() || part == "." {
+            continue
+        }
+        if part == ".." {
+            fail .Operation { message: "Guest paths must be absolute and contain no '..' or NUL" }
+        }
+        parts.push(part.clone())
+    }
+    if parts.len() == 0 {
+        if double_leading {
+            return "//"
+        }
+        return "/"
+    }
+    let out = if double_leading { "//" } else { "/" }
+    for i in 0..parts.len() {
+        if i > 0 {
+            out.push("/")
+        }
+        out.push(parts[i])
+    }
+    out
+}
+
+/// Parse a signed integer timeout in seconds and enforce the 30-day-minus-120s cap.
+pub fn timeout_seconds(text: str) -> u64 fails { raft.core.RaftError } {
+    let trimmed = text.trim()
+    let negative = trimmed.starts_with("-")
+    let digits = if negative || trimmed.starts_with("+") { trimmed[1..].clone() } else { trimmed.clone() }
+    let valid = digits.len() > 0
+    let prev_underscore = false
+    let count: u64 = 0
+    let cleaned = ""
+    if valid {
+        for i in 0..digits.len() {
+            let b = digits.byte(i)
+            if b == '_' {
+                if count == 0 || prev_underscore {
+                    valid = false
+                }
+                prev_underscore = true
+            } else if raft.core.is_ascii_digit(b) {
+                cleaned.push(digits[i..i + 1].clone())
+                count += 1
+                prev_underscore = false
+            } else {
+                valid = false
+            }
+        }
+    }
+    if !valid || count == 0 || prev_underscore {
+        fail .Usage { message: "invalid timeout_seconds value: '$text'" }
+    }
+    let seconds = std.num.parse_u64(cleaned) ?? 0
+    if negative || seconds < 1 || seconds > raft.core.RUN_TIMEOUT_MAX {
+        fail .Usage { message: "Timeout must be 1 second to 30 days minus 120 seconds" }
+    }
+    seconds
+}
+
+/// Fail closed on Git errors; do not accidentally upload an ignored credential.
+pub fn git_files(source: str) -> Vec<str> needs { std.sys.Process } fails { raft.core.RaftError } {
+    git_files_with(source, "--push-all")?
+}
+
+/// Git-filtered file list; `all_option` names the escape hatch in error text.
+/// Wave 3 `sync_source` should call this with `--all`.
+pub fn git_files_with(source: str, all_option: str) -> Vec<str> needs { std.sys.Process } fails { raft.core.RaftError } {
+    let inside = try {
+        raft.host.run(["git", "-C", source.clone(), "rev-parse", "--is-inside-work-tree"], raft.host.RunOptions.capture())?
+    } catch {
+        std.sys.IoError { .. } => fail .Operation { message: "Git-filtered source requires a readable Git working tree; use $all_option only after checking the entire tree for secrets: cannot run git" },
+    }
+    if inside.code != 0 {
+        fail .Operation { message: "Git-filtered source requires a readable Git working tree; use $all_option only after checking the entire tree for secrets: ${inside.stderr_text().trim()}" }
+    }
+    if inside.stdout_text().trim() != "true" {
+        fail .Operation { message: "Git-filtered source requires a Git working tree" }
+    }
+    let staged = try {
+        raft.host.run(["git", "-C", source.clone(), "ls-files", "--stage", "-z", "--", "."], raft.host.RunOptions.capture())?
+    } catch {
+        std.sys.IoError { .. } => fail .Operation { message: "Git-filtered source requires a readable Git working tree" },
+    }
+    if staged.code != 0 {
+        fail .Operation { message: "Git-filtered source requires a readable Git working tree; use $all_option only after checking the entire tree for secrets: ${staged.stderr_text().trim()}" }
+    }
+    for record in staged.stdout_text().split("\0") {
+        if record.starts_with("160000 ") {
+            fail .Operation { message: "Git-filtered source does not copy submodules; stage their contents explicitly" }
+        }
+    }
+    let listed = try {
+        raft.host.run(["git", "-C", source.clone(), "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "."], raft.host.RunOptions.capture())?
+    } catch {
+        std.sys.IoError { .. } => fail .Operation { message: "Git-filtered source requires a readable Git working tree" },
+    }
+    if listed.code != 0 {
+        fail .Operation { message: "Git-filtered source requires a readable Git working tree; use $all_option only after checking the entire tree for secrets: ${listed.stderr_text().trim()}" }
+    }
+    let files: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for path in listed.stdout_text().split("\0") {
+        if path.is_empty() {
+            continue
+        }
+        if has_git_component(path) {
+            continue
+        }
+        if seen.insert_str_view(path) {
+            files.push(path.clone())
+        }
+    }
+    files
+}
+
+priv fn has_git_component(path: str) -> bool {
+    for part in path.split("/") {
+        if part == ".git" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn wait_until(target_ns: u64, deadline_ns: u64, poll: () -> Option<u8>, tuning: RunTuning) -> raft.host.StepOutcome needs { std.sys.Clock } {
+    loop {
+        if poll() is .Some(sig) {
+            return .Signalled { number: sig }
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns {
+            return .TimedOut
+        }
+        if now >= target_ns {
+            return .Done { code: 0, stdout: [], stderr: [] }
+        }
+        let remaining = target_ns - now
+        let step = if remaining < tuning.poll_ns { remaining } else { tuning.poll_ns }
+        std.sys.Clock.sleep(std.time.Duration { ns: step.to_i64() })
+    }
+}
+
+priv fn run_transaction(location: str, script: str, arguments: Vec<str>, deadline_ns: u64, poll: () -> Option<u8>, tuning: RunTuning) -> raft.host.StepOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { raft.core.RaftError } {
+    raft.transport.transaction_outcome(location, script, arguments, deadline_ns, poll, tuning.poll_ns)?
+}
+
+priv fn safe_transaction(location: str, script: str, arguments: Vec<str>, deadline_ns: u64, poll: () -> Option<u8>, tuning: RunTuning) -> raft.host.StepOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    try {
+        run_transaction(location, script, arguments, deadline_ns, poll, tuning)?
+    } catch {
+        e => .Failed { message: e.message() },
+    }
+}
+
+priv fn exec_capture(location: str, name: str, command: Vec<str>, cwd: str, deadline_ns: u64, poll: () -> Option<u8>, tuning: RunTuning) -> raft.host.StepOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { raft.core.RaftError } {
+    let argv: Vec<str> = ["exec", name.clone(), "--cwd", cwd.clone(), "--"]
+    for arg in command {
+        argv.push(arg.clone())
+    }
+    let ssh = raft.transport.remote_argv(location, argv, raft.transport.RemoteOptions { tty: false, locked: false })?
+    raft.host.run_capture(ssh, deadline_ns, poll, tuning.poll_ns, true)
+}
+
+priv fn exec_foreground(out: raft.output.Output, location: str, name: str, command: Vec<str>, cwd: str, deadline_ns: u64, poll: () -> Option<u8>, tuning: RunTuning) -> raft.host.ExecOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { raft.core.RaftError } {
+    let argv: Vec<str> = ["exec", name.clone(), "--cwd", cwd.clone(), "--"]
+    for arg in command {
+        argv.push(arg.clone())
+    }
+    let ssh = raft.transport.remote_argv(location, argv, raft.transport.RemoteOptions { tty: false, locked: false })?
+    raft.host.run_foreground(out, ssh, deadline_ns, poll, tuning.poll_ns, true)
+}
+
+priv fn transfer_fixture(location: str, name: str, upload: bool, source: str, destination: str, deadline_ns: u64, poll: () -> Option<u8>, tuning: RunTuning) -> raft.host.StepOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { raft.core.RaftError } {
+    let action = if upload { "upload" } else { "download" }
+    let argv: Vec<str> = ["exec", name.clone(), "--", "raft-fixture-transfer", action.clone(), source.clone(), destination.clone()]
+    let ssh = raft.transport.remote_argv(location, argv, raft.transport.RemoteOptions { tty: false, locked: false })?
+    raft.host.run_capture(ssh, deadline_ns, poll, tuning.poll_ns, true)
+}
+
+priv fn transfer_tree(out: raft.output.Output, backend: Backend, location: str, name: str, upload: bool, source: str, destination: str, include: Option<Vec<str>>, deadline_ns: u64, poll: () -> Option<u8>, tuning: RunTuning) -> raft.host.StepOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.mem.Arena, raft.files.PublishSys } fails { raft.core.RaftError } {
+    match backend {
+        .Fixture => {
+            let _ = include
+            transfer_fixture(location, name, upload, source, destination, deadline_ns, poll, tuning)?
+        }
+        .Live => {
+            let args = raft.cli.TransferArgs {
+                handle: "${location}:${name}",
+                source: source.clone(),
+                destination: destination.clone(),
+                recursive: true,
+                include: include.clone(),
+            }
+            raft.transport.transfer_tree_outcome(out, args, location, name, upload, include, deadline_ns, poll, tuning.poll_ns)
+        }
+    }
+}
+
+priv fn safe_transfer_tree(out: raft.output.Output, backend: Backend, location: str, name: str, upload: bool, source: str, destination: str, include: Option<Vec<str>>, deadline_ns: u64, poll: () -> Option<u8>, tuning: RunTuning) -> raft.host.StepOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.mem.Arena, raft.files.PublishSys } {
+    try {
+        transfer_tree(out, backend, location, name, upload, source, destination, include, deadline_ns, poll, tuning)?
+    } catch {
+        e => .Failed { message: e.message() },
+    }
+}
+
+priv fn emit_stderr(out: raft.output.Output, text: str) needs { std.sys.Stdio } {
+    let _ = try {
+        raft.output.stderr_text(out, text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Emit a `raft run:` error and only change status 0 to 1. Collection and
+/// cleanup failures must not overwrite a nonzero command status or set 124.
+priv fn issue(out: raft.output.Output, mut state: RunState, message: str) needs { std.sys.Stdio } {
+    if out.json {
+        raft.output.error(out, "operation", message)
+    } else {
+        emit_stderr(out, "raft run: $message\n")
+    }
+    if state.status == 0 {
+        state.status = 1
+    }
+}
+
+priv fn record_allocated(out: raft.output.Output, mut state: RunState, location: str, name: str) needs { std.sys.Stdio } {
+    state.allocated = .Some((location.clone(), name.clone()))
+    emit_stderr(out, "raft run: allocated $location:$name\n")
+}
+
+priv fn signal_status(number: u8) -> u8 {
+    let total: u16 = 128 + number.to_u16()
+    total.to_u8()
+}
+
+priv fn stderr_message(stderr: Vec<u8>, fallback: str) -> str {
+    let text = std.text.from_utf8_lossy(stderr).trim().clone()
+    if text.is_empty() {
+        fallback.clone()
+    } else {
+        text
+    }
+}
+
+priv fn format_elapsed(ns: u64) -> str {
+    let tenths = (ns + 50_000_000) / 100_000_000
+    "${tenths / 10}.${tenths % 10}"
+}
+
+priv fn normalize_command(command: Vec<str>) -> Vec<str> fails { raft.core.RaftError } {
+    let start: u64 = if command.len() > 0 && command[0] == "--" { 1 } else { 0 }
+    let out: Vec<str> = []
+    for i in start..command.len() {
+        if command[i].contains("\0") {
+            fail .Operation { message: "run requires a command after --, without NUL characters" }
+        }
+        out.push(command[i].clone())
+    }
+    if out.len() == 0 {
+        fail .Operation { message: "run requires a command after --, without NUL characters" }
+    }
+    out
+}
+
+priv fn resolve_source(push: Option<str>, push_all: Option<str>) -> Option<str> needs { std.sys.Fs } fails { raft.core.RaftError } {
+    let chosen: Option<str> = match push {
+        .Some(v) => if !v.is_empty() { .Some(v.clone()) } else { .None },
+        .None => .None,
+    }
+    let selected: Option<str> = match chosen {
+        .Some(v) => Option.Some(v),
+        .None => match push_all {
+            .Some(v) => if !v.is_empty() { Option.Some(v.clone()) } else { Option.None },
+            .None => Option.None,
+        },
+    }
+    match selected {
+        .Some(path) => {
+            let resolved = try {
+                std.path.resolve(path.clone())?
+            } catch {
+                std.sys.IoError { .. } => fail .Operation { message: "[Errno 2] No such file or directory: '$path'" },
+            }
+            let st = try {
+                std.sys.Fs.stat(resolved)?
+            } catch {
+                std.sys.IoError { .. } => fail .Operation { message: "[Errno 2] No such file or directory: '$path'" },
+            }
+            if st.kind != .Dir {
+                fail .Operation { message: "Upload source must be a directory" }
+            }
+            .Some(resolved)
+        }
+        .None => .None,
+    }
+}
+
+priv fn resolve_cwd(cwd: Option<str>, source: Option<str>) -> str fails { raft.core.RaftError } {
+    let default = if source is .Some(_) { "/workspace/project" } else { "/workspace" }
+    let value = match cwd {
+        .Some(v) => if !v.is_empty() { v.clone() } else { default.clone() },
+        .None => default.clone(),
+    }
+    guest_path(value)?
+}
+
+/// Lexical absolute path matching Python Path.absolute(): collapse duplicate
+/// slashes, `.` and trailing slashes, but keep `..` for parent resolution.
+priv fn absolute_lexical(local: str) -> str needs { std.sys.Fs } fails { raft.core.RaftError } {
+    let base = if local.starts_with("/") {
+        ""
+    } else {
+        try {
+            std.path.resolve(".")?
+        } catch {
+            std.sys.IoError { .. } => fail .Operation { message: "[Errno 2] No such file or directory: '$local'" },
+        }
+    }
+    let parts: Vec<str> = []
+    for part in local.split("/") {
+        if part.is_empty() || part == "." {
+            continue
+        }
+        parts.push(part.clone())
+    }
+    if base.is_empty() {
+        if parts.len() == 0 {
+            return "/"
+        }
+        let out = "/"
+        for i in 0..parts.len() {
+            if i > 0 {
+                out.push("/")
+            }
+            out.push(parts[i])
+        }
+        return out
+    }
+    if parts.len() == 0 {
+        return base
+    }
+    let out = base.clone()
+    for part in parts {
+        out.push("/")
+        out.push(part)
+    }
+    out
+}
+
+priv fn resolve_pull_destination(local: str) -> str needs { std.sys.Fs } fails { raft.core.RaftError } {
+    let absolute = absolute_lexical(local)?
+    let last = absolute.rfind("/") ?? std.u64.MAX
+    let parent = if last == std.u64.MAX || last == 0 { "/" } else { absolute[0..last].clone() }
+    let name = if last == std.u64.MAX { absolute.clone() } else { absolute[last + 1..].clone() }
+    let resolved_parent = try {
+        std.path.resolve(parent)?
+    } catch {
+        std.sys.IoError { .. } => fail .Operation { message: "[Errno 2] No such file or directory: '${std.path.normalize(parent)}'" },
+    }
+    let exists = try {
+        let _ = std.sys.Fs.stat(resolved_parent)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists {
+        fail .Operation { message: "[Errno 2] No such file or directory: '$resolved_parent'" }
+    }
+    if name.is_empty() {
+        resolved_parent
+    } else {
+        std.path.join(resolved_parent, name)
+    }
+}
+
+priv fn resolve_pulls(pull: Vec<(str, str)>) -> Vec<(str, str)> needs { std.sys.Fs } fails { raft.core.RaftError } {
+    let pulls: Vec<(str, str)> = []
+    let destinations: Set<str> = Set.new()
+    for i in 0..pull.len() {
+        let remote = pull[i].0.clone()
+        let local = pull[i].1.clone()
+        let destination = resolve_pull_destination(local)?
+        let exists = try {
+            std.sys.Fs.exists(destination)?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if exists || destinations.contains_str(destination) {
+            fail .Operation { message: "Each pull destination must be a new path: $destination" }
+        }
+        destinations.insert(destination.clone())
+        let guest = guest_path(remote)?
+        pulls.push((guest, destination))
+    }
+    pulls
+}
+
+priv fn read_random_bytes() -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let fd = try {
+        std.sys.Fs.open("/dev/urandom", .Read)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.with_capacity(16)
+    let n = try {
+        std.sys.Fs.read_some(fd, mut buf)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if n < 16 {
+        return .None
+    }
+    let out: Vec<u8> = []
+    for i in 0..16 {
+        out.push(buf.view_of()[i])
+    }
+    .Some(out)
+}
+
+priv fn hex_digit(value: u8) -> str {
+    let code: u32 = if value < 10 { 48 + value.to_u32() } else { 87 + value.to_u32() }
+    std.text.from_scalar(code)
+}
+
+priv fn hex_bytes(bytes: Vec<u8>) -> str {
+    let out = ""
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        let hi: u8 = ((b.to_u32() >> 4) & 0x0f).to_u8()
+        let lo: u8 = (b.to_u32() & 0x0f).to_u8()
+        out.push(hex_digit(hi))
+        out.push(hex_digit(lo))
+    }
+    out
+}
+
+priv fn random_token() -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    match read_random_bytes() {
+        .Some(bytes) => return hex_bytes(bytes),
+        .None => (),
+    }
+    let seed = std.sys.Clock.now() ^ (std.sys.Process.pid().to_u64() << 32)
+    let state = if seed == 0 { 0x9e3779b97f4a7c15 } else { seed }
+    let bytes: Vec<u8> = []
+    for i in 0..16 {
+        let _ = i
+        state = state ^ (state << 13)
+        state = state ^ (state >> 7)
+        state = state ^ (state << 17)
+        bytes.push((state & 0xff).to_u8())
+    }
+    hex_bytes(bytes)
+}
+
+priv fn valid_token(token: str) -> bool {
+    if token.len() != 32 {
+        return false
+    }
+    for i in 0..32 {
+        if !raft.core.is_lower_hex(token.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Python shlex.quote-compatible quoting so creation_guard is byte-identical
+/// to raft_run.creation_guard (core shell_quote uses a different single-quote
+/// escape that is shell-equivalent but not byte-identical).
+priv fn python_shell_quote(value: str) -> str {
+    if value.is_empty() {
+        return "''"
+    }
+    let safe = true
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        let ok = raft.core.is_ascii_alnum(b) || b == '_' || b == '@' || b == '%' || b == '+' || b == '=' || b == ':' || b == ',' || b == '.' || b == '/' || b == '-'
+        if !ok {
+            safe = false
+        }
+    }
+    if safe {
+        return value.clone()
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_byte('\'')
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b == '\'' {
+            out.push_str("'\"'\"'")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('\'')
+    out.to_str() ?? "''"
+}
+
+priv fn python_shell_join(argv: Vec<str>) -> str {
+    let out = ""
+    for i in 0..argv.len() {
+        if i > 0 {
+            out.push(" ")
+        }
+        out.push(python_shell_quote(argv[i]))
+    }
+    out
+}
+
+/// Shell command prefix that refuses creation when the CI run was cancelled.
+pub fn creation_guard(token: str) -> str fails { raft.core.RaftError } {
+    if !valid_token(token) {
+        fail .Operation { message: "Invalid CI run identity" }
+    }
+    let argv: Vec<str> = ["python3", "-c", CHECK_CANCELLED.clone(), token.clone()]
+    let command = python_shell_join(argv)
+    command.push("\n")
+    command
+}
+
+priv fn opt_str_json(value: Option<str>) -> str {
+    match value {
+        .Some(v) => raft.output.json_quote(v),
+        .None => "null",
+    }
+}
+
+priv fn json_string_array(values: Vec<str>) -> str {
+    let out = "["
+    for i in 0..values.len() {
+        if i > 0 {
+            out.push(", ")
+        }
+        out.push(raft.output.json_quote(values[i]))
+    }
+    out.push("]")
+    out
+}
+
+priv fn json_pull_array(pulls: Vec<(str, str)>) -> str {
+    let out = "["
+    for i in 0..pulls.len() {
+        if i > 0 {
+            out.push(", ")
+        }
+        out.push("[${raft.output.json_quote(pulls[i].0)}, ${raft.output.json_quote(pulls[i].1)}]")
+    }
+    out.push("]")
+    out
+}
+
+priv fn plugin_args_json(out: raft.output.Output, args: raft.cli.RunArgs, location: str) -> str needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+    let configured = raft.config.configured_defaults()?
+    let has_template = match args.template.clone() {
+        .Some(t) => !t.is_empty(),
+        .None => false,
+    }
+    let cpu: Option<str> = match args.cpu.clone() {
+        .Some(v) => Option.Some(v),
+        .None => if has_template { Option.None } else { configured.cpu.clone() },
+    }
+    let memory: Option<str> = match args.memory.clone() {
+        .Some(v) => Option.Some(v),
+        .None => if has_template { Option.None } else { configured.memory.clone() },
+    }
+    let disk: Option<str> = match args.disk.clone() {
+        .Some(v) => Option.Some(v),
+        .None => if has_template { Option.None } else { configured.disk.clone() },
+    }
+    let json_output = raft.core.bool_text(out.json)
+    let allow_low_disk = raft.core.bool_text(args.allow_low_disk)
+    let ttl = args.timeout + LEASE_MARGIN
+    let json = "{\"json_output\": $json_output, \"action\": \"run\", \"location\": ${raft.output.json_quote(location)}, \"cpu\": ${raft.core.cpu_json(cpu)}, \"memory\": ${opt_str_json(memory)}, \"disk\": ${opt_str_json(disk)}, \"allow_low_disk\": $allow_low_disk, \"template\": ${opt_str_json(args.template)}, \"purpose\": ${opt_str_json(args.purpose)}, \"owner\": ${opt_str_json(args.owner)}, \"next\": ${opt_str_json(args.next)}, \"timeout\": ${args.timeout}, \"push\": ${opt_str_json(args.push)}, \"push_all\": ${opt_str_json(args.push_all)}, \"cwd\": ${opt_str_json(args.cwd)}, \"pull\": ${json_pull_array(args.pull)}, \"command\": ${json_string_array(args.command)}"
+    if args.vm {
+        json.push(", \"vm\": true")
+    }
+    json.push(", \"disposable\": true, \"ttl\": $ttl}")
+    json
+}
+
+priv fn parse_template_handle(handle: str) -> raft.core.BoxHandle needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+    let box = try {
+        raft.core.parse_handle(handle)?
+    } catch {
+        raft.core.RaftError.Usage { message } => fail .Operation { message },
+        raft.core.RaftError.Operation { message } => fail .Operation { message },
+    }
+    let entry = raft.config.settings(box.location)?
+    if !entry.is_plugin() && !raft.core.is_box_name(box.name) {
+        fail .Operation { message: "Use the location-qualified handle returned by new" }
+    }
+    box
+}
+
+priv fn creation_location(args: raft.cli.RunArgs) -> (str, raft.core.LocationEntry) needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+    let chosen = args.location.clone()
+    if args.template is .Some(text) && !text.is_empty() {
+        let slash = text.find("/") ?? std.u64.MAX
+        if slash == std.u64.MAX || slash + 1 >= text.len() {
+            fail .Operation { message: "Use --from LOCATION:BOX/SNAPSHOT" }
+        }
+        let handle = text[0..slash].clone()
+        let snapshot = text[slash + 1..].clone()
+        if snapshot.is_empty() {
+            fail .Operation { message: "Use --from LOCATION:BOX/SNAPSHOT" }
+        }
+        let source = parse_template_handle(handle)?
+        if chosen is .Some(name) && name != source.location {
+            fail .Operation { message: "Snapshot templates must stay on their source location" }
+        }
+        chosen = .Some(source.location.clone())
+    }
+    let location = match chosen {
+        .Some(name) => name.clone(),
+        .None => {
+            let configured = raft.config.configured_defaults()?
+            let entries = raft.config.configuration()?
+            raft.config.default_location(configured, entries)?
+        }
+    }
+    let entry = raft.config.settings(location)?
+    (location, entry)
+}
+
+priv fn to_new_args(args: raft.cli.RunArgs, location: str) -> raft.cli.NewArgs {
+    let template: Option<str> = match args.template.clone() {
+        .Some(t) => if t.is_empty() { .None } else { .Some(t) },
+        .None => .None,
+    }
+    raft.cli.NewArgs {
+        location: .Some(location.clone()),
+        ttl: .Some(args.timeout + LEASE_MARGIN),
+        cpu: args.cpu.clone(),
+        memory: args.memory.clone(),
+        disk: args.disk.clone(),
+        allow_low_disk: args.allow_low_disk,
+        disposable: .Some(true),
+        vm: args.vm,
+        template,
+        purpose: args.purpose.clone(),
+        owner: args.owner.clone(),
+        next: args.next.clone(),
+    }
+}
+
+priv fn run_main_phase(out: raft.output.Output, args: raft.cli.RunArgs, backend: Backend, tuning: RunTuning, poll: () -> Option<u8>, token: str, command: Vec<str>, source: Option<str>, cwd: str, mut state: RunState) -> MainOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.os.Libc, std.mem.Arena, raft.files.PublishSys } {
+    let located = try {
+        creation_location(args)?
+    } catch {
+        e => return .Failed { message: e.message() },
+    }
+    let location = located.0.clone()
+    let entry = located.1.clone()
+    if entry.is_plugin() {
+        let plugin_args = try {
+            plugin_args_json(out, args, location)?
+        } catch {
+            e => return .Failed { message: e.message() },
+        }
+        let now = std.sys.Clock.now()
+        let remaining = if state.deadline_ns > now { state.deadline_ns - now } else { 0 }
+        let outcome = try {
+            raft.plugins.run_with_timeout_out(out, location, entry, "run", plugin_args, args.vm, remaining)?
+        } catch {
+            e => return .Failed { message: e.message() },
+        }
+        match outcome {
+            .Exited { code } => return .PluginReturned { code },
+            .TimedOut => return .Stopped { status: 124, message: "job deadline exceeded" },
+            .Signalled { number } => return .Stopped { status: signal_status(number), message: "interrupted by signal $number" },
+        }
+    }
+    let include: Option<Vec<str>> = .None
+    if args.push is .Some(path) && !path.is_empty() {
+        let files = try {
+            git_files(path)?
+        } catch {
+            e => return .Failed { message: e.message() },
+        }
+        include = .Some(files)
+    }
+    if args.template is .Some(text) && !text.is_empty() {
+        let slash = text.find("/") ?? std.u64.MAX
+        if slash != std.u64.MAX && slash + 1 < text.len() {
+            let snapshot = text[slash + 1..].clone()
+            if !raft.core.is_snapshot_name(snapshot) {
+                return .Failed { message: "Invalid snapshot name" }
+            }
+        }
+    }
+    let name: str = ""
+    match backend {
+        .Fixture => {
+            let box_name = "rf-${token[0..16]}"
+            record_allocated(out, mut state, location, box_name)
+            let guard = try {
+                creation_guard(token)?
+            } catch {
+                e => return .Failed { message: e.message() },
+            }
+            let script = "${guard}incus --project raft init \"$1\" -c user.raft=true -c user.raft.run=\"$2\" -c user.raft.disposable=true"
+            let create_args: Vec<str> = [box_name.clone(), token.clone()]
+            let outcome = try {
+                run_transaction(location, script, create_args, state.deadline_ns, poll, tuning)?
+            } catch {
+                e => return .Failed { message: e.message() },
+            }
+            match outcome {
+                .Done { code, stderr, .. } => {
+                    if code != 0 {
+                        return .Failed { message: stderr_message(stderr, "create failed") }
+                    }
+                }
+                .TimedOut => return .Stopped { status: 124, message: "job deadline exceeded" },
+                .Signalled { number } => return .Stopped { status: signal_status(number), message: "interrupted by signal $number" },
+                .Failed { message } => return .Failed { message },
+            }
+            state.creation_acknowledged = true
+            name = box_name
+        }
+        .Live => {
+            let new_args = to_new_args(args, location)
+            let deadline_ns = state.deadline_ns
+            let outcome = raft.transport.new_run_outcome(out, new_args, .Some(token.clone()), { (allocated_location: str, allocated_name: str) -> () => record_allocated(out, mut state, allocated_location, allocated_name) }, deadline_ns, poll, tuning.poll_ns)
+            match outcome {
+                .Created { handle } => {
+                    state.creation_acknowledged = true
+                    location = handle.location.clone()
+                    name = handle.name
+                }
+                .TimedOut => return .Stopped { status: 124, message: "job deadline exceeded" },
+                .Signalled { number } => return .Stopped { status: signal_status(number), message: "interrupted by signal $number" },
+                .Failed { message } => return .Failed { message: message },
+            }
+        }
+    }
+    let ready = false
+    while !ready {
+        let outcome = try {
+            exec_capture(location, name, ["true"], "/workspace", state.deadline_ns, poll, tuning)?
+        } catch {
+            e => return .Failed { message: e.message() },
+        }
+        match outcome {
+            .Done { code, .. } => {
+                if code == 0 {
+                    ready = true
+                } else {
+                    let waited = wait_until(std.sys.Clock.now() + tuning.readiness_sleep_ns, state.deadline_ns, poll, tuning)
+                    match waited {
+                        .Done { .. } => (),
+                        .TimedOut => return .Stopped { status: 124, message: "job deadline exceeded" },
+                        .Signalled { number } => return .Stopped { status: signal_status(number), message: "interrupted by signal $number" },
+                        .Failed { message } => return .Failed { message },
+                    }
+                }
+            }
+            .TimedOut => return .Stopped { status: 124, message: "job deadline exceeded" },
+            .Signalled { number } => return .Stopped { status: signal_status(number), message: "interrupted by signal $number" },
+            .Failed { message } => return .Failed { message },
+        }
+    }
+    if source is .Some(source_path) {
+        let outcome = try {
+            transfer_tree(out, backend, location, name, true, source_path, cwd, include, state.deadline_ns, poll, tuning)?
+        } catch {
+            e => return .Failed { message: e.message() },
+        }
+        match outcome {
+            .Done { code, stderr, .. } => {
+                if code != 0 {
+                    return .Failed { message: stderr_message(stderr, "upload failed") }
+                }
+            }
+            .TimedOut => return .Stopped { status: 124, message: "job deadline exceeded" },
+            .Signalled { number } => return .Stopped { status: signal_status(number), message: "interrupted by signal $number" },
+            .Failed { message } => return .Failed { message },
+        }
+    }
+    state.started = true
+    let outcome = try {
+        exec_foreground(out, location, name, command, cwd, state.deadline_ns, poll, tuning)?
+    } catch {
+        e => return .Failed { message: e.message() },
+    }
+    match outcome {
+        .Done { code } => .CommandExited { code },
+        .TimedOut => .Stopped { status: 124, message: "job deadline exceeded" },
+        .Signalled { number } => .Stopped { status: signal_status(number), message: "interrupted by signal $number" },
+        .Failed { message } => .Failed { message },
+    }
+}
+
+priv fn run_core(out: raft.output.Output, args: raft.cli.RunArgs, backend: Backend, tuning: RunTuning, poll: () -> Option<u8>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.os.Libc, std.mem.Arena, raft.files.PublishSys } fails { raft.core.RaftError } {
+    let command = normalize_command(args.command)?
+    let source = resolve_source(args.push, args.push_all)?
+    let cwd = resolve_cwd(args.cwd, source)?
+    let pulls = resolve_pulls(args.pull)?
+    let _ = timeout_seconds("${args.timeout}")?
+    if std.os.target() is .Windows || std.os.target() is .Wasm {
+        fail .Operation { message: "raft run requires a POSIX controller (Linux or macOS) for deadline signaling; use raft new, exec, and destroy on Windows" }
+    }
+    let token = random_token()
+    let _ = creation_guard(token)?
+    let began = std.sys.Clock.now()
+    let deadline = began + args.timeout * 1_000_000_000
+    let state = RunState { began_ns: began, deadline_ns: deadline }
+    let outcome = run_main_phase(out, args, backend, tuning, poll, token, command, source, cwd, mut state)
+    match outcome {
+        .PluginReturned { code } => return code,
+        .CommandExited { code } => state.status = code,
+        .Failed { message } => issue(out, mut state, message),
+        .Stopped { status, message } => {
+            state.status = status
+            issue(out, mut state, message)
+        }
+    }
+    let allocated = state.allocated.clone()
+    if allocated is .Some(pair) {
+        let location = pair.0.clone()
+        let name = pair.1.clone()
+        if state.started && pulls.len() > 0 {
+            let grace_deadline = std.sys.Clock.now() + tuning.grace_ns
+            let stop_pulls = false
+            for i in 0..pulls.len() {
+                if stop_pulls {
+                    break
+                }
+                let remote = pulls[i].0.clone()
+                let local = pulls[i].1.clone()
+                let pulled = safe_transfer_tree(out, backend, location, name, false, remote, local, .None, grace_deadline, { => Option.None }, tuning)
+                match pulled {
+                    .Done { code, stderr, .. } => {
+                        if code != 0 {
+                            issue(out, mut state, "could not collect $remote: ${stderr_message(stderr, "download failed")}")
+                        }
+                    }
+                    .TimedOut => {
+                        issue(out, mut state, "artifact collection deadline exceeded")
+                        stop_pulls = true
+                    }
+                    .Signalled { .. } => {
+                        issue(out, mut state, "artifact collection deadline exceeded")
+                        stop_pulls = true
+                    }
+                    .Failed { message } => {
+                        issue(out, mut state, "could not collect $remote: $message")
+                    }
+                }
+            }
+        }
+        let grace_deadline = std.sys.Clock.now() + tuning.grace_ns
+        let creation = if state.creation_acknowledged { "acknowledged" } else { "pending" }
+        let cleanup_args: Vec<str> = [name.clone(), token.clone(), creation.clone(), CLEANUP.clone()]
+        let cleanup = safe_transaction(location, r#"exec python3 -c "$4" "$1" "$2" "$3""#, cleanup_args, grace_deadline, { => Option.None }, tuning)
+        match cleanup {
+            .Done { code, stderr, .. } => {
+                if code == 0 {
+                    emit_stderr(out, "raft run: cleanup confirmed for $location:$name\n")
+                } else {
+                    let detail = stderr_message(stderr, "cleanup failed")
+                    issue(out, mut state, "cleanup not confirmed for $location:$name: $detail; inspect this handle. The host expiry worker is the backstop, not proof of deletion.")
+                }
+            }
+            .TimedOut => {
+                issue(out, mut state, "cleanup not confirmed for $location:$name: cleanup deadline exceeded; inspect this handle. The host expiry worker is the backstop, not proof of deletion.")
+            }
+            .Signalled { .. } => {
+                issue(out, mut state, "cleanup not confirmed for $location:$name: cleanup deadline exceeded; inspect this handle. The host expiry worker is the backstop, not proof of deletion.")
+            }
+            .Failed { message } => {
+                issue(out, mut state, "cleanup not confirmed for $location:$name: $message; inspect this handle. The host expiry worker is the backstop, not proof of deletion.")
+            }
+        }
+    }
+    let elapsed = std.sys.Clock.now() - state.began_ns
+    emit_stderr(out, "raft run: finished in ${format_elapsed(elapsed)}s (status ${state.status})\n")
+    state.status
+}
+
+/// Signal-aware run entrypoint for Wave 3 main wiring.
+pub fn run_with_signals(out: raft.output.Output, args: raft.cli.RunArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.os.Libc, std.mem.Arena, raft.files.PublishSys } fails { raft.core.RaftError } {
+    run_with_watcher(out, args, .Live, RunTuning {})?
+}
+
+priv fn run_with_watcher(out: raft.output.Output, args: raft.cli.RunArgs, backend: Backend, tuning: RunTuning) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.os.Libc, std.mem.Arena, raft.files.PublishSys } fails { raft.core.RaftError } {
+    let watcher = try {
+        std.sys.Signals.open([.Int, .Term])?
+    } catch {
+        std.sys.IoError { .. } => fail .Operation { message: "Cannot watch signals" },
+    }
+    defer {
+        let _ = try {
+            std.sys.Signals.close(move watcher)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    run_core(out, args, backend, tuning, { =>
+        let sig: Option<std.sys.Signal> = try {
+            std.sys.Signals.try_recv(watcher)?
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        match sig {
+            .Some(s) => Option.Some(std.sys.Signal.number(s).to_u8()),
+            .None => Option.None,
+        }
+    })?
+}
+
+priv fn run_fixture(out: raft.output.Output, args: raft.cli.RunArgs, tuning: RunTuning) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.os.Libc, std.mem.Arena, raft.files.PublishSys } fails { raft.core.RaftError } {
+    run_core(out, args, .Fixture, tuning, { => Option.None })?
+}
+
+priv fn run_fixture_with_signals(out: raft.output.Output, args: raft.cli.RunArgs, tuning: RunTuning) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.os.Libc, std.mem.Arena, raft.files.PublishSys } fails { raft.core.RaftError } {
+    run_with_watcher(out, args, .Fixture, tuning)?
+}
+
+priv fn write_executable(path: str, content: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o755)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(content))?
+}
+
+priv fn run_fixture_ssh() -> str {
+    r#"#!/bin/sh
+trace="${RAFT_FIXTURE_TRACE:-}"
+if [ -n "$trace" ]; then
+  printf '%s\n' "$@" >> "$trace"
+fi
+cmd=""
+for arg in "$@"; do cmd="$arg"; done
+case "$cmd" in
+  *"incus --project raft init"*)
+    if [ -n "$RAFT_FIXTURE_CREATE_DELAY" ]; then sleep "$RAFT_FIXTURE_CREATE_DELAY"; fi
+    if [ "$RAFT_FIXTURE_SIGNAL_PHASE" = "create" ]; then kill -"$RAFT_FIXTURE_SIGNAL_NAME" "$PPID"; sleep 5; exit 0; fi
+    if [ -n "$RAFT_FIXTURE_CREATE_FAIL" ]; then printf 'create failed\n' >&2; exit 1; fi
+    exit 0
+    ;;
+  *"exec python3 -c"*)
+    if [ -n "$RAFT_FIXTURE_CLEANUP_DELAY" ]; then sleep "$RAFT_FIXTURE_CLEANUP_DELAY"; fi
+    if [ "$RAFT_FIXTURE_SIGNAL_PHASE" = "cleanup" ]; then kill -"$RAFT_FIXTURE_SIGNAL_NAME" "$PPID"; exit 0; fi
+    if [ -n "$RAFT_FIXTURE_CLEANUP_FAIL" ]; then printf 'cleanup SSH failed\n' >&2; exit 1; fi
+    exit 0
+    ;;
+  *"raft-fixture-transfer"*)
+    action=""
+    case "$cmd" in
+      *"raft-fixture-transfer upload"*) action="upload" ;;
+      *"raft-fixture-transfer download"*) action="download" ;;
+    esac
+    if [ "$action" = "download" ] && [ -n "$RAFT_FIXTURE_FIRST_PULL_FAIL" ]; then
+      case "$cmd" in
+        *"/first"*) printf 'download failed\n' >&2; exit 1 ;;
+      esac
+    fi
+    if [ "$action" = "upload" ] && [ -n "$RAFT_FIXTURE_UPLOAD_DELAY" ]; then sleep "$RAFT_FIXTURE_UPLOAD_DELAY"; fi
+    if [ "$action" = "download" ] && [ -n "$RAFT_FIXTURE_DOWNLOAD_DELAY" ]; then sleep "$RAFT_FIXTURE_DOWNLOAD_DELAY"; fi
+    if [ "$RAFT_FIXTURE_SIGNAL_PHASE" = "$action" ]; then kill -"$RAFT_FIXTURE_SIGNAL_NAME" "$PPID"; sleep 5; exit 0; fi
+    if [ "$action" = "upload" ] && [ -n "$RAFT_FIXTURE_UPLOAD_FAIL" ]; then printf 'upload failed\n' >&2; exit 1; fi
+    if [ "$action" = "download" ] && [ -n "$RAFT_FIXTURE_DOWNLOAD_FAIL" ]; then printf 'download failed\n' >&2; exit 1; fi
+    exit 0
+    ;;
+  *" -- true")
+    if [ -n "$RAFT_FIXTURE_READY_FAILS" ]; then
+      counter="$trace.ready"
+      count=0
+      if [ -f "$counter" ]; then count=$(cat "$counter"); fi
+      if [ "$count" -lt "$RAFT_FIXTURE_READY_FAILS" ]; then
+        count=$((count + 1))
+        printf '%s' "$count" > "$counter"
+        exit 1
+      fi
+    fi
+    if [ "$RAFT_FIXTURE_SIGNAL_PHASE" = "ready" ]; then kill -"$RAFT_FIXTURE_SIGNAL_NAME" "$PPID"; sleep 5; exit 0; fi
+    exit 0
+    ;;
+  *)
+    if [ -n "$RAFT_FIXTURE_PAYLOAD_DELAY" ]; then sleep "$RAFT_FIXTURE_PAYLOAD_DELAY"; fi
+    if [ "$RAFT_FIXTURE_SIGNAL_PHASE" = "payload" ]; then kill -"$RAFT_FIXTURE_SIGNAL_NAME" "$PPID"; sleep 5; exit 0; fi
+    if [ -n "$RAFT_FIXTURE_PAYLOAD_SIGNAL" ]; then kill -"$RAFT_FIXTURE_PAYLOAD_SIGNAL" $$; exit 0; fi
+    if [ -n "$RAFT_FIXTURE_PAYLOAD_OUTPUT" ]; then printf '%s' "$RAFT_FIXTURE_PAYLOAD_OUTPUT"; fi
+    exit "${RAFT_FIXTURE_PAYLOAD_STATUS:-0}"
+    ;;
+esac
+"#
+}
+
+priv fn reset_fixture_env() needs { std.sys.Env.TestControl } {
+    let names: [str; 17] = [
+        "RAFT_FIXTURE_TRACE", "RAFT_FIXTURE_CREATE_FAIL", "RAFT_FIXTURE_CREATE_DELAY",
+        "RAFT_FIXTURE_UPLOAD_FAIL", "RAFT_FIXTURE_UPLOAD_DELAY", "RAFT_FIXTURE_DOWNLOAD_FAIL",
+        "RAFT_FIXTURE_DOWNLOAD_DELAY", "RAFT_FIXTURE_FIRST_PULL_FAIL", "RAFT_FIXTURE_CLEANUP_FAIL",
+        "RAFT_FIXTURE_CLEANUP_DELAY", "RAFT_FIXTURE_SIGNAL_PHASE", "RAFT_FIXTURE_SIGNAL_NAME",
+        "RAFT_FIXTURE_PAYLOAD_STATUS", "RAFT_FIXTURE_PAYLOAD_DELAY", "RAFT_FIXTURE_PAYLOAD_SIGNAL",
+        "RAFT_FIXTURE_PAYLOAD_OUTPUT", "RAFT_FIXTURE_READY_FAILS",
+    ]
+    for name in names {
+        std.sys.Env.Test.set(name, "")
+    }
+}
+
+priv fn run_fixture_env(root: std.test.TempDir) -> (str, str, str) needs { std.sys.Fs, std.sys.Env.TestControl } fails { std.sys.IoError } {
+    let bin = root.join("bin")?
+    let home = root.join("home")?
+    let config = std.path.join(home, ".config/raft")
+    let trace = root.join("trace.txt")?
+    std.sys.Fs.make_dir_all(bin)?
+    std.sys.Fs.make_dir_all(config)?
+    write_executable(std.path.join(bin, "ssh"), run_fixture_ssh())?
+    std.sys.Fs.write(std.path.join(config, "incus.json"), std.bytes.of_str("{\"lab\": {\"ssh\": \"fixture\", \"image\": \"\"}}"))?
+    reset_fixture_env()
+    std.sys.Env.Test.set("HOME", home)
+    std.sys.Env.Test.set("PATH", "${bin}:/usr/bin:/bin")
+    std.sys.Env.Test.set("RAFT_FIXTURE_TRACE", trace)
+    (bin, home, trace)
+}
+
+test "guest path validation" {
+    assert guest_path("/workspace/project")? == "/workspace/project"
+    assert guest_path("/a//b/./c/")? == "/a/b/c"
+    assert guest_path("/")? == "/"
+    assert guest_path("//")? == "//"
+    assert guest_path("//a")? == "//a"
+    assert guest_path("///a")? == "/a"
+    assert guest_path("//a//b")? == "//a/b"
+    assert guest_path("/.")? == "/"
+    let invalid: Vec<str> = ["", "workspace", "/workspace/../etc", "/a/..", "/a/\0b"]
+    for value in invalid {
+        let refused = try {
+            let _ = guest_path(value)?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message == "Guest paths must be absolute and contain no '..' or NUL",
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert refused
+    }
+}
+
+test "timeout bounds" {
+    assert timeout_seconds("600")? == 600
+    assert timeout_seconds(" 600 ")? == 600
+    assert timeout_seconds("+1")? == 1
+    assert timeout_seconds("2591880")? == 2591880
+    assert timeout_seconds("1_000")? == 1000
+    let invalid: Vec<str> = ["abc", "1.5", "", "1__0", "_1", "1_"]
+    for text in invalid {
+        let refused = try {
+            let _ = timeout_seconds(text)?
+            false
+        } catch {
+            raft.core.RaftError.Usage { message } => message == "invalid timeout_seconds value: '$text'",
+            raft.core.RaftError.Operation { .. } => false,
+        }
+        assert refused
+    }
+    let out_of_range: Vec<str> = ["0", "-1", "2591881", "2592000"]
+    for text in out_of_range {
+        let refused = try {
+            let _ = timeout_seconds(text)?
+            false
+        } catch {
+            raft.core.RaftError.Usage { message } => message == "Timeout must be 1 second to 30 days minus 120 seconds",
+            raft.core.RaftError.Operation { .. } => false,
+        }
+        assert refused
+    }
+}
+
+priv fn git_run(dir: str, args: Vec<str>) -> u8 needs { std.sys.Process } fails { std.sys.IoError } {
+    let full: Vec<str> = ["git", "-C", dir.clone()]
+    for arg in args {
+        full.push(arg.clone())
+    }
+    let result = raft.host.run(full, raft.host.RunOptions.capture())?
+    result.code
+}
+
+test "git files filters tracked untracked ignored and rejects submodules" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess } {
+        let root = std.test.TempDir.with_prefix("raft-git-")?
+        defer root.close_quiet()
+        let dir = root.path()
+        assert git_run(dir, ["init", "-q"])? == 0
+        std.sys.Fs.write(std.path.join(dir, ".gitignore"), std.bytes.of_str(".env\nignored/\n"))?
+        std.sys.Fs.write(std.path.join(dir, ".env"), std.bytes.of_str("not-for-upload"))?
+        std.sys.Fs.write(std.path.join(dir, "tracked"), std.bytes.of_str("tracked"))?
+        std.sys.Fs.make_dir_all(std.path.join(dir, "ignored"))?
+        std.sys.Fs.write(std.path.join(dir, "ignored/kept"), std.bytes.of_str("kept"))?
+        std.sys.Fs.write(std.path.join(dir, "ignored/secret"), std.bytes.of_str("secret"))?
+        std.sys.Fs.write(std.path.join(dir, "untracked"), std.bytes.of_str("untracked"))?
+        assert git_run(dir, ["add", ".gitignore", "tracked"])? == 0
+        assert git_run(dir, ["add", "-f", "ignored/kept"])? == 0
+        let files = git_files(dir)?
+        let joined = ""
+        for file in files {
+            joined.push("|")
+            joined.push(file)
+            joined.push("|")
+        }
+        assert joined.contains("|tracked|")
+        assert joined.contains("|ignored/kept|")
+        assert joined.contains("|untracked|")
+        assert joined.contains("|.gitignore|")
+        assert !joined.contains("|.env|")
+        assert !joined.contains("|ignored/secret|")
+        assert has_git_component("nested/.git/secret")
+        assert !has_git_component(".gitignore")
+        assert !has_git_component("a/.github/x")
+        assert git_run(dir, ["update-index", "--add", "--cacheinfo", "160000,0123456789abcdef0123456789abcdef01234567,module"])? == 0
+        let submodule = try {
+            let _ = git_files(dir)?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message == "Git-filtered source does not copy submodules; stage their contents explicitly",
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert submodule
+        let plain = std.test.TempDir.with_prefix("raft-nogit-")?
+        defer plain.close_quiet()
+        let not_git = try {
+            let _ = git_files(plain.path())?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message.contains("use --push-all only after checking the entire tree for secrets"),
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert not_git
+        let all_option = try {
+            let _ = git_files_with(plain.path(), "--all")?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message.contains("use --all only after checking the entire tree for secrets"),
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert all_option
+    }
+}
+
+test "issue only changes zero status" {
+    provide { std.sys.Stdio.Capture } {
+        let out = raft.output.Output { json: false }
+        let state = RunState { status: 0 }
+        issue(out, mut state, "cleanup deadline exceeded")
+        assert state.status == 1
+        assert std.sys.Stdio.Capture.stderr_text()? == "raft run: cleanup deadline exceeded\n"
+        std.sys.Stdio.Capture.clear_stderr()
+        state.status = 23
+        issue(out, mut state, "cleanup failed")
+        assert state.status == 23
+        assert std.sys.Stdio.Capture.stderr_text()? == "raft run: cleanup failed\n"
+        std.sys.Stdio.Capture.clear_stderr()
+        state.status = 124
+        issue(out, mut state, "late")
+        assert state.status == 124
+        state.status = 130
+        issue(out, mut state, "late")
+        assert state.status == 130
+        state.status = 143
+        issue(out, mut state, "late")
+        assert state.status == 143
+        let json_out = raft.output.Output { json: true }
+        let json_state = RunState { status: 0 }
+        issue(json_out, mut json_state, "boom")
+        assert json_state.status == 1
+        let stdout = std.sys.Stdio.Capture.stdout_text()?
+        assert stdout.contains("\"type\"")
+        assert stdout.contains("\"error\"")
+        assert stdout.contains("\"operation\"")
+        assert stdout.contains("\"boom\"")
+    }
+}
+
+test "run fixture success and status passthrough" {
+    provide { raft.files.PublishSys, std.mem.Arena, std.os.Libc, std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Signals.Test } {
+        let root = std.test.TempDir.with_prefix("raft-run-")?
+        defer root.close_quiet()
+        let (_, _, trace) = run_fixture_env(root)?
+        let out = raft.output.Output { json: false }
+        let tuning = RunTuning { grace_ns: 100_000_000 }
+        let args = raft.cli.RunArgs { location: .Some("lab"), timeout: 60, command: ["--", "echo", "hello"] }
+        assert run_fixture(out, args, tuning)? == 0
+        let stderr = std.sys.Stdio.Capture.stderr_text()?
+        assert stderr.contains("raft run: allocated lab:rf-")
+        assert stderr.contains("raft run: cleanup confirmed for lab:rf-")
+        assert stderr.contains("raft run: finished in ")
+        assert stderr.contains("(status 0)")
+        let trace_text = std.sys.Fs.read_text(trace)?
+        assert trace_text.contains("incus --project raft init")
+        assert trace_text.contains("-- true")
+        assert trace_text.contains("echo hello")
+        assert trace_text.contains("exec python3 -c")
+        assert trace_text.contains("acknowledged")
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Env.Test.set("RAFT_FIXTURE_PAYLOAD_STATUS", "23")
+        let args23 = raft.cli.RunArgs { location: .Some("lab"), timeout: 60, command: ["--", "echo", "hello"] }
+        assert run_fixture(out, args23, tuning)? == 23
+        let stderr23 = std.sys.Stdio.Capture.stderr_text()?
+        assert stderr23.contains("(status 23)")
+        assert stderr23.contains("cleanup confirmed")
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Env.Test.set("RAFT_FIXTURE_PAYLOAD_STATUS", "")
+        std.sys.Env.Test.set("RAFT_FIXTURE_PAYLOAD_SIGNAL", "TERM")
+        let args_sig = raft.cli.RunArgs { location: .Some("lab"), timeout: 60, command: ["--", "echo", "hello"] }
+        assert run_fixture(out, args_sig, tuning)? == 143
+        let stderr_sig = std.sys.Stdio.Capture.stderr_text()?
+        assert stderr_sig.contains("(status 143)")
+        assert stderr_sig.contains("cleanup confirmed")
+    }
+}
+
+test "run fixture create and upload failures" {
+    provide { raft.files.PublishSys, std.mem.Arena, std.os.Libc, std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Signals.Test } {
+        let root = std.test.TempDir.with_prefix("raft-run-")?
+        defer root.close_quiet()
+        let (_, _, trace) = run_fixture_env(root)?
+        let out = raft.output.Output { json: false }
+        let tuning = RunTuning { grace_ns: 100_000_000 }
+        let source = root.join("source")?
+        std.sys.Fs.make_dir_all(source)?
+        std.sys.Fs.write(std.path.join(source, "file.txt"), std.bytes.of_str("data"))?
+        std.sys.Env.Test.set("RAFT_FIXTURE_CREATE_FAIL", "1")
+        let args = raft.cli.RunArgs { location: .Some("lab"), timeout: 60, push_all: .Some(source.clone()), command: ["--", "echo", "hello"] }
+        assert run_fixture(out, args, tuning)? == 1
+        let stderr = std.sys.Stdio.Capture.stderr_text()?
+        assert stderr.contains("raft run: allocated lab:rf-")
+        assert stderr.contains("raft run: create failed")
+        assert stderr.contains("cleanup confirmed")
+        assert stderr.contains("(status 1)")
+        let trace_text = std.sys.Fs.read_text(trace)?
+        assert trace_text.contains("pending")
+        assert !trace_text.contains("echo hello")
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Env.Test.set("RAFT_FIXTURE_CREATE_FAIL", "")
+        std.sys.Env.Test.set("RAFT_FIXTURE_UPLOAD_FAIL", "1")
+        let args_upload = raft.cli.RunArgs { location: .Some("lab"), timeout: 60, push_all: .Some(source.clone()), command: ["--", "echo", "hello"] }
+        assert run_fixture(out, args_upload, tuning)? == 1
+        let stderr_upload = std.sys.Stdio.Capture.stderr_text()?
+        assert stderr_upload.contains("raft run: upload failed")
+        assert stderr_upload.contains("cleanup confirmed")
+        assert stderr_upload.contains("(status 1)")
+        let trace_upload = std.sys.Fs.read_text(trace)?
+        assert trace_upload.contains("raft-fixture-transfer upload")
+        assert !trace_upload.contains("echo hello")
+    }
+}
+
+test "run fixture pulls and cleanup failures" {
+    provide { raft.files.PublishSys, std.mem.Arena, std.os.Libc, std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Signals.Test } {
+        let root = std.test.TempDir.with_prefix("raft-run-")?
+        defer root.close_quiet()
+        let (_, _, trace) = run_fixture_env(root)?
+        let out = raft.output.Output { json: false }
+        let tuning = RunTuning { grace_ns: 100_000_000 }
+        let pulls_dir = root.join("pulls")?
+        std.sys.Fs.make_dir_all(pulls_dir)?
+        std.sys.Env.Test.set("RAFT_FIXTURE_FIRST_PULL_FAIL", "1")
+        let args = raft.cli.RunArgs {
+            location: .Some("lab"),
+            timeout: 60,
+            pull: [("/first", std.path.join(pulls_dir, "one")), ("/second", std.path.join(pulls_dir, "two"))],
+            command: ["--", "echo", "hello"],
+        }
+        assert run_fixture(out, args, tuning)? == 1
+        let stderr = std.sys.Stdio.Capture.stderr_text()?
+        assert stderr.contains("raft run: could not collect /first: download failed")
+        assert stderr.contains("cleanup confirmed")
+        assert stderr.contains("(status 1)")
+        let trace_text = std.sys.Fs.read_text(trace)?
+        assert trace_text.contains("raft-fixture-transfer download")
+        assert trace_text.contains("/second")
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Env.Test.set("RAFT_FIXTURE_PAYLOAD_STATUS", "23")
+        let args23 = raft.cli.RunArgs {
+            location: .Some("lab"),
+            timeout: 60,
+            pull: [("/first", std.path.join(pulls_dir, "three")), ("/second", std.path.join(pulls_dir, "four"))],
+            command: ["--", "echo", "hello"],
+        }
+        assert run_fixture(out, args23, tuning)? == 23
+        let stderr23 = std.sys.Stdio.Capture.stderr_text()?
+        assert stderr23.contains("could not collect /first")
+        assert stderr23.contains("(status 23)")
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Env.Test.set("RAFT_FIXTURE_FIRST_PULL_FAIL", "")
+        std.sys.Env.Test.set("RAFT_FIXTURE_PAYLOAD_STATUS", "")
+        std.sys.Env.Test.set("RAFT_FIXTURE_DOWNLOAD_DELAY", "0.5")
+        let args_timeout = raft.cli.RunArgs {
+            location: .Some("lab"),
+            timeout: 60,
+            pull: [("/first", std.path.join(pulls_dir, "five"))],
+            command: ["--", "echo", "hello"],
+        }
+        assert run_fixture(out, args_timeout, tuning)? == 1
+        let stderr_timeout = std.sys.Stdio.Capture.stderr_text()?
+        assert stderr_timeout.contains("raft run: artifact collection deadline exceeded")
+        assert stderr_timeout.contains("cleanup confirmed")
+        assert stderr_timeout.contains("(status 1)")
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Env.Test.set("RAFT_FIXTURE_DOWNLOAD_DELAY", "")
+        std.sys.Env.Test.set("RAFT_FIXTURE_CLEANUP_FAIL", "1")
+        let args_cleanup = raft.cli.RunArgs { location: .Some("lab"), timeout: 60, command: ["--", "echo", "hello"] }
+        assert run_fixture(out, args_cleanup, tuning)? == 1
+        let stderr_cleanup = std.sys.Stdio.Capture.stderr_text()?
+        assert stderr_cleanup.contains("raft run: cleanup not confirmed for lab:rf-")
+        assert stderr_cleanup.contains("cleanup SSH failed; inspect this handle. The host expiry worker is the backstop, not proof of deletion.")
+        assert stderr_cleanup.contains("(status 1)")
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Env.Test.set("RAFT_FIXTURE_PAYLOAD_STATUS", "23")
+        let args_cleanup23 = raft.cli.RunArgs { location: .Some("lab"), timeout: 60, command: ["--", "echo", "hello"] }
+        assert run_fixture(out, args_cleanup23, tuning)? == 23
+        let stderr_cleanup23 = std.sys.Stdio.Capture.stderr_text()?
+        assert stderr_cleanup23.contains("cleanup not confirmed")
+        assert stderr_cleanup23.contains("(status 23)")
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Env.Test.set("RAFT_FIXTURE_PAYLOAD_STATUS", "")
+        std.sys.Env.Test.set("RAFT_FIXTURE_CLEANUP_FAIL", "")
+        std.sys.Env.Test.set("RAFT_FIXTURE_CLEANUP_DELAY", "0.5")
+        let args_cleanup_timeout = raft.cli.RunArgs { location: .Some("lab"), timeout: 60, command: ["--", "echo", "hello"] }
+        assert run_fixture(out, args_cleanup_timeout, tuning)? == 1
+        let stderr_cleanup_timeout = std.sys.Stdio.Capture.stderr_text()?
+        assert stderr_cleanup_timeout.contains("cleanup not confirmed for lab:rf-")
+        assert stderr_cleanup_timeout.contains("cleanup deadline exceeded; inspect this handle. The host expiry worker is the backstop, not proof of deletion.")
+        assert stderr_cleanup_timeout.contains("(status 1)")
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Env.Test.set("RAFT_FIXTURE_PAYLOAD_STATUS", "23")
+        let args_cleanup_timeout23 = raft.cli.RunArgs { location: .Some("lab"), timeout: 60, command: ["--", "echo", "hello"] }
+        assert run_fixture(out, args_cleanup_timeout23, tuning)? == 23
+        let stderr_cleanup_timeout23 = std.sys.Stdio.Capture.stderr_text()?
+        assert stderr_cleanup_timeout23.contains("cleanup deadline exceeded")
+        assert stderr_cleanup_timeout23.contains("(status 23)")
+    }
+}
+
+test "run fixture timeout and readiness" {
+    provide { raft.files.PublishSys, std.mem.Arena, std.os.Libc, std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Signals.Test } {
+        let root = std.test.TempDir.with_prefix("raft-run-")?
+        defer root.close_quiet()
+        let (_, _, trace) = run_fixture_env(root)?
+        let out = raft.output.Output { json: false }
+        let tuning = RunTuning { grace_ns: 100_000_000 }
+        std.sys.Env.Test.set("RAFT_FIXTURE_PAYLOAD_DELAY", "2")
+        let args = raft.cli.RunArgs { location: .Some("lab"), timeout: 1, command: ["--", "echo", "hello"] }
+        assert run_fixture(out, args, tuning)? == 124
+        let stderr = std.sys.Stdio.Capture.stderr_text()?
+        assert stderr.contains("raft run: job deadline exceeded")
+        assert stderr.contains("cleanup confirmed")
+        assert stderr.contains("(status 124)")
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Env.Test.set("RAFT_FIXTURE_PAYLOAD_DELAY", "")
+        std.sys.Env.Test.set("RAFT_FIXTURE_CREATE_DELAY", "2")
+        let args_create = raft.cli.RunArgs { location: .Some("lab"), timeout: 1, command: ["--", "echo", "hello"] }
+        assert run_fixture(out, args_create, tuning)? == 124
+        let stderr_create = std.sys.Stdio.Capture.stderr_text()?
+        assert stderr_create.contains("raft run: job deadline exceeded")
+        assert stderr_create.contains("cleanup confirmed")
+        let trace_create = std.sys.Fs.read_text(trace)?
+        assert trace_create.contains("pending")
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Env.Test.set("RAFT_FIXTURE_CREATE_DELAY", "")
+        let source = root.join("source")?
+        std.sys.Fs.make_dir_all(source)?
+        std.sys.Fs.write(std.path.join(source, "file.txt"), std.bytes.of_str("data"))?
+        std.sys.Env.Test.set("RAFT_FIXTURE_UPLOAD_DELAY", "2")
+        let args_upload = raft.cli.RunArgs { location: .Some("lab"), timeout: 1, push_all: .Some(source), command: ["--", "echo", "hello"] }
+        assert run_fixture(out, args_upload, tuning)? == 124
+        let stderr_upload = std.sys.Stdio.Capture.stderr_text()?
+        assert stderr_upload.contains("job deadline exceeded")
+        assert stderr_upload.contains("cleanup confirmed")
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Env.Test.set("RAFT_FIXTURE_UPLOAD_DELAY", "")
+        std.sys.Env.Test.set("RAFT_FIXTURE_READY_FAILS", "2")
+        let args_ready = raft.cli.RunArgs { location: .Some("lab"), timeout: 60, command: ["--", "echo", "hello"] }
+        assert run_fixture(out, args_ready, tuning)? == 0
+        let stderr_ready = std.sys.Stdio.Capture.stderr_text()?
+        assert stderr_ready.contains("(status 0)")
+        assert stderr_ready.contains("cleanup confirmed")
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Env.Test.set("RAFT_FIXTURE_READY_FAILS", "1000")
+        let args_ready_timeout = raft.cli.RunArgs { location: .Some("lab"), timeout: 1, command: ["--", "echo", "hello"] }
+        assert run_fixture(out, args_ready_timeout, tuning)? == 124
+        let stderr_ready_timeout = std.sys.Stdio.Capture.stderr_text()?
+        assert stderr_ready_timeout.contains("raft run: job deadline exceeded")
+        assert stderr_ready_timeout.contains("cleanup confirmed")
+        assert stderr_ready_timeout.contains("(status 124)")
+    }
+}
+
+test "run fixture signals" {
+    provide { raft.files.PublishSys, std.mem.Arena, std.os.Libc, std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Signals.Live } {
+        let root = std.test.TempDir.with_prefix("raft-run-")?
+        defer root.close_quiet()
+        let (_, _, trace) = run_fixture_env(root)?
+        let out = raft.output.Output { json: false }
+        let tuning = RunTuning { grace_ns: 100_000_000 }
+        std.sys.Env.Test.set("RAFT_FIXTURE_SIGNAL_PHASE", "payload")
+        std.sys.Env.Test.set("RAFT_FIXTURE_SIGNAL_NAME", "INT")
+        let args = raft.cli.RunArgs { location: .Some("lab"), timeout: 60, command: ["--", "echo", "hello"] }
+        assert run_fixture_with_signals(out, args, tuning)? == 130
+        let stderr = std.sys.Stdio.Capture.stderr_text()?
+        assert stderr.contains("raft run: interrupted by signal 2")
+        assert stderr.contains("cleanup confirmed")
+        assert stderr.contains("(status 130)")
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Env.Test.set("RAFT_FIXTURE_SIGNAL_PHASE", "create")
+        std.sys.Env.Test.set("RAFT_FIXTURE_SIGNAL_NAME", "TERM")
+        let args_create = raft.cli.RunArgs { location: .Some("lab"), timeout: 60, command: ["--", "echo", "hello"] }
+        assert run_fixture_with_signals(out, args_create, tuning)? == 143
+        let stderr_create = std.sys.Stdio.Capture.stderr_text()?
+        assert stderr_create.contains("raft run: interrupted by signal 15")
+        assert stderr_create.contains("cleanup confirmed")
+        assert stderr_create.contains("(status 143)")
+        let trace_create = std.sys.Fs.read_text(trace)?
+        assert trace_create.contains("pending")
+        std.sys.Stdio.Capture.clear_stderr()
+        let source = root.join("source")?
+        std.sys.Fs.make_dir_all(source)?
+        std.sys.Fs.write(std.path.join(source, "file.txt"), std.bytes.of_str("data"))?
+        std.sys.Env.Test.set("RAFT_FIXTURE_SIGNAL_PHASE", "upload")
+        std.sys.Env.Test.set("RAFT_FIXTURE_SIGNAL_NAME", "TERM")
+        let args_upload = raft.cli.RunArgs { location: .Some("lab"), timeout: 60, push_all: .Some(source.clone()), command: ["--", "echo", "hello"] }
+        assert run_fixture_with_signals(out, args_upload, tuning)? == 143
+        let stderr_upload = std.sys.Stdio.Capture.stderr_text()?
+        assert stderr_upload.contains("interrupted by signal 15")
+        assert stderr_upload.contains("cleanup confirmed")
+        assert stderr_upload.contains("(status 143)")
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Env.Test.set("RAFT_FIXTURE_SIGNAL_PHASE", "ready")
+        std.sys.Env.Test.set("RAFT_FIXTURE_SIGNAL_NAME", "INT")
+        let args_ready = raft.cli.RunArgs { location: .Some("lab"), timeout: 60, command: ["--", "echo", "hello"] }
+        assert run_fixture_with_signals(out, args_ready, tuning)? == 130
+        let stderr_ready = std.sys.Stdio.Capture.stderr_text()?
+        assert stderr_ready.contains("interrupted by signal 2")
+        assert stderr_ready.contains("cleanup confirmed")
+        assert stderr_ready.contains("(status 130)")
+    }
+}
+
+priv fn plugin_fixture_script(capture: str) -> str {
+    let script = r#"#!/bin/sh
+mode="$1"
+action="$2"
+if [ "$action" = "describe" ]; then
+  case "$mode" in
+    fail) printf 'describe failed\n' >&2; exit 7 ;;
+    *) printf '%s\n' '{"protocol":1,"commands":["run"],"vm":true}' ;;
+  esac
+  exit 0
+fi
+if [ "$action" = "run" ]; then
+  printf '%s' "$RAFT_PLUGIN_REQUEST" > "__CAPTURE__"
+  case "$mode" in
+    exit23) exit 23 ;;
+    *) exit 0 ;;
+  esac
+fi
+exit 0
+"#
+    script.replace("__CAPTURE__", capture)
+}
+
+test "run plugin branch" {
+    provide { raft.files.PublishSys, std.mem.Arena, std.os.Libc, std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Signals.Live } {
+        let root = std.test.TempDir.with_prefix("raft-run-plugin-")?
+        defer root.close_quiet()
+        let (_, home, _) = run_fixture_env(root)?
+        let capture = root.join("request.json")?
+        let script = root.join("plugin.sh")?
+        write_executable(script, plugin_fixture_script(capture))?
+        let config = std.path.join(home, ".config/raft/incus.json")
+        std.sys.Fs.write(config, std.bytes.of_str("{\"cloud\": {\"plugin\": [\"/bin/sh\", \"${script}\", \"good\"]}}"))?
+        let out = raft.output.Output { json: false }
+        let tuning = RunTuning { grace_ns: 100_000_000 }
+        let args = raft.cli.RunArgs { location: .Some("cloud"), timeout: 60, command: ["--", "true"] }
+        assert run_fixture(out, args, tuning)? == 0
+        let request = std.sys.Fs.read_text(capture)?
+        assert request.contains("\"action\": \"run\"")
+        assert request.contains("\"location\": \"cloud\"")
+        assert request.contains("\"ttl\": 180")
+        assert request.contains("\"disposable\": true")
+        assert request.contains("\"command\": [\"--\", \"true\"]")
+        assert request.contains("\"cpu\": null")
+        assert request.contains("\"memory\": null")
+        assert request.contains("\"disk\": null")
+        assert request.contains("\"json_output\": false")
+        assert !request.contains("\"vm\"")
+        let stderr = std.sys.Stdio.Capture.stderr_text()?
+        assert !stderr.contains("raft run: finished")
+        assert !stderr.contains("allocated")
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Fs.write(config, std.bytes.of_str("{\"cloud\": {\"plugin\": [\"/bin/sh\", \"${script}\", \"exit23\"]}}"))?
+        let args23 = raft.cli.RunArgs { location: .Some("cloud"), timeout: 60, command: ["--", "true"] }
+        assert run_fixture(out, args23, tuning)? == 23
+        assert !std.sys.Stdio.Capture.stderr_text()?.contains("raft run: finished")
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Fs.write(config, std.bytes.of_str("{\"cloud\": {\"plugin\": [\"/bin/sh\", \"${script}\", \"fail\"]}}"))?
+        let args_fail = raft.cli.RunArgs { location: .Some("cloud"), timeout: 60, command: ["--", "true"] }
+        assert run_fixture(out, args_fail, tuning)? == 1
+        let stderr_fail = std.sys.Stdio.Capture.stderr_text()?
+        assert stderr_fail.contains("raft run: Plugin cloud describe failed: describe failed")
+        assert stderr_fail.contains("raft run: finished in ")
+        assert stderr_fail.contains("(status 1)")
+        assert !stderr_fail.contains("cleanup")
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Fs.write(config, std.bytes.of_str("{\"cloud\": {\"plugin\": [\"/bin/sh\", \"${script}\", \"good\"]}}"))?
+        let defaults_path = std.path.join(home, ".config/raft/config.json")
+        std.sys.Fs.write(defaults_path, std.bytes.of_str("{\"defaults\": {\"cpu\": \"2\", \"memory\": \"4GiB\", \"disk\": \"20GiB\"}}"))?
+        let args_vm = raft.cli.RunArgs { location: .Some("cloud"), timeout: 60, vm: true, command: ["--", "true"] }
+        assert run_fixture(out, args_vm, tuning)? == 0
+        let request_vm = std.sys.Fs.read_text(capture)?
+        assert request_vm.contains("\"cpu\": 2")
+        assert request_vm.contains("\"memory\": \"4GiB\"")
+        assert request_vm.contains("\"disk\": \"20GiB\"")
+        assert request_vm.contains("\"vm\": true")
+        std.sys.Stdio.Capture.clear_stderr()
+        let args_template = raft.cli.RunArgs { location: .None, timeout: 60, template: .Some("cloud:rf-0123456789abcdef/snap"), command: ["--", "true"] }
+        assert run_fixture(out, args_template, tuning)? == 0
+        let request_template = std.sys.Fs.read_text(capture)?
+        assert request_template.contains("\"location\": \"cloud\"")
+        assert request_template.contains("\"cpu\": null")
+        assert request_template.contains("\"memory\": null")
+        assert request_template.contains("\"disk\": null")
+        assert request_template.contains("\"template\": \"cloud:rf-0123456789abcdef/snap\"")
+    }
+}
+
+test "creation guard and host scripts" {
+    let token = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let guard = creation_guard(token)?
+    assert guard.starts_with("python3 -c 'import os, re, stat, sys\nCANCEL_ROOT = \"/run/raft-ci-cancelled\"")
+    assert guard.ends_with("' aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n")
+    assert guard.contains("CI run was cancelled before creation")
+    let invalid = try {
+        let _ = creation_guard("abc")?
+        false
+    } catch {
+        raft.core.RaftError.Operation { message } => message == "Invalid CI run identity",
+        raft.core.RaftError.Usage { .. } => false,
+    }
+    assert invalid
+    assert CANCELLATIONS.len() == 1389
+    assert CHECK_CANCELLED.len() == 1473
+    assert CLEANUP.len() == 2260
+    assert CHECK_CANCELLED.starts_with(CANCELLATIONS)
+    assert CLEANUP.starts_with(CANCELLATIONS)
+    assert CANCELLATIONS.contains("CANCEL_ROOT = \"/run/raft-ci-cancelled\"")
+    assert CANCELLATIONS.contains("Unsafe CI cancellation directory; refusing to use it")
+    assert CANCELLATIONS.contains("Invalid CI run identity")
+    assert CHECK_CANCELLED.contains("CI run was cancelled before creation")
+    assert CLEANUP.contains("Invalid CI creation state")
+    assert CLEANUP.contains("Refusing cleanup: box ownership does not match this run")
+    assert CLEANUP.contains("Run cleanup deletion was not confirmed")
+    assert CLEANUP.contains("'incus', '--project', 'raft', 'delete', name, '--force'")
+}
+
+test "run preflight validation" {
+    provide { raft.files.PublishSys, std.mem.Arena, std.os.Libc, std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Signals.Test } {
+        let root = std.test.TempDir.with_prefix("raft-run-preflight-")?
+        defer root.close_quiet()
+        let (_, _, trace) = run_fixture_env(root)?
+        let out = raft.output.Output { json: false }
+        let tuning = RunTuning { grace_ns: 100_000_000 }
+        let cases: Vec<(raft.cli.RunArgs, str)> = [
+            (raft.cli.RunArgs { location: .Some("lab"), command: [] }, "run requires a command after --, without NUL characters"),
+            (raft.cli.RunArgs { location: .Some("lab"), command: ["--"] }, "run requires a command after --, without NUL characters"),
+            (raft.cli.RunArgs { location: .Some("lab"), command: ["echo", "a\0b"] }, "run requires a command after --, without NUL characters"),
+            (raft.cli.RunArgs { location: .Some("lab"), cwd: .Some("relative"), command: ["--", "true"] }, "Guest paths must be absolute and contain no '..' or NUL"),
+            (raft.cli.RunArgs { location: .Some("lab"), pull: [("/x", root.path())], command: ["--", "true"] }, "Each pull destination must be a new path: "),
+            (raft.cli.RunArgs { location: .Some("lab"), pull: [("/x", std.path.join(root.path(), "new")), ("/y", std.path.join(root.path(), "new"))], command: ["--", "true"] }, "Each pull destination must be a new path: "),
+            (raft.cli.RunArgs { location: .Some("lab"), push_all: .Some(std.path.join(root.path(), "missing")), command: ["--", "true"] }, "[Errno 2] No such file or directory: "),
+        ]
+        for item in cases {
+            let refused = try {
+                let _ = run_fixture(out, item.0, tuning)?
+                false
+            } catch {
+                raft.core.RaftError.Operation { message } => message.starts_with(item.1),
+                raft.core.RaftError.Usage { .. } => false,
+            }
+            assert refused
+        }
+        let exists = try {
+            std.sys.Fs.exists(trace)?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert !exists
+        let link = std.path.join(root.path(), "broken")
+        std.sys.Fs.symlink(std.path.join(root.path(), "absent"), link)?
+        let broken = try {
+            let _ = run_fixture(out, raft.cli.RunArgs { location: .Some("lab"), pull: [("/x", link.clone())], command: ["--", "true"] }, tuning)?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message == "Each pull destination must be a new path: $link",
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert broken
+        let file = std.path.join(root.path(), "file.txt")
+        std.sys.Fs.write(file, std.bytes.of_str("x"))?
+        let file_refused = try {
+            let _ = run_fixture(out, raft.cli.RunArgs { location: .Some("lab"), push_all: .Some(file), command: ["--", "true"] }, tuning)?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message == "Upload source must be a directory",
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert file_refused
+        let main_cases: Vec<(raft.cli.RunArgs, str)> = [
+            (raft.cli.RunArgs { location: .Some("missing"), command: ["--", "true"] }, "raft run: Unknown location: missing"),
+            (raft.cli.RunArgs { location: .Some("lab"), template: .Some("bad"), command: ["--", "true"] }, "raft run: Use --from LOCATION:BOX/SNAPSHOT"),
+            (raft.cli.RunArgs { location: .Some("other"), template: .Some("lab:rf-0123456789abcdef/snap"), command: ["--", "true"] }, "raft run: Snapshot templates must stay on their source location"),
+            (raft.cli.RunArgs { location: .Some("lab"), template: .Some("lab:rf-0123456789abcdef/bad/name"), command: ["--", "true"] }, "raft run: Invalid snapshot name"),
+            (raft.cli.RunArgs { location: .Some("lab"), push: .Some(root.path()), command: ["--", "true"] }, "raft run: Git-filtered source requires a readable Git working tree; use --push-all only after checking the entire tree for secrets"),
+        ]
+        for item in main_cases {
+            std.sys.Stdio.Capture.clear_stderr()
+            assert run_fixture(out, item.0, tuning)? == 1
+            let stderr = std.sys.Stdio.Capture.stderr_text()?
+            assert stderr.contains(item.1)
+            assert stderr.contains("raft run: finished in ")
+            assert stderr.contains("(status 1)")
+        }
+        let exists_after = try {
+            std.sys.Fs.exists(trace)?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert !exists_after
+    }
+}
+
+test "run default cwd and pull destination resolution" {
+    provide { raft.files.PublishSys, std.mem.Arena, std.os.Libc, std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Signals.Test } {
+        let root = std.test.TempDir.with_prefix("raft-run-cwd-")?
+        defer root.close_quiet()
+        let (_, _, trace) = run_fixture_env(root)?
+        let out = raft.output.Output { json: false }
+        let tuning = RunTuning { grace_ns: 100_000_000 }
+        let source = root.join("source")?
+        std.sys.Fs.make_dir_all(source)?
+        std.sys.Fs.write(std.path.join(source, "file.txt"), std.bytes.of_str("data"))?
+        let args = raft.cli.RunArgs { location: .Some("lab"), timeout: 60, command: ["--", "echo", "hello"] }
+        assert run_fixture(out, args, tuning)? == 0
+        let trace1 = std.sys.Fs.read_text(trace)?
+        assert trace1.contains("--cwd /workspace -- echo hello")
+        std.sys.Stdio.Capture.clear_stderr()
+        let args_upload = raft.cli.RunArgs { location: .Some("lab"), timeout: 60, push_all: .Some(source.clone()), command: ["--", "echo", "hello"] }
+        assert run_fixture(out, args_upload, tuning)? == 0
+        let trace2 = std.sys.Fs.read_text(trace)?
+        assert trace2.contains("--cwd /workspace/project -- echo hello")
+        std.sys.Stdio.Capture.clear_stderr()
+        let args_cwd = raft.cli.RunArgs { location: .Some("lab"), timeout: 60, cwd: .Some("/custom//dir/./"), command: ["--", "echo", "hello"] }
+        assert run_fixture(out, args_cwd, tuning)? == 0
+        let trace3 = std.sys.Fs.read_text(trace)?
+        assert trace3.contains("--cwd /custom/dir -- echo hello")
+        let real = root.join("real")?
+        std.sys.Fs.make_dir_all(real)?
+        let link = std.path.join(root.path(), "link")
+        std.sys.Fs.symlink(real, link)?
+        let destination = std.path.join(link, "artifact")
+        let args_pull = raft.cli.RunArgs { location: .Some("lab"), timeout: 60, pull: [("/out", destination)], command: ["--", "echo", "hello"] }
+        assert run_fixture(out, args_pull, tuning)? == 0
+        let trace4 = std.sys.Fs.read_text(trace)?
+        let resolved_destination = std.path.join(real, "artifact")
+        assert trace4.contains(resolved_destination)
+        let dup = try {
+            let _ = run_fixture(out, raft.cli.RunArgs { location: .Some("lab"), timeout: 60, pull: [("/a", std.path.join(link, "same")), ("/b", std.path.join(real, "same"))], command: ["--", "echo", "hello"] }, tuning)?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message == "Each pull destination must be a new path: ${std.path.join(real, "same")}",
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert dup
+        let repo = root.join("repo")?
+        std.sys.Fs.make_dir_all(repo)?
+        assert git_run(repo, ["init", "-q"])? == 0
+        std.sys.Fs.write(std.path.join(repo, "file.txt"), std.bytes.of_str("data"))?
+        assert git_run(repo, ["add", "file.txt"])? == 0
+        std.sys.Stdio.Capture.clear_stderr()
+        let args_push = raft.cli.RunArgs { location: .Some("lab"), timeout: 60, push: .Some(repo.clone()), command: ["--", "echo", "hello"] }
+        assert run_fixture(out, args_push, tuning)? == 0
+        let trace_push = std.sys.Fs.read_text(trace)?
+        assert trace_push.contains("raft-fixture-transfer upload")
+        assert trace_push.contains("--cwd /workspace/project -- echo hello")
+        std.sys.Stdio.Capture.clear_stderr()
+        let args_default = raft.cli.RunArgs { location: .None, timeout: 60, command: ["--", "echo", "hello"] }
+        assert run_fixture(out, args_default, tuning)? == 0
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("raft run: allocated lab:rf-")
+        std.sys.Stdio.Capture.clear_stderr()
+        let args_template = raft.cli.RunArgs { location: .None, timeout: 60, template: .Some("lab:rf-0123456789abcdef/snap"), command: ["--", "echo", "hello"] }
+        assert run_fixture(out, args_template, tuning)? == 0
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("raft run: allocated lab:rf-")
+    }
+}
+
+test "run JSON mode events" {
+    provide { raft.files.PublishSys, std.mem.Arena, std.os.Libc, std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Signals.Test } {
+        let root = std.test.TempDir.with_prefix("raft-run-json-")?
+        defer root.close_quiet()
+        let _ = run_fixture_env(root)?
+        let out = raft.output.Output { json: true }
+        let tuning = RunTuning { grace_ns: 100_000_000 }
+        let args = raft.cli.RunArgs { location: .Some("lab"), timeout: 60, command: ["--", "echo", "hello"] }
+        assert run_fixture(out, args, tuning)? == 0
+        let stdout = std.sys.Stdio.Capture.stdout_text()?
+        assert stdout.contains("\"type\"")
+        assert stdout.contains("\"stderr\"")
+        assert stdout.contains("\"encoding\"")
+        assert stdout.contains("\"base64\"")
+        assert !stdout.contains("raft run: finished")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Env.Test.set("RAFT_FIXTURE_CLEANUP_FAIL", "1")
+        let args_fail = raft.cli.RunArgs { location: .Some("lab"), timeout: 60, command: ["--", "echo", "hello"] }
+        assert run_fixture(out, args_fail, tuning)? == 1
+        let stdout_fail = std.sys.Stdio.Capture.stdout_text()?
+        assert stdout_fail.contains("\"type\"")
+        assert stdout_fail.contains("\"error\"")
+        assert stdout_fail.contains("\"operation\"")
+        assert stdout_fail.contains("cleanup not confirmed")
+    }
+}
+
+
+test "run live plugin entrypoints" {
+    provide { raft.files.PublishSys, std.mem.Arena, std.os.Libc, std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Signals.Live } {
+        let root = std.test.TempDir.with_prefix("raft-run-live-")?
+        defer root.close_quiet()
+        let (_, home, _) = run_fixture_env(root)?
+        let capture = root.join("request.json")?
+        let script = root.join("plugin.sh")?
+        write_executable(script, plugin_fixture_script(capture))?
+        let config = std.path.join(home, ".config/raft/incus.json")
+        std.sys.Fs.write(config, std.bytes.of_str("{\"cloud\": {\"plugin\": [\"/bin/sh\", \"${script}\", \"good\"]}}"))?
+        let out = raft.output.Output { json: false }
+        let args = raft.cli.RunArgs { location: .Some("cloud"), timeout: 60, command: ["--", "true"] }
+        assert run_with_signals(out, args)? == 0
+        assert std.sys.Fs.read_text(capture)?.contains("\"action\": \"run\"")
+        assert !std.sys.Stdio.Capture.stderr_text()?.contains("raft run: finished")
+    }
+}
+
+test "run fixture ignores signals during cleanup" {
+    provide { raft.files.PublishSys, std.mem.Arena, std.os.Libc, std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Signals.Live } {
+        let root = std.test.TempDir.with_prefix("raft-run-cleanup-signal-")?
+        defer root.close_quiet()
+        let _ = run_fixture_env(root)?
+        let out = raft.output.Output { json: false }
+        let tuning = RunTuning { grace_ns: 100_000_000 }
+        std.sys.Env.Test.set("RAFT_FIXTURE_SIGNAL_PHASE", "cleanup")
+        std.sys.Env.Test.set("RAFT_FIXTURE_SIGNAL_NAME", "TERM")
+        let args = raft.cli.RunArgs { location: .Some("lab"), timeout: 60, command: ["--", "echo", "hello"] }
+        assert run_fixture_with_signals(out, args, tuning)? == 0
+        let stderr = std.sys.Stdio.Capture.stderr_text()?
+        assert stderr.contains("cleanup confirmed")
+        assert stderr.contains("(status 0)")
+        assert !stderr.contains("interrupted")
+    }
+}
+
+
+test "plugin cpu json types" {
+    assert raft.core.cpu_json(.None) == "null"
+    assert raft.core.cpu_json(.Some("shared")) == "\"shared\""
+    assert raft.core.cpu_json(.Some("2")) == "2"
+    assert raft.core.cpu_json(.Some("02")) == "2"
+    assert raft.core.cpu_json(.Some("1.0")) == "1"
+    assert raft.core.cpu_json(.Some("0.50")) == "0.5"
+    assert raft.core.cpu_json(.Some("0.05")) == "0.05"
+    assert raft.core.cpu_json(.Some("2.25")) == "2.25"
+}

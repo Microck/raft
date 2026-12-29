@@ -16,9 +16,9 @@ raft self-update
 raft doctor
 ```
 
-`--check` installs nothing and returns `100` if an update exists. `self-update` uses the npm or uv tool channel that installed the running copy; without an explicit version it never downgrades. For uv release wheels, it checks the release SHA-256 before installation. npm verifies package integrity.
+`--check` installs nothing and returns `100` if an update exists. `self-update` uses the npm global install or native release binary channel that installed the running copy; without an explicit version it never downgrades. For native binaries, it verifies the release asset against `SHA256SUMS` before replacing the executable. npm verifies package integrity.
 
-For a chosen version, use `raft self-update --version 0.7.1`. Source checkouts, editable installs, pip and other layouts are refused. Update a source checkout separately and run `uv sync --locked`; do not overwrite uncommitted work. If uv's tool directory moved, restore `UV_TOOL_DIR` to the original directory before retrying. Check `command -v raft` if your shell finds the wrong installation.
+For a chosen version, use `raft self-update --version 0.7.1`. Source checkouts, uv tools, project-local npm installs and other layouts are refused. Update a source checkout separately with `git fetch --tags && git checkout vX.Y.Z` and rebuild with `blood build --release -o dist/raft`; do not overwrite uncommitted work. Check `command -v raft` if your shell finds the wrong installation.
 
 Raft may print a daily stderr notice about available releases but never installs them automatically. Set `RAFT_NO_UPDATE_CHECK=1` to disable the notice. CLI updates leave hosts, existing boxes and image pins unchanged.
 

@@ -3,6 +3,7 @@
 import argparse
 import importlib.util
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -10,8 +11,19 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
-import raft_jobs as jobs  # noqa: E402
+
+
+def jobs_source():
+    source = (ROOT / "src/jobs.blood").read_text()
+    marker = 'pub const JOBS_SCRIPT: str = r#"'
+    start = source.index(marker) + len(marker)
+    end = source.index('"#', start)
+    return source[start:end]
+
+
+JOBS_SCRIPT = jobs_source()
+jobs = {"__name__": "jobs_script"}
+exec(compile(JOBS_SCRIPT, "jobs_script.py", "exec"), jobs)
 
 
 def stored(job, *, state="completed", finished=None):
@@ -26,11 +38,17 @@ def stored(job, *, state="completed", finished=None):
 
 
 def verify():
-    with tempfile.TemporaryDirectory(prefix="raft-jobs-") as directory:
+    with (
+        tempfile.TemporaryDirectory(prefix="raft-jobs-") as directory,
+        tempfile.TemporaryDirectory(prefix="raft-jobs-module-") as module_directory,
+    ):
         root = Path(directory)
-        with jobs.private_store(root):
+        module = Path(module_directory)
+        (module / "jobs_script.py").write_text(JOBS_SCRIPT)
+        env = {**os.environ, "PYTHONPATH": str(module)}
+        with jobs["private_store"](root):
             pass
-        status, dropped = jobs.capture(
+        status, dropped = jobs["capture"](
             root,
             [
                 sys.executable,
@@ -38,21 +56,22 @@ def verify():
                 "import os,sys; os.write(1,b'x'*(2*1024*1024)); os.write(2,b'err'); sys.exit(7)",
             ],
         )
-        assert status == 7 and dropped == jobs.LOG_LIMIT + 3
-        assert (root / "output").read_bytes() == b"x" * jobs.LOG_LIMIT
+        assert status == 7 and dropped == jobs["LOG_LIMIT"] + 3
+        assert (root / "output").read_bytes() == b"x" * jobs["LOG_LIMIT"]
         (root / "output").unlink()
         # A real file-size limit fails the first record write before any service launch.
         rejected = subprocess.run(
             [
                 sys.executable,
                 "-c",
-                "import resource,signal,sys; from pathlib import Path; import raft_jobs; "
+                "import resource,signal,sys; from pathlib import Path; import jobs_script; "
                 "signal.signal(signal.SIGXFSZ, signal.SIG_IGN); "
                 "resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0)); "
-                "raft_jobs.start(Path(sys.argv[1]), 'rf-'+'a'*16, 'rfcmd-'+'d'*32, ['true'], '')",
+                "jobs_script.start(Path(sys.argv[1]), 'rf-'+'a'*16, 'rfcmd-'+'d'*32, ['true'], '')",
                 str(root),
             ],
             cwd=ROOT,
+            env=env,
             capture_output=True,
             text=True,
         )
@@ -60,24 +79,24 @@ def verify():
         assert not list(root.iterdir()), "Failed allocation consumed a record slot"
         old = root / ("rfcmd-" + "a" * 32)
         old.mkdir()
-        jobs.save(old, stored(old.name, finished=int(time.time()) - jobs.RETENTION - 1))
+        jobs["save"](old, stored(old.name, finished=int(time.time()) - jobs["RETENTION"] - 1))
         current = root / ("rfcmd-" + "b" * 32)
         current.mkdir()
-        jobs.save(current, stored(current.name))
+        jobs["save"](current, stored(current.name))
         interrupted = root / ("rfcmd-" + "c" * 32)
         interrupted.mkdir()
-        jobs.save(interrupted, stored(interrupted.name, state="running"))
+        jobs["save"](interrupted, stored(interrupted.name, state="running"))
         incomplete = root / ("rfcmd-" + "e" * 32)
         incomplete.mkdir()
         damaged = root / ("rfcmd-" + "f" * 32)
         damaged.mkdir()
         (damaged / "result.json").write_text('{"state":')
         (damaged / "output").write_bytes(b"retained evidence")
-        jobs.prune(root)
+        jobs["prune"](root)
         assert incomplete.exists() and (damaged / "output").read_bytes() == b"retained evidence"
         for unreadable in (incomplete, damaged):
             try:
-                jobs.load(unreadable)
+                jobs["load"](unreadable)
             except ValueError as error:
                 assert str(unreadable / "result.json") in str(error)
             else:
@@ -86,14 +105,15 @@ def verify():
             [
                 sys.executable,
                 "-c",
-                "from pathlib import Path; import sys,raft_jobs; "
-                "root=Path(sys.argv.pop(1)); raft_jobs.main(root)",
+                "from pathlib import Path; import sys,jobs_script; "
+                "root=Path(sys.argv.pop(1)); jobs_script.main(root)",
                 str(root),
                 "status",
                 "rf-" + "a" * 16,
                 current.name,
             ],
             cwd=ROOT,
+            env=env,
             capture_output=True,
             text=True,
             check=True,
@@ -101,29 +121,29 @@ def verify():
         assert json.loads(inspected.stdout)["exitCode"] == 7
         for malformed in (None, {}, {**stored(damaged.name), "finishedAt": "invalid"}):
             (damaged / "result.json").write_text(json.dumps(malformed))
-            jobs.prune(root)
-            assert jobs.load(current)["exitCode"] == 7
+            jobs["prune"](root)
+            assert jobs["load"](current)["exitCode"] == 7
             try:
-                jobs.load(damaged)
+                jobs["load"](damaged)
             except ValueError:
                 pass
             else:
                 raise AssertionError("Malformed record accepted")
         assert not old.exists() and current.exists()
-        assert jobs.load(interrupted)["state"] == "interrupted"
-        assert jobs.load(interrupted)["exitCode"] is None
+        assert jobs["load"](interrupted)["state"] == "interrupted"
+        assert jobs["load"](interrupted)["exitCode"] is None
         root.chmod(0o755)
         try:
-            with jobs.private_store(root):
+            with jobs["private_store"](root):
                 raise AssertionError("World-readable job store accepted")
         except ValueError:
             pass
         finally:
             root.chmod(0o700)
-        for index in range(jobs.RECORD_LIMIT - len(list(root.iterdir()))):
+        for index in range(jobs["RECORD_LIMIT"] - len(list(root.iterdir()))):
             (root / f"slot-{index}").mkdir()
         try:
-            jobs.start(root, "rf-" + "a" * 16, "rfcmd-" + "d" * 32, ["true"], "")
+            jobs["start"](root, "rf-" + "a" * 16, "rfcmd-" + "d" * 32, ["true"], "")
         except ValueError as error:
             assert "full" in str(error)
         else:
@@ -152,10 +172,16 @@ def native(location):
     destroyed = False
     try:
         deadline = time.monotonic() + 40
-        while live.raft(
-            "exec", box, "--", "systemctl", "show", "-p", "Version", check=False
-        ).returncode:
-            assert time.monotonic() < deadline, "Guest systemd did not become ready"
+        while True:
+            readiness = live.raft(
+                "exec", box, "--", "systemctl", "is-system-running", check=False
+            )
+            state = readiness.stdout.strip()
+            if state in {"running", "degraded"}:
+                break
+            assert time.monotonic() < deadline, (
+                f"Guest systemd did not become ready: {state or readiness.stderr.strip()}"
+            )
             time.sleep(0.2)
         completed = live.raft(
             "exec", box, "--detach", "--", "sh", "-c", "printf retained-output; exit 23"

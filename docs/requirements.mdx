@@ -1,6 +1,6 @@
 ---
 title: Check your machines
-description: Choose a Linux controller and a dedicated Ubuntu host before installing Raft.
+description: Choose a Linux or macOS controller and a dedicated Ubuntu host before installing Raft.
 ---
 
 # Check your machines
@@ -9,9 +9,9 @@ You need a controller to run the CLI and a dedicated host to run your boxes. You
 
 ## Prepare your controller
 
-Use Linux with Python 3.11.8 or later, OpenSSH and npm for the [recommended installation](./operations.mdx). Install Git for Git-filtered uploads and rsync for incremental sync. Your controller must reach the host over SSH without password prompts.
+Use Linux or macOS with OpenSSH and npm for the [recommended installation](./operations.mdx), or install a native release binary. Install Git for Git-filtered uploads and rsync for incremental sync. Your controller must reach the host over SSH without password prompts. Windows controllers are not supported by the native Blood binary.
 
-A Python wheel installed with uv can run the CLI, but host onboarding needs deployment files from the npm package or a source checkout.
+Host onboarding needs deployment files from the npm package or a source checkout; set `RAFT_DEPLOY_ROOT` to a checkout that contains `deploy/` when running a standalone binary.
 
 ## Choose a dedicated host
 

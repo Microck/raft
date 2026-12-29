@@ -1,0 +1,685 @@
+/// Shared constants, data types, validation and formatting for the Raft CLI.
+namespace raft.core
+
+pub const VERSION: str = "0.14.0"
+pub const PROJECT: str = "raft"
+pub const MIB: u64 = 1_048_576
+pub const GIB: u64 = 1_073_741_824
+pub const LOW_DISK: u64 = 5 * GIB
+pub const SHARED_POOL: str = "raft-data"
+pub const BOX_DISK_POOL: str = "raft-disks"
+pub const DEFAULT_CPU: u64 = 1
+pub const DEFAULT_MEMORY: str = "2GiB"
+pub const SHARED_ALLOWANCE: str = "50%"
+pub const VM: str = "virtual-machine"
+pub const MEMORY_FILES_WARNING: u64 = 256 * MIB
+pub const POLICY_KEY: str = "user.raft.require"
+pub const RETENTION_KEY: str = "user.raft.delete-stopped-after"
+pub const RETENTION_SINCE_KEY: str = "user.raft.delete-stopped-after.since"
+pub const UPDATE_AVAILABLE: u8 = 100
+pub const UPDATE_CHECK_INTERVAL: u64 = 86_400
+pub const UPDATE_CHECK_TIMEOUT: u64 = 2
+pub const RELEASES_API: str = "https://api.github.com/repos/Microck/raft/releases"
+pub const USER_AGENT: str = "OpenAI File Downloader, XaiImageApiFetch/1.0"
+pub const ADVISORY: str = "Advisory estimate only. Raft enforces no box count or size budget; create the boxes your task needs."
+pub const DISK_BUDGET: u64 = 600
+pub const LOW_DISK_BUDGET: u64 = 60
+pub const LOG_LIMIT: u64 = 1_048_576
+pub const RECORD_LIMIT: u64 = 512
+pub const JOB_RETENTION: u64 = 604_800
+pub const RUN_GRACE: u64 = 30
+pub const LEASE_MARGIN: u64 = 120
+pub const MCP_PROTOCOL: str = "2026-07-28"
+pub const PLUGIN_PROTOCOL: u64 = 1
+pub const BOX_NOTE_FIELDS: [str; 3] = ["purpose", "owner", "next"]
+pub const TTL_MIN: u64 = 60
+pub const TTL_MAX: u64 = 2_592_000
+pub const RUN_TIMEOUT_MAX: u64 = 2_591_880
+pub const SNAPSHOT_MAX: u64 = 64
+
+/// Every recoverable CLI failure: usage errors exit 2, operation errors exit 1.
+pub enum RaftError {
+    Usage { message: str }
+    Operation { message: str }
+}
+
+pub fn RaftError.message(e: RaftError) -> str {
+    match e {
+        .Usage { message } => message.clone()
+        .Operation { message } => message.clone()
+    }
+}
+
+pub fn RaftError.code(e: RaftError) -> u8 {
+    match e {
+        .Usage { .. } => 2
+        .Operation { .. } => 1
+    }
+}
+
+@derive(Copy, Eq)
+pub enum LocationKind {
+    Ssh
+    Plugin
+}
+
+/// One entry of ~/.config/raft/incus.json.
+pub struct LocationEntry {
+    pub ssh: str = ""
+    pub plugin: Vec<str> = []
+    pub options_json: str = "{}"
+    pub note: str = ""
+    pub image: str = ""
+    pub vm_image: str = ""
+}
+
+pub fn LocationEntry.kind(e: LocationEntry) -> LocationKind {
+    if e.plugin.len() > 0 { .Plugin } else { .Ssh }
+}
+
+pub fn LocationEntry.is_plugin(e: LocationEntry) -> bool {
+    e.plugin.len() > 0
+}
+
+pub fn LocationEntry.has_vm_image(e: LocationEntry) -> bool {
+    !e.vm_image.is_empty()
+}
+
+/// A location-qualified box handle, `<location>:<name>`.
+pub struct BoxHandle {
+    pub location: str
+    pub name: str
+}
+
+pub fn BoxHandle.text(h: BoxHandle) -> str {
+    "${h.location}:${h.name}"
+}
+
+/// The fixed box note template stored as JSON in user.raft.note.
+@derive(std.Json)
+pub struct BoxNote {
+    pub purpose: str
+    @std.Json(omit_empty)
+    pub owner: str = ""
+    @std.Json(omit_empty)
+    pub next: str = ""
+}
+
+/// Host policies stored in Incus project keys and reported by `raft config`.
+@derive(std.Json)
+pub struct HostPolicy {
+    @std.Json(rename: "require")
+    pub required: Vec<str> = []
+    @std.Json(rename: "requireChanged")
+    pub require_changed: str = ""
+    @std.Json(rename: "deleteStoppedAfterHours")
+    pub delete_stopped_after_hours: Option<u64> = .None
+    @std.Json(rename: "deleteStoppedAfterSince")
+    pub delete_stopped_after_since: Option<u64> = .None
+    @std.Json(rename: "deleteStoppedAfterChanged")
+    pub delete_stopped_after_changed: str = ""
+}
+
+/// Controller defaults for `new` from ~/.config/raft/config.json.
+pub struct Defaults {
+    pub location: Option<str> = .None
+    pub ttl: Option<u64> = .None
+    pub cpu: Option<str> = .None
+    pub memory: Option<str> = .None
+    pub disk: Option<str> = .None
+    pub disposable: Option<bool> = .None
+}
+
+/// One row of `raft list` JSONL.
+@derive(std.Json)
+pub struct BoxRow {
+    pub box: str
+    pub state: str
+    @std.Json(rename: "stopAt")
+    pub stop_at: str = ""
+    @std.Json(rename: "deleteAt")
+    pub delete_at: str = ""
+    pub disk: str = "shared"
+    pub note: Option<BoxNote> = .None
+}
+
+/// A release version parsed from X.Y.Z or vX.Y.Z.
+@derive(Copy, Eq, Ord)
+pub struct Version {
+    pub major: u64
+    pub minor: u64
+    pub patch: u64
+}
+
+pub fn Version.text(v: Version) -> str {
+    "${v.major}.${v.minor}.${v.patch}"
+}
+
+/// Result of one child process run through raft.host.
+pub struct RunResult {
+    pub code: u8
+    pub stdout: Vec<u8> = []
+    pub stderr: Vec<u8> = []
+    pub timed_out: bool = false
+}
+
+pub fn RunResult.stdout_text(r: RunResult) -> str {
+    std.text.from_utf8_lossy(r.stdout)
+}
+
+pub fn RunResult.stderr_text(r: RunResult) -> str {
+    std.text.from_utf8_lossy(r.stderr)
+}
+
+pub fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+pub fn is_lower_hex(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+}
+
+pub fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || is_ascii_digit(b)
+}
+
+pub fn is_location_name(value: str) -> bool {
+    if value.is_empty() { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if i == 0 {
+            if !is_ascii_alnum(b) { return false }
+        } else if !is_ascii_alnum(b) && b != '_' && b != '-' {
+            return false
+        }
+    }
+    true
+}
+
+pub fn is_box_name(value: str) -> bool {
+    if value.len() != 19 || !value.starts_with("rf-") { return false }
+    for i in 3..19 {
+        if !is_lower_hex(value.byte(i)) { return false }
+    }
+    true
+}
+
+pub fn is_snapshot_name(value: str) -> bool {
+    if value.is_empty() || value.len() > SNAPSHOT_MAX { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if i == 0 {
+            if !is_ascii_alnum(b) { return false }
+        } else if !is_ascii_alnum(b) && b != '_' && b != '-' {
+            return false
+        }
+    }
+    true
+}
+
+pub fn is_job_id(value: str) -> bool {
+    if value.len() != 38 || !value.starts_with("rfcmd-") { return false }
+    for i in 6..38 {
+        if !is_lower_hex(value.byte(i)) { return false }
+    }
+    true
+}
+
+pub fn is_note_field(value: str) -> bool {
+    value == "purpose" || value == "owner" || value == "next"
+}
+
+pub fn parse_handle(value: str) -> BoxHandle fails { RaftError } {
+    let at = value.find(":") ?? std.u64.MAX
+    if at == std.u64.MAX || at == 0 || at + 1 >= value.len() {
+        fail .Operation { message: "Use the location-qualified handle returned by new" }
+    }
+    for c in value.chars() {
+        if c < 32 || c == 127 {
+            fail .Operation { message: "Use the location-qualified handle returned by new" }
+        }
+    }
+    let location = value[0..at].clone()
+    let name = value[at + 1..].clone()
+    BoxHandle { location, name }
+}
+
+pub fn parse_cpu(text: str) -> str fails { RaftError } {
+    if text == "shared" { return "shared" }
+    let dot = text.find(".") ?? std.u64.MAX
+    let digits = if dot == std.u64.MAX { text.len() } else { dot }
+    if digits == 0 {
+        fail .Usage { message: "CPU count must be a number from 0.1 with at most two decimals, e.g. 2 or 0.5, or shared" }
+    }
+    for i in 0..digits {
+        if !is_ascii_digit(text.byte(i)) {
+            fail .Usage { message: "CPU count must be a number from 0.1 with at most two decimals, e.g. 2 or 0.5, or shared" }
+        }
+    }
+    if dot != std.u64.MAX {
+        let frac = text.len() - dot - 1
+        if frac < 1 || frac > 2 {
+            fail .Usage { message: "CPU count must be a number from 0.1 with at most two decimals, e.g. 2 or 0.5, or shared" }
+        }
+        for i in dot + 1..text.len() {
+            if !is_ascii_digit(text.byte(i)) {
+                fail .Usage { message: "CPU count must be a number from 0.1 with at most two decimals, e.g. 2 or 0.5, or shared" }
+            }
+        }
+    }
+    let value = std.num.parse_f64(text) ?? 0.0
+    if value < 0.1 {
+        fail .Usage { message: "CPU count must be a number from 0.1 with at most two decimals, e.g. 2 or 0.5, or shared" }
+    }
+    text.clone()
+}
+
+priv fn trim_leading_zeros(text: str) -> str {
+    if text.len() == 0 {
+        return "0"
+    }
+    let at: u64 = 0
+    while at + 1 < text.len() && text.byte(at) == '0' {
+        at += 1
+    }
+    text[at..].clone()
+}
+
+priv fn trim_trailing_zeros(text: str) -> str {
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) == '0' {
+        end -= 1
+    }
+    text[0..end].clone()
+}
+
+/// Python cpu_count keeps whole counts as int, fractions as float and shared as
+/// a string; plugin args JSON must preserve those JSON types.
+pub fn cpu_json(value: Option<str>) -> str {
+    match value {
+        .Some(text) => {
+            if text == "shared" {
+                return raft.output.json_quote(text)
+            }
+            let dot = text.find(".") ?? std.u64.MAX
+            let int_raw = if dot == std.u64.MAX { text.clone() } else { text[0..dot].clone() }
+            let frac_raw = if dot == std.u64.MAX { "" } else { text[dot + 1..].clone() }
+            let int_trimmed = trim_leading_zeros(int_raw)
+            let frac_trimmed = trim_trailing_zeros(frac_raw)
+            if frac_trimmed.is_empty() {
+                int_trimmed
+            } else {
+                "${int_trimmed}.${frac_trimmed}"
+            }
+        }
+        .None => "null",
+    }
+}
+
+pub fn parse_gib(text: str) -> str fails { RaftError } {
+    if !text.ends_with("GiB") || text.len() < 4 {
+        fail .Usage { message: "Use a whole number of GiB, e.g. 16GiB" }
+    }
+    let digits = text.len() - 3
+    if text.byte(0) == '0' {
+        fail .Usage { message: "Use a whole number of GiB, e.g. 16GiB" }
+    }
+    for i in 0..digits {
+        if !is_ascii_digit(text.byte(i)) {
+            fail .Usage { message: "Use a whole number of GiB, e.g. 16GiB" }
+        }
+    }
+    text.clone()
+}
+
+pub fn parse_memory(text: str) -> str fails { RaftError } {
+    let gib = text.ends_with("GiB")
+    let mib = text.ends_with("MiB")
+    if (!gib && !mib) || text.len() < 4 {
+        fail .Usage { message: "Use whole GiB or at least 256 whole MiB, e.g. 16GiB or 512MiB" }
+    }
+    let digits = text.len() - 3
+    if text.byte(0) == '0' {
+        fail .Usage { message: "Use whole GiB or at least 256 whole MiB, e.g. 16GiB or 512MiB" }
+    }
+    for i in 0..digits {
+        if !is_ascii_digit(text.byte(i)) {
+            fail .Usage { message: "Use whole GiB or at least 256 whole MiB, e.g. 16GiB or 512MiB" }
+        }
+    }
+    if mib {
+        let amount = std.num.parse_u64(text[0..digits]) ?? 0
+        if amount < 256 {
+            fail .Usage { message: "Use whole GiB or at least 256 whole MiB, e.g. 16GiB or 512MiB" }
+        }
+    }
+    text.clone()
+}
+
+pub fn parse_disk(text: str) -> str fails { RaftError } {
+    if text == "shared" { return "shared" }
+    parse_gib(text)?
+}
+
+pub fn parse_boolean(text: str) -> bool fails { RaftError } {
+    if text == "true" { return true }
+    if text == "false" { return false }
+    fail .Usage { message: "Use true or false" }
+}
+
+pub fn parse_version(text: str) -> Version fails { RaftError } {
+    let body = if text.starts_with("v") { text[1..].clone() } else { text.clone() }
+    let parts = body.split(".")
+    if parts.len() != 3 {
+        fail .Usage { message: "Not a release version: $text" }
+    }
+    let major = version_part(parts[0], text)?
+    let minor = version_part(parts[1], text)?
+    let patch = version_part(parts[2], text)?
+    Version { major, minor, patch }
+}
+
+priv fn version_part(part: str, full: str) -> u64 fails { RaftError } {
+    if part.is_empty() {
+        fail .Usage { message: "Not a release version: $full" }
+    }
+    for i in 0..part.len() {
+        if !is_ascii_digit(part.byte(i)) {
+            fail .Usage { message: "Not a release version: $full" }
+        }
+    }
+    let value = std.num.parse_u64(part) ?? 0
+    if value == 0 && part != "0" {
+        fail .Usage { message: "Not a release version: $full" }
+    }
+    value
+}
+
+pub fn parse_note_fields(text: str) -> Vec<str> fails { RaftError } {
+    if text == "none" { return [] }
+    let fields: Vec<str> = []
+    for part in text.split(",") {
+        let field = part.trim()
+        if !field.is_empty() {
+            if !is_note_field(field) {
+                fail .Operation { message: "Give note fields from purpose, owner, next, e.g. --require purpose,owner" }
+            }
+            if !fields.contains(field) {
+                fields.push(field)
+            }
+        }
+    }
+    if fields.len() == 0 {
+        fail .Operation { message: "Give note fields from purpose, owner, next, e.g. --require purpose,owner" }
+    }
+    if !fields.contains("purpose") {
+        fail .Operation { message: "Box notes always need purpose; include it, e.g. --require purpose,owner" }
+    }
+    let ordered: Vec<str> = []
+    for field in BOX_NOTE_FIELDS {
+        if fields.contains(field) {
+            ordered.push(field.clone())
+        }
+    }
+    ordered
+}
+
+pub fn parse_retention_hours(text: str) -> Option<u64> fails { RaftError } {
+    if text == "never" { return .None }
+    if text.is_empty() || text.byte(0) == '0' {
+        fail .Operation { message: "Give a positive whole number of hours, e.g. --delete-stopped-after 48, or never" }
+    }
+    for i in 0..text.len() {
+        if !is_ascii_digit(text.byte(i)) {
+            fail .Operation { message: "Give a positive whole number of hours, e.g. --delete-stopped-after 48, or never" }
+        }
+    }
+    .Some(std.num.parse_u64(text) ?? 0)
+}
+
+pub fn box_note_from_fields(purpose: Option<str>, owner: Option<str>, next: Option<str>) -> Option<BoxNote> fails { RaftError } {
+    if purpose is .None && owner is .None && next is .None { return .None }
+    let p = ""
+    let o = ""
+    let n = ""
+    if purpose is .Some(v) {
+        if v.trim().is_empty() { fail .Operation { message: "--purpose cannot be empty" } }
+        p = v.trim()
+    }
+    if owner is .Some(v) {
+        if v.trim().is_empty() { fail .Operation { message: "--owner cannot be empty" } }
+        o = v.trim()
+    }
+    if next is .Some(v) {
+        if v.trim().is_empty() { fail .Operation { message: "--next cannot be empty" } }
+        n = v.trim()
+    }
+    if p.is_empty() {
+        fail .Operation { message: "Box notes need --purpose" }
+    }
+    .Some(BoxNote { purpose: p, owner: o, next: n })
+}
+
+pub fn read_box_note(stored: str) -> Option<BoxNote> {
+    if stored.is_empty() { return .None }
+    try {
+        .Some(std.json.decode<BoxNote>(stored)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+/// Build the JSON object for a box note, matching @std.Json(omit_empty) encoding.
+pub fn box_note_value(note: BoxNote) -> std.json.Value {
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    std.buf.push(mut keys, "purpose")
+    std.buf.push(mut values, std.json.Value.Str { value: note.purpose.clone() })
+    if !note.owner.is_empty() {
+        std.buf.push(mut keys, "owner")
+        std.buf.push(mut values, std.json.Value.Str { value: note.owner.clone() })
+    }
+    if !note.next.is_empty() {
+        std.buf.push(mut keys, "next")
+        std.buf.push(mut values, std.json.Value.Str { value: note.next.clone() })
+    }
+    std.json.Value.Object { keys, values }
+}
+
+pub fn note_problem(location: str, required: Vec<str>, note: Option<BoxNote>, command: str, hint: str) -> Option<str> {
+    let missing: Vec<str> = []
+    for field in required {
+        let present = match note {
+            .Some(n) => match field {
+                "purpose" => !n.purpose.is_empty(),
+                "owner" => !n.owner.is_empty(),
+                "next" => !n.next.is_empty(),
+                _ => false,
+            },
+            .None => false,
+        }
+        if !present {
+            missing.push(field.clone())
+        }
+    }
+    if missing.len() == 0 { return .None }
+    let flags = ""
+    for i in 0..missing.len() {
+        if i > 0 { flags.push(" and ") }
+        flags.push("--${missing[i]}")
+    }
+    let usage = ""
+    for field in BOX_NOTE_FIELDS {
+        if usage.len() > 0 { usage.push(" ") }
+        if required.contains(field) {
+            usage.push("--$field \"...\"")
+        } else {
+            usage.push("[--$field \"...\"]")
+        }
+    }
+    let pronoun = if missing.len() == 1 { "it" } else { "them" }
+    .Some("location $location requires $flags (host policy).$hint Add $pronoun: raft $command $usage")
+}
+
+pub fn delete_at(status: str, stopped_at: str, policy: HostPolicy) -> Option<u64> fails { raft.core.RaftError } {
+    let hours = match policy.delete_stopped_after_hours {
+        .Some(h) => h,
+        .None => return .None,
+    }
+    if status != "Stopped" || stopped_at.is_empty() { return .None }
+    let stopped = try {
+        std.num.parse_u64(stopped_at)?
+    } catch {
+        std.Malformed { .. } => fail .Operation { message: "Invalid stopped-at timestamp: $stopped_at" },
+        std.Overflow { .. } => fail .Operation { message: "Invalid stopped-at timestamp: $stopped_at" },
+    }
+    let since = match policy.delete_stopped_after_since {
+        .Some(s) => s,
+        .None => 0,
+    }
+    let start = if stopped > since { stopped } else { since }
+    let max_hours = (std.u64.MAX - start) / 3600
+    if hours > max_hours {
+        fail .Operation { message: "Stopped-box retention deadline overflows" }
+    }
+    .Some(start + hours * 3600)
+}
+
+pub fn box_disk_from_root(pool: str, size: str) -> str {
+    if pool == BOX_DISK_POOL { size.clone() } else { "shared" }
+}
+
+pub fn bool_text(value: bool) -> str {
+    if value { "true" } else { "false" }
+}
+
+pub fn format_gib(bytes: u64) -> str {
+    let whole = bytes / GIB
+    let rem = bytes % GIB
+    let tenths = (rem * 10 + GIB / 2) / GIB
+    if tenths >= 10 {
+        "${whole + 1}.0"
+    } else {
+        "$whole.$tenths"
+    }
+}
+
+pub fn format_one_decimal(value: f64) -> str {
+    let scaled = (value * 10.0 + 0.5).to_u64()
+    "${scaled / 10}.${scaled % 10}"
+}
+
+pub fn shell_quote(value: str) -> str {
+    if value.is_empty() { return "''" }
+    let safe = true
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        let ok = is_ascii_alnum(b) || b == '_' || b == '@' || b == '%' || b == '+' || b == '=' || b == ':' || b == ',' || b == '.' || b == '/' || b == '-'
+        if !ok {
+            safe = false
+        }
+    }
+    if safe { return value.clone() }
+    let out = std.bytes.Bytes.new()
+    out.push_byte('\'')
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b == '\'' {
+            out.push_str("'\\''")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('\'')
+    out.to_str() ?? "''"
+}
+
+pub fn shell_join(argv: Vec<str>) -> str {
+    let out = ""
+    for i in 0..argv.len() {
+        if i > 0 { out.push(" ") }
+        out.push(shell_quote(argv[i]))
+    }
+    out
+}
+
+pub fn exit_code(exit: std.sys.Exit) -> u8 {
+    match exit {
+        .Code(code) => code,
+        .Signal(number) => {
+            let total: u16 = 128 + number.to_u16()
+            total.to_u8()
+        }
+        .Unknown => 1,
+    }
+}
+
+test "core validation" {
+    assert is_location_name("lab-1")
+    assert !is_location_name("-lab")
+    assert is_box_name("rf-0123456789abcdef")
+    assert !is_box_name("rf-0123456789ABCDEF")
+    assert is_snapshot_name("before-fix_1")
+    assert !is_snapshot_name("")
+    assert is_job_id("rfcmd-0123456789abcdef0123456789abcdef")
+    let h = parse_handle("lab:rf-0123456789abcdef")?
+    assert h.location == "lab" && h.name == "rf-0123456789abcdef"
+    assert parse_cpu("0.5")? == "0.5"
+    assert parse_cpu("shared")? == "shared"
+    assert parse_memory("512MiB")? == "512MiB"
+    assert parse_disk("20GiB")? == "20GiB"
+    assert parse_boolean("true")? == true
+    let v = parse_version("v0.14.0")?
+    assert v.text() == "0.14.0"
+    assert parse_note_fields("owner,purpose")?.len() == 2
+    assert parse_retention_hours("never")? is .None
+    assert parse_retention_hours("48")? is .Some(48)
+    let note = box_note_from_fields(.Some("p"), .Some("o"), .None)?
+    assert note is .Some(_)
+    let problem = note_problem("lab", ["purpose", "owner"], .None, "new", "")
+    assert problem == .Some("location lab requires --purpose and --owner (host policy). Add them: raft new --purpose \"...\" --owner \"...\" [--next \"...\"]")
+    let partial = note_problem("lab", ["purpose", "owner"], .Some(BoxNote { purpose: "x" }), "new", "")
+    assert partial == .Some("location lab requires --owner (host policy). Add it: raft new --purpose \"...\" --owner \"...\" [--next \"...\"]")
+    let satisfied = note_problem("lab", ["purpose"], .Some(BoxNote { purpose: "x" }), "new", "")
+    assert satisfied is .None
+    let policy = HostPolicy { required: ["purpose"], delete_stopped_after_hours: .Some(24), delete_stopped_after_since: .Some(100) }
+    assert delete_at("Stopped", "200", policy)? is .Some(86_600)
+    assert delete_at("Running", "200", policy)? is .None
+    let bad_stamp = try {
+        let _ = delete_at("Stopped", "not-a-number", policy)?
+        false
+    } catch {
+        raft.core.RaftError.Operation { message } => message == "Invalid stopped-at timestamp: not-a-number",
+        raft.core.RaftError.Usage { .. } => false,
+    }
+    assert bad_stamp
+    let overflow_policy = HostPolicy { required: [], delete_stopped_after_hours: .Some(std.u64.MAX), delete_stopped_after_since: .Some(0) }
+    let overflow = try {
+        let _ = delete_at("Stopped", "1", overflow_policy)?
+        false
+    } catch {
+        raft.core.RaftError.Operation { message } => message == "Stopped-box retention deadline overflows",
+        raft.core.RaftError.Usage { .. } => false,
+    }
+    assert overflow
+    assert box_disk_from_root("raft-disks", "20GiB") == "20GiB"
+    assert box_disk_from_root("raft-data", "20GiB") == "shared"
+    assert format_gib(2 * GIB) == "2.0"
+    assert format_one_decimal(1.25) == "1.3"
+    assert shell_quote("a b") == "'a b'"
+    assert shell_quote("it's") == "'it'\\''s'"
+    assert shell_join(["a", "b c"]) == "a 'b c'"
+    assert exit_code(.Code { code: 7 }) == 7
+    assert exit_code(.Signal { number: 9 }) == 137
+}
+
+test "box note value matches json encoding" {
+    let cases = [
+        BoxNote { purpose: "p", owner: "", next: "" },
+        BoxNote { purpose: "p", owner: "o", next: "" },
+        BoxNote { purpose: "p", owner: "o", next: "n" },
+    ]
+    for note in cases {
+        assert std.json.encode(box_note_value(note)) == std.json.encode(note)
+    }
+}

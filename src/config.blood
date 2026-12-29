@@ -1,0 +1,1943 @@
+/// Controller configuration: locations, defaults, notes and host policies.
+namespace raft.config
+
+pub const NEW_DEFAULT_KEYS: [str; 6] = ["location", "ttl", "cpu", "memory", "disk", "disposable"]
+priv const DEFAULT_KEYS_TEXT: str = "location, ttl, cpu, memory, disk, disposable"
+
+/// Read and validate ~/.config/raft/incus.json.
+pub fn configuration() -> Map<str, raft.core.LocationEntry> needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+    let path = raft.host.config_path()
+    let text = try {
+        raft.host.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail .Operation { message: "Cannot read $path" },
+        std.Malformed { .. } => fail .Operation { message: "$path is not valid UTF-8" },
+    }
+    parse_configuration(text)?
+}
+
+pub fn parse_configuration(text: str) -> Map<str, raft.core.LocationEntry> fails { raft.core.RaftError } {
+    let value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => fail .Operation { message: "Invalid JSON in configuration" },
+    }
+    parse_configuration_value(value)?
+}
+
+priv fn parse_configuration_value(value: std.json.Value) -> Map<str, raft.core.LocationEntry> fails { raft.core.RaftError } {
+    let entries: Map<str, raft.core.LocationEntry> = Map.new()
+    match value {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let key = keys[i].clone()
+                let entry = parse_location_entry(key, values[i].clone())?
+                entries.insert(key, entry)
+            }
+        }
+        _ => fail .Operation { message: "Configure at least one location in ~/.config/raft/incus.json" },
+    }
+    if entries.len() == 0 {
+        fail .Operation { message: "Configure at least one location in ~/.config/raft/incus.json" }
+    }
+    entries
+}
+
+priv fn parse_location_entry(key: str, value: std.json.Value) -> raft.core.LocationEntry fails { raft.core.RaftError } {
+    if !raft.core.is_location_name(key) {
+        fail .Operation { message: "Location names must use letters, digits, underscores or hyphens" }
+    }
+    match value {
+        .Object { keys, values } => {
+            let has_plugin = false
+            let has_ssh = false
+            let ssh = ""
+            let ssh_valid = false
+            let plugin_parts: Vec<str> = []
+            let plugin_valid = true
+            let options_present = false
+            let options_valid = true
+            let options_json = "{}"
+            let note = ""
+            let note_present = false
+            let note_valid = true
+            let image = ""
+            let vm_image = ""
+            for i in 0..keys.len() {
+                let name = keys[i]
+                let field = values[i].clone()
+                if name == "plugin" {
+                    has_plugin = true
+                    match field {
+                        .List { items } => {
+                            for j in 0..items.len() {
+                                match items[j].clone() {
+                                    .Str { value: part } => plugin_parts.push(part),
+                                    _ => plugin_valid = false,
+                                }
+                            }
+                        }
+                        _ => plugin_valid = false,
+                    }
+                } else if name == "ssh" {
+                    has_ssh = true
+                    match field {
+                        .Str { value: s } => {
+                            ssh = s
+                            ssh_valid = !ssh.is_empty()
+                        }
+                        _ => ssh_valid = false,
+                    }
+                } else if name == "options" {
+                    options_present = true
+                    match field {
+                        .Object { .. } => options_json = std.json.Value.encode(field),
+                        _ => options_valid = false,
+                    }
+                } else if name == "note" {
+                    note_present = true
+                    match field {
+                        .Str { value: s } => note = s,
+                        _ => note_valid = false,
+                    }
+                } else if name == "image" {
+                    match field {
+                        .Str { value: s } => image = s,
+                        _ => image = "",
+                    }
+                } else if name == "vmImage" {
+                    match field {
+                        .Str { value: s } => vm_image = s,
+                        _ => vm_image = "",
+                    }
+                }
+            }
+            if has_plugin {
+                if !plugin_valid || plugin_parts.len() == 0 {
+                    fail .Operation { message: "Plugin command must be a nonempty array of nonempty strings" }
+                }
+                for part in plugin_parts {
+                    if part.is_empty() || part.contains("\0") {
+                        fail .Operation { message: "Plugin command must be a nonempty array of nonempty strings" }
+                    }
+                }
+                if has_ssh {
+                    fail .Operation { message: "A location cannot configure both ssh and plugin" }
+                }
+                if options_present && !options_valid {
+                    fail .Operation { message: "Plugin options must be a JSON object" }
+                }
+                if note_present && !note_valid {
+                    fail .Operation { message: "Location notes must be strings" }
+                }
+                return raft.core.LocationEntry {
+                    plugin: plugin_parts,
+                    options_json,
+                    note,
+                    image,
+                    vm_image,
+                }
+            }
+            if !has_ssh || !ssh_valid {
+                fail .Operation { message: "Each configured location needs a nonempty ssh target or plugin command" }
+            }
+            if note_present && !note_valid {
+                fail .Operation { message: "Location notes must be strings" }
+            }
+            raft.core.LocationEntry { ssh, note, image, vm_image }
+        }
+        _ => fail .Operation { message: "Each configured location must be a JSON object" },
+    }
+}
+
+pub fn settings(location: str) -> raft.core.LocationEntry needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+    let entries = configuration()?
+    match entries.lookup(location) {
+        .Some(entry) => entry,
+        .None => fail .Operation { message: "Unknown location: $location" },
+    }
+}
+
+/// Read and validate ~/.config/raft/config.json; a missing file means no defaults.
+pub fn configured_defaults() -> raft.core.Defaults needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+    let path = raft.host.defaults_config_path()
+    let exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists {
+        return raft.core.Defaults {}
+    }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail .Operation { message: "Cannot read $path" },
+        std.Malformed { .. } => fail .Operation { message: "$path is not valid UTF-8" },
+    }
+    parse_defaults(text)?
+}
+
+pub fn parse_defaults(text: str) -> raft.core.Defaults needs { std.sys.Env } fails { raft.core.RaftError } {
+    let path = raft.host.defaults_config_path()
+    let value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => fail .Operation { message: "$path: invalid JSON" },
+    }
+    let document = validate_defaults_document(path, value, Option.None)?
+    defaults_from_document(document)
+}
+
+priv fn validate_defaults_document(path: str, value: std.json.Value, unchecked: Option<str>) -> std.json.Value fails { raft.core.RaftError } {
+    match value {
+        .Object { keys, values } => {
+            let has_defaults = false
+            let defaults_value = empty_object()
+            for i in 0..keys.len() {
+                let key = keys[i]
+                if key != "defaults" {
+                    fail .Operation { message: "$path: expected {\"defaults\": {\"KEY\": VALUE, ...}}" }
+                }
+                has_defaults = true
+                defaults_value = values[i].clone()
+            }
+            if !has_defaults {
+                return empty_object()
+            }
+            let normalized = validate_defaults_object(path, defaults_value, unchecked)?
+            let out_keys: buf<str> = std.buf.new()
+            let out_values: buf<std.json.Value> = std.buf.new()
+            out_keys.push("defaults")
+            out_values.push(normalized)
+            std.json.Value.Object { keys: out_keys, values: out_values }
+        }
+        _ => fail .Operation { message: "$path: expected {\"defaults\": {\"KEY\": VALUE, ...}}" },
+    }
+}
+
+priv fn validate_defaults_object(path: str, value: std.json.Value, unchecked: Option<str>) -> std.json.Value fails { raft.core.RaftError } {
+    match value {
+        .Object { keys, values } => {
+            let out_keys: buf<str> = std.buf.new()
+            let out_values: buf<std.json.Value> = std.buf.new()
+            for i in 0..keys.len() {
+                let key = keys[i].clone()
+                let raw = values[i].clone()
+                let normalized = if unchecked is .Some(skip) && skip == key {
+                    raw.clone()
+                } else {
+                    validate_default_value(path, key, raw)?
+                }
+                out_keys.push(key)
+                out_values.push(normalized)
+            }
+            std.json.Value.Object { keys: out_keys, values: out_values }
+        }
+        _ => fail .Operation { message: "$path: expected {\"defaults\": {\"KEY\": VALUE, ...}}" },
+    }
+}
+
+priv fn validate_default_value(path: str, key: str, value: std.json.Value) -> std.json.Value fails { raft.core.RaftError } {
+    if !is_default_key(key) {
+        fail .Operation { message: "$path: unknown key defaults.$key; supported keys: $DEFAULT_KEYS_TEXT" }
+    }
+    let text = shown_default_value(value)
+    try {
+        validate_default_text(key, text)?
+    } catch {
+        raft.core.RaftError.Usage { message } => fail .Operation { message: "$path: defaults.$key=${python_repr_value(value)} is invalid: $message" },
+        raft.core.RaftError.Operation { message } => fail .Operation { message: "$path: defaults.$key=${python_repr_value(value)} is invalid: $message" },
+    }
+}
+
+priv fn validate_default_cli(path: str, key: str, text: str) -> std.json.Value fails { raft.core.RaftError } {
+    if !is_default_key(key) {
+        fail .Operation { message: "$path: unknown key defaults.$key; supported keys: $DEFAULT_KEYS_TEXT" }
+    }
+    try {
+        validate_default_text(key, text)?
+    } catch {
+        raft.core.RaftError.Usage { message } => fail .Operation { message: "$path: defaults.$key=${python_repr_str(text)} is invalid: $message" },
+        raft.core.RaftError.Operation { message } => fail .Operation { message: "$path: defaults.$key=${python_repr_str(text)} is invalid: $message" },
+    }
+}
+
+priv fn validate_default_text(key: str, text: str) -> std.json.Value fails { raft.core.RaftError } {
+    if key == "location" {
+        if !raft.core.is_location_name(text) {
+            fail .Usage { message: "Location names must use letters, digits, underscores or hyphens" }
+        }
+        return .Str { value: text.clone() }
+    }
+    if key == "ttl" {
+        let seconds = parse_python_int(text) ?? 0
+        if seconds < raft.core.TTL_MIN || seconds > raft.core.TTL_MAX {
+            fail .Usage { message: "TTL must be 60 seconds to 30 days" }
+        }
+        return .Number { value: std.json.Number { text: "$seconds" } }
+    }
+    if key == "cpu" {
+        let cpu = raft.core.parse_cpu(text)?
+        if cpu == "shared" {
+            return .Str { value: "shared" }
+        }
+        return .Number { value: std.json.Number { text: normalize_cpu_text(cpu) } }
+    }
+    if key == "memory" {
+        let memory = raft.core.parse_memory(text)?
+        return .Str { value: memory }
+    }
+    if key == "disk" {
+        let disk = raft.core.parse_disk(text)?
+        return .Str { value: disk }
+    }
+    if key == "disposable" {
+        let flag = raft.core.parse_boolean(text)?
+        return .Bool { value: flag }
+    }
+    fail .Operation { message: "unknown key defaults.$key" }
+}
+
+priv fn normalize_cpu_text(cpu: str) -> str {
+    if cpu == "shared" { return "shared" }
+    let value = std.num.parse_f64(cpu) ?? 0.0
+    let scaled = (value * 100.0 + 0.5).to_u64()
+    let whole = scaled / 100
+    let frac = scaled % 100
+    if frac == 0 {
+        return "$whole"
+    }
+    if frac % 10 == 0 {
+        return "$whole.${frac / 10}"
+    }
+    if frac < 10 {
+        return "$whole.0$frac"
+    }
+    "$whole.$frac"
+}
+
+priv fn parse_python_int(text: str) -> Option<u64> {
+    let s = text.trim()
+    if s.is_empty() { return .None }
+    let start: u64 = if s.byte(0) == '+' || s.byte(0) == '-' { 1 } else { 0 }
+    if start >= s.len() { return .None }
+    let digits = std.bytes.Bytes.new()
+    let prev_underscore = false
+    for i in start..s.len() {
+        let b = s.byte(i)
+        if b == '_' {
+            if digits.len() == 0 || prev_underscore || i + 1 >= s.len() {
+                return .None
+            }
+            prev_underscore = true
+        } else if b >= '0' && b <= '9' {
+            digits.push_byte(b)
+            prev_underscore = false
+        } else {
+            return .None
+        }
+    }
+    if digits.len() == 0 || prev_underscore { return .None }
+    let digit_text = digits.to_str() ?? ""
+    let value = std.num.parse_u64(digit_text) ?? std.u64.MAX
+    if s.byte(0) == '-' {
+        if value == 0 { return .Some(0) }
+        return .None
+    }
+    .Some(value)
+}
+
+priv fn python_repr_str(text: str) -> str {
+    let out = "'"
+    for c in text.chars() {
+        if c == '\'' {
+            out.push("\\'")
+        } else if c == '\\' {
+            out.push("\\\\")
+        } else if c == '\n' {
+            out.push("\\n")
+        } else if c == '\r' {
+            out.push("\\r")
+        } else if c == '\t' {
+            out.push("\\t")
+        } else if c < 32 || c == 127 {
+            out.push("\\x")
+            let hi = (c / 16).to_u8()
+            let lo = (c % 16).to_u8()
+            out.push(std.text.from_scalar(hex_digit(hi).to_u32()))
+            out.push(std.text.from_scalar(hex_digit(lo).to_u32()))
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out.push("'")
+    out
+}
+
+priv fn hex_digit(value: u8) -> u8 {
+    if value < 10 { '0' + value } else { 'a' + (value - 10) }
+}
+
+priv fn python_repr_value(value: std.json.Value) -> str {
+    match value {
+        .Str { value: s } => python_repr_str(s),
+        .Bool { value: b } => {
+            if b { "True" } else { "False" }
+        }
+        .Number { value: n } => n.text.clone(),
+        .Null => "None",
+        .List { items } => {
+            let out = "["
+            for i in 0..items.len() {
+                if i > 0 { out.push(", ") }
+                out.push(python_repr_value(items[i].clone()))
+            }
+            out.push("]")
+            out
+        }
+        .Object { keys, values } => {
+            let out = "{"
+            for i in 0..keys.len() {
+                if i > 0 { out.push(", ") }
+                out.push(python_repr_str(keys[i].clone()))
+                out.push(": ")
+                out.push(python_repr_value(values[i].clone()))
+            }
+            out.push("}")
+            out
+        }
+    }
+}
+
+priv fn shown_default_value(value: std.json.Value) -> str {
+    match value {
+        .Bool { value: b } => {
+            if b { "true" } else { "false" }
+        }
+        .Str { value: s } => s.clone(),
+        .Number { value: n } => n.text.clone(),
+        .Null => "None",
+        .List { .. } => std.json.Value.encode(value),
+        .Object { .. } => std.json.Value.encode(value),
+    }
+}
+
+priv fn empty_object() -> std.json.Value {
+    let keys: buf<str> = std.buf.new()
+    let values: buf<std.json.Value> = std.buf.new()
+    std.json.Value.Object { keys, values }
+}
+
+priv fn object_set(obj: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    match obj {
+        .Object { keys, values } => {
+            let out_keys: buf<str> = std.buf.new()
+            let out_values: buf<std.json.Value> = std.buf.new()
+            let replaced = false
+            for i in 0..keys.len() {
+                if keys[i] == key && !replaced {
+                    out_keys.push(keys[i].clone())
+                    out_values.push(value.clone())
+                    replaced = true
+                } else {
+                    out_keys.push(keys[i].clone())
+                    out_values.push(values[i].clone())
+                }
+            }
+            if !replaced {
+                out_keys.push(key.clone())
+                out_values.push(value.clone())
+            }
+            std.json.Value.Object { keys: out_keys, values: out_values }
+        }
+        _ => {
+            let out_keys: buf<str> = std.buf.new()
+            let out_values: buf<std.json.Value> = std.buf.new()
+            out_keys.push(key.clone())
+            out_values.push(value.clone())
+            std.json.Value.Object { keys: out_keys, values: out_values }
+        }
+    }
+}
+
+priv fn object_remove(obj: std.json.Value, key: str) -> std.json.Value {
+    match obj {
+        .Object { keys, values } => {
+            let out_keys: buf<str> = std.buf.new()
+            let out_values: buf<std.json.Value> = std.buf.new()
+            for i in 0..keys.len() {
+                if keys[i] != key {
+                    out_keys.push(keys[i].clone())
+                    out_values.push(values[i].clone())
+                }
+            }
+            std.json.Value.Object { keys: out_keys, values: out_values }
+        }
+        _ => empty_object(),
+    }
+}
+
+priv fn object_append(obj: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    match obj {
+        .Object { keys, values } => {
+            let out_keys: buf<str> = std.buf.new()
+            let out_values: buf<std.json.Value> = std.buf.new()
+            for i in 0..keys.len() {
+                out_keys.push(keys[i].clone())
+                out_values.push(values[i].clone())
+            }
+            out_keys.push(key.clone())
+            out_values.push(value.clone())
+            std.json.Value.Object { keys: out_keys, values: out_values }
+        }
+        _ => object_set(empty_object(), key, value),
+    }
+}
+
+priv fn object_has_key(obj: std.json.Value, key: str) -> bool {
+    match obj {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() {
+                if keys[i] == key { return true }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+priv fn find_object_key(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    match obj {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == key { return .Some(values[i].clone()) }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+priv fn is_empty_object(obj: std.json.Value) -> bool {
+    match obj {
+        .Object { keys, .. } => keys.len() == 0,
+        _ => false,
+    }
+}
+
+priv fn defaults_from_document(document: std.json.Value) -> raft.core.Defaults {
+    let out = raft.core.Defaults {}
+    let defaults = match find_object_key(document, "defaults") {
+        .Some(v) => v,
+        .None => return out,
+    }
+    match defaults {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let key = keys[i]
+                let value = values[i].clone()
+                if key == "location" {
+                    match value {
+                        .Str { value: s } => out.location = .Some(s),
+                        _ => (),
+                    }
+                } else if key == "ttl" {
+                    match value {
+                        .Number { value: n } => out.ttl = .Some(std.num.parse_u64(n.text) ?? 0),
+                        _ => (),
+                    }
+                } else if key == "cpu" {
+                    match value {
+                        .Str { value: s } => out.cpu = .Some(s),
+                        .Number { value: n } => out.cpu = .Some(n.text.clone()),
+                        _ => (),
+                    }
+                } else if key == "memory" {
+                    match value {
+                        .Str { value: s } => out.memory = .Some(s),
+                        _ => (),
+                    }
+                } else if key == "disk" {
+                    match value {
+                        .Str { value: s } => out.disk = .Some(s),
+                        _ => (),
+                    }
+                } else if key == "disposable" {
+                    match value {
+                        .Bool { value: b } => out.disposable = .Some(b),
+                        _ => (),
+                    }
+                }
+            }
+        }
+        _ => (),
+    }
+    out
+}
+
+pub fn default_location(configured: raft.core.Defaults, entries: Map<str, raft.core.LocationEntry>) -> str needs { std.sys.Env } fails { raft.core.RaftError } {
+    if configured.location is .Some(location) {
+        if entries.contains(location) {
+            return location.clone()
+        }
+        let path = raft.host.defaults_config_path()
+        fail .Operation { message: "$path: defaults.location names unknown location $location; run raft config set location NAME or raft config unset location" }
+    }
+    let keys = entries.keys_view()
+    if keys.len() == 0 {
+        fail .Operation { message: "Configure at least one location in ~/.config/raft/incus.json" }
+    }
+    keys[0].clone()
+}
+
+pub fn effective_defaults(entries: Map<str, raft.core.LocationEntry>) -> str needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+    let configured = configured_defaults()?
+    let first = if entries.keys_view().len() > 0 { entries.keys_view()[0].clone() } else { "" }
+    let out = "{"
+    let location_value = match configured.location {
+        .Some(v) => raft.output.json_quote(v),
+        .None => raft.output.json_quote(first),
+    }
+    let location_source = if configured.location is .Some(_) { "config" } else { "built-in" }
+    out.push("\"location\":{\"value\":$location_value,\"source\":\"$location_source\"}")
+    let ttl_value = match configured.ttl {
+        .Some(v) => "$v",
+        .None => "600",
+    }
+    let ttl_source = if configured.ttl is .Some(_) { "config" } else { "built-in" }
+    out.push(",\"ttl\":{\"value\":$ttl_value,\"source\":\"$ttl_source\"}")
+    let cpu_text = match configured.cpu {
+        .Some(v) => v.clone(),
+        .None => "${raft.core.DEFAULT_CPU}",
+    }
+    let cpu_value = if cpu_text == "shared" { raft.output.json_quote(cpu_text) } else { cpu_text }
+    let cpu_source = if configured.cpu is .Some(_) { "config" } else { "built-in" }
+    out.push(",\"cpu\":{\"value\":$cpu_value,\"source\":\"$cpu_source\"}")
+    let memory_value = match configured.memory {
+        .Some(v) => raft.output.json_quote(v),
+        .None => raft.output.json_quote(raft.core.DEFAULT_MEMORY),
+    }
+    let memory_source = if configured.memory is .Some(_) { "config" } else { "built-in" }
+    out.push(",\"memory\":{\"value\":$memory_value,\"source\":\"$memory_source\"}")
+    let disk_value = match configured.disk {
+        .Some(v) => raft.output.json_quote(v),
+        .None => raft.output.json_quote("shared"),
+    }
+    let disk_source = if configured.disk is .Some(_) { "config" } else { "built-in" }
+    out.push(",\"disk\":{\"value\":$disk_value,\"source\":\"$disk_source\"}")
+    let disposable_value = match configured.disposable {
+        .Some(v) => raft.core.bool_text(v),
+        .None => "false",
+    }
+    let disposable_source = if configured.disposable is .Some(_) { "config" } else { "built-in" }
+    out.push(",\"disposable\":{\"value\":$disposable_value,\"source\":\"$disposable_source\"}")
+    out.push("}")
+    out
+}
+
+priv fn is_default_key(key: str) -> bool {
+    for name in NEW_DEFAULT_KEYS {
+        if name == key { return true }
+    }
+    false
+}
+
+priv fn ensure_parent_dir(path: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = std.path.parent(path) ?? ""
+    if parent.is_empty() { return }
+    let exists = try {
+        std.sys.Fs.exists(parent)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if exists { return }
+    let grand = std.path.parent(parent) ?? ""
+    if !grand.is_empty() {
+        let grand_exists = try {
+            std.sys.Fs.exists(grand)?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !grand_exists {
+            std.sys.Fs.make_dir_all(grand)?
+        }
+    }
+    std.sys.Fs.create_dir_mode(parent, 0o700)?
+}
+
+priv fn lock_config(path: str) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.lock_path(path, .Exclusive)?
+}
+
+priv fn prepare_config(path: str) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { raft.core.RaftError } {
+    try {
+        ensure_parent_dir(path)?
+    } catch {
+        std.sys.IoError { .. } => fail .Operation { message: "Cannot create configuration directory for $path" },
+    }
+    try {
+        lock_config(path)?
+    } catch {
+        std.sys.IoError { .. } => fail .Operation { message: "Cannot lock $path" },
+    }
+}
+
+priv fn save_config_document(path: str, document: std.json.Value) -> () needs { std.sys.Fs } fails { raft.core.RaftError } {
+    try {
+        write_config_document(path, document)?
+    } catch {
+        std.sys.IoError { .. } => fail .Operation { message: "Cannot write $path" },
+    }
+}
+
+priv fn remove_config_file(path: str) -> () needs { std.sys.Fs } fails { raft.core.RaftError } {
+    let _ = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => false,
+        std.sys.IoError { .. } => fail .Operation { message: "Cannot remove $path" },
+    }
+}
+
+priv fn pretty_json(value: std.json.Value) -> str {
+    let compact = std.json.Value.encode(value)
+    std.json.format_pretty_with(compact, std.json.PrettyOptions { indent: 2, max_output: 0, escape_non_ascii: true }) ?? compact
+}
+
+priv fn write_temp_file(tmp: str, text: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .CreateNew, 0o600)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(text))?
+}
+
+priv fn write_config_document(path: str, document: std.json.Value) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = "${pretty_json(document)}\n"
+    let (pid, nonce) = std.sys.Fs.temp_seed(path)
+    let tmp = "${std.path.parent(path) ?? ""}/.raft-${pid}-${nonce}"
+    defer {
+        let _ = try {
+            std.sys.Fs.remove(tmp)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    write_temp_file(tmp, text)?
+    std.sys.Fs.rename_os(std.path.OsPath.from_str(tmp), std.path.OsPath.from_str(path))?
+}
+
+priv fn load_config_document(path: str) -> std.json.Value needs { std.sys.Fs } fails { raft.core.RaftError } {
+    let exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists {
+        return empty_object()
+    }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail .Operation { message: "Cannot read $path" },
+        std.Malformed { .. } => fail .Operation { message: "$path is not valid UTF-8" },
+    }
+    let value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => fail .Operation { message: "Invalid JSON in configuration" },
+    }
+    let _ = parse_configuration_value(value)?
+    value
+}
+
+priv fn load_defaults_document(path: str, unchecked: Option<str>) -> std.json.Value needs { std.sys.Fs } fails { raft.core.RaftError } {
+    let exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists {
+        return empty_object()
+    }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail .Operation { message: "Cannot read $path" },
+        std.Malformed { .. } => fail .Operation { message: "$path is not valid UTF-8" },
+    }
+    let value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => fail .Operation { message: "$path: invalid JSON" },
+    }
+    validate_defaults_document(path, value, unchecked)?
+}
+
+priv fn update_defaults_document(document: std.json.Value, key: str, normalized: Option<std.json.Value>) -> (std.json.Value, std.json.Value) {
+    let defaults = match find_object_key(document, "defaults") {
+        .Some(v) => v,
+        .None => empty_object(),
+    }
+    let previous = defaults.clone()
+    let updated_defaults = match normalized {
+        .Some(v) => object_set(defaults, key, v),
+        .None => object_remove(defaults, key),
+    }
+    let updated_document = if is_empty_object(updated_defaults) {
+        object_remove(document, "defaults")
+    } else {
+        object_set(document, "defaults", updated_defaults)
+    }
+    (updated_document, previous)
+}
+
+pub fn set_default_out(out: raft.output.Output, key: str, value: Option<str>) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { raft.core.RaftError } {
+    let path = raft.host.defaults_config_path()
+    if !is_default_key(key) {
+        fail .Operation { message: "$path: unknown key defaults.$key; supported keys: $DEFAULT_KEYS_TEXT" }
+    }
+    let normalized: Option<std.json.Value> = match value {
+        .Some(v) => {
+            let json_value = validate_default_cli(path, key, v)?
+            if key == "location" {
+                let _ = settings(v)?
+            }
+            Option.Some(json_value)
+        }
+        .None => Option.None,
+    }
+    let lock = prepare_config(path)?
+    defer lock.release()
+    let document = load_defaults_document(path, Option.Some(key.clone()))?
+    let (updated, previous) = update_defaults_document(document, key, normalized)
+    if is_empty_object(updated) {
+        remove_config_file(path)?
+    } else {
+        save_config_document(path, updated)?
+    }
+    let before = match find_object_key(previous, key) {
+        .Some(v) => shown_default_value(v),
+        .None => "built-in default",
+    }
+    let after = match normalized {
+        .Some(v) => shown_default_value(v),
+        .None => "built-in default",
+    }
+    let line = "defaults.$key: $before -> $after"
+    let _ = try {
+        raft.output.print_line(out, line)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn set_default(key: str, value: Option<str>) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { raft.core.RaftError } {
+    set_default_out(raft.output.Output { json: false }, key, value)?
+}
+
+priv fn set_location_note(document: std.json.Value, location: str, text: Option<str>) -> std.json.Value fails { raft.core.RaftError } {
+    let entry_value = match find_object_key(document, location) {
+        .Some(v) => v,
+        .None => fail .Operation { message: "Unknown location: $location" },
+    }
+    let updated = match entry_value {
+        .Object { keys, values } => {
+            let out_keys: buf<str> = std.buf.new()
+            let out_values: buf<std.json.Value> = std.buf.new()
+            let note_set = false
+            for i in 0..keys.len() {
+                let key = keys[i].clone()
+                if key == "note" {
+                    if text is .Some(v) {
+                        out_keys.push(key)
+                        out_values.push(.Str { value: v.trim() })
+                        note_set = true
+                    }
+                } else {
+                    out_keys.push(key)
+                    out_values.push(values[i].clone())
+                }
+            }
+            if text is .Some(v) && !note_set {
+                out_keys.push("note")
+                out_values.push(.Str { value: v.trim() })
+            }
+            std.json.Value.Object { keys: out_keys, values: out_values }
+        }
+        _ => fail .Operation { message: "Each configured location must be a JSON object" },
+    }
+    object_set(document, location, updated)
+}
+
+priv fn set_note_file(location: str, text: Option<str>) -> () needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+    if text is .Some(v) {
+        if v.trim().is_empty() {
+            fail .Operation { message: "Use --clear to remove a note" }
+        }
+    }
+    let path = raft.host.config_path()
+    let lock = prepare_config(path)?
+    defer lock.release()
+    let document = load_config_document(path)?
+    let updated = set_location_note(document, location, text)?
+    save_config_document(path, updated)?
+}
+
+priv fn plugin_entry_value(entry: raft.core.LocationEntry) -> std.json.Value {
+    let parts: buf<std.json.Value> = std.buf.new()
+    for part in entry.plugin {
+        parts.push(.Str { value: part.clone() })
+    }
+    let keys: buf<str> = std.buf.new()
+    let values: buf<std.json.Value> = std.buf.new()
+    keys.push("plugin")
+    values.push(.List { items: parts })
+    std.json.Value.Object { keys, values }
+}
+
+priv fn remove_plugin_entry(document: std.json.Value, location: str) -> std.json.Value fails { raft.core.RaftError } {
+    let entry_value = match find_object_key(document, location) {
+        .Some(v) => v,
+        .None => fail .Operation { message: "$location is no longer a plugin location" },
+    }
+    let is_plugin = match entry_value {
+        .Object { keys, .. } => {
+            let found = false
+            for i in 0..keys.len() {
+                if keys[i] == "plugin" { found = true }
+            }
+            found
+        }
+        _ => false,
+    }
+    if !is_plugin {
+        fail .Operation { message: "$location is no longer a plugin location" }
+    }
+    object_remove(document, location)
+}
+
+/// One controller inventory edit applied under the configuration lock.
+pub enum ConfigEdit {
+    AddLocation { location: str, ssh: str, image: str }
+    RemoveLocation { location: str }
+    PinVmImage { location: str, ssh: str, old_vm_image: str, fingerprint: str }
+}
+
+priv fn field_string(value: std.json.Value, key: str) -> str {
+    match value {
+        .Object { keys, values } => {
+            for i in 0..std.buf.len(keys) {
+                if std.buf.get(keys, i) == key {
+                    match std.buf.get(values, i) {
+                        .Str { value: text } => return text.clone(),
+                        _ => return "",
+                    }
+                }
+            }
+            ""
+        }
+        _ => "",
+    }
+}
+
+pub fn edit_configuration(edit: ConfigEdit) -> () needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+    let path = raft.host.config_path()
+    match edit {
+        .AddLocation { location, ssh, image } => {
+            let lock = prepare_config(path)?
+            defer lock.release()
+            let document = load_config_document(path)?
+            if object_has_key(document, location) {
+                fail .Operation { message: "${location} was configured while onboarding ran" }
+            }
+            let entry_keys = std.buf.new<str>()
+            std.buf.push(mut entry_keys, "ssh")
+            std.buf.push(mut entry_keys, "image")
+            let entry_values = std.buf.new<std.json.Value>()
+            std.buf.push(mut entry_values, std.json.Value.Str { value: ssh.clone() })
+            std.buf.push(mut entry_values, std.json.Value.Str { value: image.clone() })
+            let updated = object_append(document, location, std.json.Value.Object { keys: entry_keys, values: entry_values })
+            save_config_document(path, updated)?
+        }
+        .RemoveLocation { location } => {
+            let exists = try {
+                std.sys.Fs.exists(path)?
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !exists { return () }
+            let lock = prepare_config(path)?
+            defer lock.release()
+            let document = load_config_document(path)?
+            let updated = object_remove(document, location)
+            if is_empty_object(updated) {
+                remove_config_file(path)?
+            } else {
+                save_config_document(path, updated)?
+            }
+        }
+        .PinVmImage { location, ssh, old_vm_image, fingerprint } => {
+            let lock = prepare_config(path)?
+            defer lock.release()
+            let document = load_config_document(path)?
+            let entry_value = match find_object_key(document, location) {
+                .Some(v) => v,
+                .None => fail .Operation { message: "Location changed during image preparation. Inspect it before pinning the new image." },
+            }
+            if field_string(entry_value, "ssh") != ssh || field_string(entry_value, "vmImage") != old_vm_image {
+                fail .Operation { message: "Location changed during image preparation. Inspect it before pinning the new image." }
+            }
+            let updated_entry = object_set(entry_value, "vmImage", std.json.Value.Str { value: fingerprint.clone() })
+            let updated = object_set(document, location, updated_entry)
+            save_config_document(path, updated)?
+        }
+    }
+}
+
+pub fn edit_configuration_add_plugin(location: str, entry: raft.core.LocationEntry) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
+    let path = raft.host.config_path()
+    let lock = prepare_config(path)?
+    defer lock.release()
+    let document = load_config_document(path)?
+    if object_has_key(document, location) {
+        fail .Operation { message: "Location $location is already configured" }
+    }
+    let _ = raft.plugins.describe(location, entry)?
+    let updated = object_append(document, location, plugin_entry_value(entry))
+    save_config_document(path, updated)?
+}
+
+pub fn edit_configuration_remove_plugin(location: str) -> () needs { std.sys.Env, std.sys.Fs } fails { raft.core.RaftError } {
+    let path = raft.host.config_path()
+    let lock = prepare_config(path)?
+    defer lock.release()
+    let document = load_config_document(path)?
+    let updated = remove_plugin_entry(document, location)?
+    if is_empty_object(updated) {
+        remove_config_file(path)?
+    } else {
+        save_config_document(path, updated)?
+    }
+}
+
+pub fn box_note(args: raft.cli.NoteArgs) -> Option<raft.core.BoxNote> fails { raft.core.RaftError } {
+    raft.core.box_note_from_fields(args.purpose, args.owner, args.next)?
+}
+
+priv fn box_note_json(note: raft.core.BoxNote) -> str {
+    let out = "{"
+    out.push("\"purpose\": ${raft.output.json_quote(note.purpose)}")
+    if !note.owner.is_empty() {
+        out.push(", \"owner\": ${raft.output.json_quote(note.owner)}")
+    }
+    if !note.next.is_empty() {
+        out.push(", \"next\": ${raft.output.json_quote(note.next)}")
+    }
+    out.push("}")
+    out
+}
+
+priv fn read_note_policy() -> str {
+    "require=$$(incus project get raft ${raft.core.POLICY_KEY})\n"
+}
+
+priv fn check_note_code() -> str {
+    "import json, sys\nrequired = [field for field in sys.argv[1].split(\",\") if field]\nnote = json.loads(sys.argv[2]) if sys.argv[2] else {}\nmissing = [field for field in required if not note.get(field)]\nif missing:\n    raise SystemExit(\n        \"This host requires box note fields \" + \", \".join(required)\n        + \" (Incus project key user.raft.require); missing \" + \", \".join(missing)\n        + \". Nothing was changed. Give the note with \"\n        + \" \".join(\"--\" + field for field in required) + \" and retry\"\n    )\n"
+}
+
+priv fn check_note_script() -> str {
+    "python3 -c ${raft.core.shell_quote(check_note_code())} \"$$require\" \"$$note\""
+}
+
+pub fn note_command(out: raft.output.Output, args: raft.cli.NoteArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
+    let _ = out
+    let fields = box_note(args)?
+    if !args.target.contains(":") {
+        if fields is .Some(_) {
+            fail .Operation { message: "--purpose, --owner and --next describe boxes; pass a box handle" }
+        }
+        if args.clear == (args.text is .Some(_)) {
+            fail .Operation { message: "Give the location note TEXT or --clear" }
+        }
+        let text: Option<str> = if args.clear { Option.None } else { args.text.clone() }
+        set_note_file(args.target, text)?
+        return 0
+    }
+    if args.text is .Some(_) {
+        fail .Operation { message: "Describe boxes with --purpose, --owner and --next" }
+    }
+    if args.clear == (fields is .Some(_)) {
+        fail .Operation { message: "Give --purpose (with optional --owner and --next) or --clear" }
+    }
+    let handle = raft.core.parse_handle(args.target)?
+    let entry = settings(handle.location)?
+    if entry.is_plugin() {
+        fail .Operation { message: "${handle.location} is a plugin location; this operation requires Incus" }
+    }
+    let _ = raft.transport.instance(handle.location, handle.name)?
+    let hint = if args.clear { " Clearing would leave the box without them." } else { "" }
+    require_note_host(handle.location, fields, "note ${args.target}", hint)?
+    let note_json = if args.clear {
+        ""
+    } else {
+        match fields {
+            .Some(n) => box_note_json(n),
+            .None => "",
+        }
+    }
+    let script = "note=\"$$2\"\n${read_note_policy()}${check_note_script()}\nincus --project raft config set \"$$1\" user.raft.note=\"$$note\""
+    let _ = raft.transport.transaction(handle.location, script, [handle.name, note_json])?
+    0
+}
+
+pub fn parse_host_policy(location: str, config_json: str) -> raft.core.HostPolicy fails { raft.core.RaftError } {
+    let value = try {
+        std.json.Value.parse(config_json)?
+    } catch {
+        std.json.Bad { .. } => fail .Operation { message: "$location: malformed project config reply" },
+    }
+    parse_host_policy_value(location, value)?
+}
+
+priv fn is_positive_whole_number(text: str) -> bool {
+    if text.is_empty() || text.byte(0) == '0' { return false }
+    for i in 0..text.len() {
+        if !raft.core.is_ascii_digit(text.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn is_whole_number(text: str) -> bool {
+    if text.is_empty() { return false }
+    for i in 0..text.len() {
+        if !raft.core.is_ascii_digit(text.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn parse_host_policy_value(location: str, value: std.json.Value) -> raft.core.HostPolicy fails { raft.core.RaftError } {
+    match value {
+        .Object { keys, values } => {
+            let stored = ""
+            let hours = ""
+            let since = ""
+            let require_changed = ""
+            let retention_changed = ""
+            for i in 0..keys.len() {
+                let key = keys[i]
+                let field = values[i].clone()
+                if key == raft.core.POLICY_KEY {
+                    match field {
+                        .Str { value: s } => stored = s,
+                        _ => fail .Operation { message: "$location: malformed project config reply" },
+                    }
+                } else if key == raft.core.RETENTION_KEY {
+                    match field {
+                        .Str { value: s } => hours = s,
+                        _ => fail .Operation { message: "$location: malformed project config reply" },
+                    }
+                } else if key == raft.core.RETENTION_SINCE_KEY {
+                    match field {
+                        .Str { value: s } => since = s,
+                        _ => fail .Operation { message: "$location: malformed project config reply" },
+                    }
+                } else if key == "${raft.core.POLICY_KEY}.changed" {
+                    match field {
+                        .Str { value: s } => require_changed = s,
+                        _ => (),
+                    }
+                } else if key == "${raft.core.RETENTION_KEY}.changed" {
+                    match field {
+                        .Str { value: s } => retention_changed = s,
+                        _ => (),
+                    }
+                }
+            }
+            let required: Vec<str> = []
+            if !stored.is_empty() {
+                for part in stored.split(",") {
+                    if !part.is_empty() {
+                        if !raft.core.is_note_field(part) {
+                            fail .Operation { message: "$location: host policy ${raft.core.POLICY_KEY}=${python_repr_str(stored)} names unknown note fields; fix it with raft policy $location --require FIELDS or --require none" }
+                        }
+                        required.push(part.clone())
+                    }
+                }
+            }
+            let hours_opt: Option<u64> = .None
+            let since_opt: Option<u64> = .None
+            if !hours.is_empty() {
+                let policy_label = "$location: host policy ${raft.core.RETENTION_KEY}=${python_repr_str(hours)} (${raft.core.RETENTION_SINCE_KEY}=${python_repr_str(since)})"
+                let fix_hint = "fix it with raft policy $location --delete-stopped-after HOURS or --delete-stopped-after never"
+                if !is_positive_whole_number(hours) || !is_whole_number(since) {
+                    fail .Operation { message: "${policy_label} is not a whole number of hours; ${fix_hint}" }
+                }
+                let parsed_hours = try {
+                    std.num.parse_u64(hours)?
+                } catch {
+                    std.Malformed { .. } => fail .Operation { message: "${policy_label} is not a whole number of hours; ${fix_hint}" },
+                    std.Overflow { .. } => fail .Operation { message: "${policy_label} is too large; ${fix_hint}" },
+                }
+                let parsed_since = try {
+                    std.num.parse_u64(since)?
+                } catch {
+                    std.Malformed { .. } => fail .Operation { message: "${policy_label} is not a whole number of hours; ${fix_hint}" },
+                    std.Overflow { .. } => fail .Operation { message: "${policy_label} is too large; ${fix_hint}" },
+                }
+                let max_hours = (std.u64.MAX - parsed_since) / 3600
+                if parsed_hours > max_hours {
+                    fail .Operation { message: "${policy_label} retention deadline overflows; ${fix_hint}" }
+                }
+                hours_opt = .Some(parsed_hours)
+                since_opt = .Some(parsed_since)
+            }
+            raft.core.HostPolicy {
+                required,
+                require_changed,
+                delete_stopped_after_hours: hours_opt,
+                delete_stopped_after_since: since_opt,
+                delete_stopped_after_changed: retention_changed,
+            }
+        }
+        _ => fail .Operation { message: "$location: malformed project config reply" },
+    }
+}
+
+pub fn host_policy(location: str) -> raft.core.HostPolicy needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
+    let script = "import subprocess\nprint(subprocess.check_output(['incus', 'project', 'list', '--format', 'json'], text=True))"
+    let output = raft.transport.host_read(location, script, 30)?
+    let projects = try {
+        std.json.Value.parse(output)?
+    } catch {
+        std.json.Bad { .. } => fail .Operation { message: "$location: malformed project list reply" },
+    }
+    match projects {
+        .List { items } => {
+            let found = false
+            let config_value = std.json.Value.Null
+            for i in 0..items.len() {
+                let item = items[i].clone()
+                match item {
+                    .Object { .. } => {
+                        let name = item.get("name") ?? std.json.Value.Null
+                        let name_ok = match name {
+                            .Str { value } => value == raft.core.PROJECT,
+                            _ => false,
+                        }
+                        if name_ok && !found {
+                            found = true
+                            config_value = item.get("config") ?? std.json.Value.Null
+                        }
+                    }
+                    _ => fail .Operation { message: "$location: malformed project list reply" },
+                }
+            }
+            if !found {
+                fail .Operation { message: "$location: Raft project is missing" }
+            }
+            match config_value {
+                .Object { .. } => parse_host_policy(location, std.json.Value.encode(config_value))?,
+                _ => fail .Operation { message: "$location: malformed project config reply" },
+            }
+        }
+        _ => fail .Operation { message: "$location: malformed project list reply" },
+    }
+}
+
+pub fn require_note_with_policy(location: str, policy: raft.core.HostPolicy, note: Option<raft.core.BoxNote>, command: str, hint: str) fails { raft.core.RaftError } {
+    match raft.core.note_problem(location, policy.required, note, command, hint) {
+        .Some(problem) => fail .Operation { message: problem },
+        .None => (),
+    }
+}
+
+pub fn require_note_host(location: str, note: Option<raft.core.BoxNote>, command: str, hint: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
+    let policy = host_policy(location)?
+    require_note_with_policy(location, policy, note, command, hint)?
+}
+
+priv fn check_worker_script() -> str {
+    let code = "import runpy; worker = runpy.run_path('/usr/local/lib/raft/expire-worker'); \nif worker.get('PROTOCOL') != 2:\n raise SystemExit('Host expiry worker differs from this CLI; deploy the current Raft checkout first')"
+    "python3 -c ${raft.core.shell_quote(code)}\n"
+}
+
+priv fn join_fields(fields: Vec<str>) -> str {
+    let out = ""
+    for i in 0..fields.len() {
+        if i > 0 { out.push(",") }
+        out.push(fields[i].clone())
+    }
+    out
+}
+
+priv fn shown_retention(stored: str) -> str {
+    if stored.is_empty() {
+        "never"
+    } else if stored == "1" {
+        "1 hour"
+    } else {
+        "$stored hours"
+    }
+}
+
+priv struct PolicyChange {
+    pub key: str
+    pub value: str
+    pub journal: str
+    pub check: str
+}
+
+priv fn set_policy(location: str, change: PolicyChange) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { raft.core.RaftError } {
+    let since = if change.key == raft.core.RETENTION_KEY {
+        " ${raft.core.RETENTION_SINCE_KEY}=\"$$([ -z \"$$1\" ] || date +%s)\""
+    } else {
+        ""
+    }
+    let script = "${change.check}before=$$(incus project get raft ${change.key})\nchanged=\"$$(date -u +%Y-%m-%dT%H:%M:%SZ) by $${SUDO_USER:-root} from $$2\"\nincus project set raft ${change.key}=\"$$1\" ${change.key}.changed=\"$$changed\"$since\nlogger -t raft \"${change.journal}: '$$before' -> '$$1' ($$changed)\"\nprintf '%s\\n' \"$$before\""
+    let user = match std.sys.Env.var("LOGNAME") {
+        .Some(v) => v,
+        .None => std.sys.Env.var("USER") ?? "root",
+    }
+    let host = try {
+        std.sys.Env.hostname()?
+    } catch {
+        std.sys.IoError { .. } => "localhost",
+    }
+    let actor = "${user}@${host}"
+    let result = raft.transport.transaction(location, script, [change.value.clone(), actor])?
+    result.trim()
+}
+
+priv fn emit_line(out: raft.output.Output, line: str) -> () needs { std.sys.Stdio } {
+    let _ = try {
+        raft.output.print_line(out, line)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn change_policy_out(out: raft.output.Output, args: raft.cli.PolicyArgs) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { raft.core.RaftError } {
+    if args.require is .None && args.delete_stopped_after is .None {
+        fail .Operation { message: "Give --require FIELDS|none, --delete-stopped-after HOURS|never, or both" }
+    }
+    let _ = settings(args.location)?
+    let fields: Option<Vec<str>> = match args.require {
+        .Some(v) => Option.Some(raft.core.parse_note_fields(v)?),
+        .None => Option.None,
+    }
+    let hours: Option<Option<u64>> = match args.delete_stopped_after {
+        .Some(v) => Option.Some(raft.core.parse_retention_hours(v)?),
+        .None => Option.None,
+    }
+    if hours is .Some(hours_value) {
+        let value = match hours_value {
+            .Some(h) => "$h",
+            .None => "",
+        }
+        let check = if hours_value is .Some(_) { check_worker_script() } else { "" }
+        let before = set_policy(args.location, PolicyChange { key: raft.core.RETENTION_KEY.clone(), value: value.clone(), journal: "Stopped-box retention: hours", check })?
+        emit_line(out, "${args.location}: delete stopped boxes after ${shown_retention(before)} -> ${shown_retention(value)}")
+    }
+    if fields is .Some(field_list) {
+        let value = join_fields(field_list)
+        let before = set_policy(args.location, PolicyChange { key: raft.core.POLICY_KEY.clone(), value: value.clone(), journal: "Box note policy: required fields", check: "" })?
+        let before_shown = if before.is_empty() { "none" } else { before.clone() }
+        let value_shown = if value.is_empty() { "none" } else { value.clone() }
+        emit_line(out, "${args.location}: required note fields $before_shown -> $value_shown")
+    }
+}
+
+pub fn change_policy(args: raft.cli.PolicyArgs) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { raft.core.RaftError } {
+    change_policy_out(raft.output.Output { json: false }, args)?
+}
+
+/// `raft locations`: JSONL records from controller inventory without contacting hosts.
+pub fn locations(out: raft.output.Output) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { raft.core.RaftError } {
+    let entries = configuration()?
+    let keys = entries.keys_view()
+    for i in 0..keys.len() {
+        let location = keys[i]
+        let entry = entries.lookup(location) ?? raft.core.LocationEntry {}
+        let record = "{\"location\": ${raft.output.json_quote(location)}, \"default\": ${raft.core.bool_text(i == 0)}, \"note\": ${raft.output.json_quote(entry.note)}}"
+        let _ = try {
+            raft.output.data_json(out, record)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    0
+}
+
+/// `raft config` without a subcommand: effective defaults plus each host's policy.
+pub fn config_report(out: raft.output.Output, location: Option<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { raft.core.RaftError } {
+    let entries = configuration()?
+    if location is .Some(only) {
+        if !entries.contains(only) {
+            fail .Operation { message: "Unknown location: $only" }
+        }
+    }
+    let defaults = effective_defaults(entries)?
+    let file = raft.output.json_quote(raft.host.defaults_config_path())
+    let policy_json = "{"
+    let errors_json = "{"
+    let error_names: Vec<str> = []
+    let error_messages: Vec<str> = []
+    let keys = entries.keys_view()
+    let first_policy = true
+    let first_error = true
+    for i in 0..keys.len() {
+        let name = keys[i]
+        if location is .Some(only) && only != name {
+            continue
+        }
+        let entry = entries.lookup(name) ?? raft.core.LocationEntry {}
+        if entry.is_plugin() {
+            if !first_policy { policy_json.push(",") }
+            first_policy = false
+            policy_json.push("${raft.output.json_quote(name)}:null")
+        } else {
+            let result: Option<raft.core.HostPolicy> = try {
+                Option.Some(host_policy(name)?)
+            } catch {
+                raft.core.RaftError.Operation { message } => {
+                    if !first_error { errors_json.push(",") }
+                    first_error = false
+                    errors_json.push("${raft.output.json_quote(name)}:${raft.output.json_quote(message)}")
+                    error_names.push(name.clone())
+                    error_messages.push(message)
+                    Option.None
+                }
+                raft.core.RaftError.Usage { message } => {
+                    if !first_error { errors_json.push(",") }
+                    first_error = false
+                    errors_json.push("${raft.output.json_quote(name)}:${raft.output.json_quote(message)}")
+                    error_names.push(name.clone())
+                    error_messages.push(message)
+                    Option.None
+                }
+            }
+            if result is .Some(policy) {
+                if !first_policy { policy_json.push(",") }
+                first_policy = false
+                policy_json.push("${raft.output.json_quote(name)}:${std.json.encode(policy)}")
+            }
+        }
+    }
+    policy_json.push("}")
+    errors_json.push("}")
+    let report = "{\"file\":$file,\"defaults\":$defaults,\"policy\":$policy_json"
+    if first_error {
+        report.push("}")
+    } else {
+        report.push(",\"errors\":$errors_json}")
+    }
+    if out.json {
+        for i in 0..error_names.len() {
+            raft.output.error(out, "operation", "${error_names[i]}: ${error_messages[i]}")
+        }
+        let _ = try {
+            raft.output.data_json(out, raft.output.py_json_text(report))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    } else {
+        let pretty = std.json.format_pretty_with(report, std.json.PrettyOptions { indent: 2, max_output: 0, escape_non_ascii: true }) ?? report
+        let _ = try {
+            raft.output.data_json(out, pretty)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    if first_error { 0 } else { 1 }
+}
+
+test "parse configuration" {
+    let entries = parse_configuration("{\"lab\":{\"ssh\":\"lab-host\",\"image\":\"abc\",\"note\":\"fast\"}}")?
+    assert entries.len() == 1
+    let lab = entries.lookup("lab") ?? raft.core.LocationEntry {}
+    assert lab.ssh == "lab-host" && lab.note == "fast"
+    assert !lab.is_plugin()
+    let bad = try {
+        let _ = parse_configuration("{\"lab\":{}}")?
+        false
+    } catch {
+        raft.core.RaftError.Operation { message } => message == "Each configured location needs a nonempty ssh target or plugin command",
+        raft.core.RaftError.Usage { .. } => false,
+    }
+    assert bad
+}
+
+test "parse configuration plugin and rejections" {
+    let entries = parse_configuration("{\"cloud\":{\"plugin\":[\"/bin/provider\",\"--flag\"],\"options\":{\"region\":\"eu\"},\"note\":\"plugin\"}}")?
+    let cloud = entries.lookup("cloud") ?? raft.core.LocationEntry {}
+    assert cloud.is_plugin()
+    assert cloud.plugin.len() == 2 && cloud.plugin[0] == "/bin/provider" && cloud.plugin[1] == "--flag"
+    assert cloud.options_json == "{\"region\":\"eu\"}"
+    assert cloud.note == "plugin"
+    let cases: [(str, str); 10] = [
+        ("[]", "Configure at least one location in ~/.config/raft/incus.json"),
+        ("{}", "Configure at least one location in ~/.config/raft/incus.json"),
+        ("{\"bad name\":{\"ssh\":\"x\"}}", "Location names must use letters, digits, underscores or hyphens"),
+        ("{\"lab\":[]}", "Each configured location must be a JSON object"),
+        ("{\"lab\":{\"ssh\":\"\"}}", "Each configured location needs a nonempty ssh target or plugin command"),
+        ("{\"lab\":{\"plugin\":[]}}", "Plugin command must be a nonempty array of nonempty strings"),
+        ("{\"lab\":{\"plugin\":[\"a\",42]}}", "Plugin command must be a nonempty array of nonempty strings"),
+        ("{\"lab\":{\"plugin\":[\"a\"],\"ssh\":\"\"}}", "A location cannot configure both ssh and plugin"),
+        ("{\"lab\":{\"plugin\":[\"a\"],\"options\":[]}}", "Plugin options must be a JSON object"),
+        ("{\"lab\":{\"ssh\":\"x\",\"note\":42}}", "Location notes must be strings"),
+    ]
+    for i in 0..cases.len() {
+        let (text, expected) = cases[i]
+        let ok = try {
+            let _ = parse_configuration(text.clone())?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message == expected.clone(),
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert ok
+    }
+    let invalid = try {
+        let _ = parse_configuration("{not json")?
+        false
+    } catch {
+        raft.core.RaftError.Operation { message } => message == "Invalid JSON in configuration",
+        raft.core.RaftError.Usage { .. } => false,
+    }
+    assert invalid
+}
+
+test "parse defaults" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        let defaults = parse_defaults("{\"defaults\":{\"ttl\":900,\"cpu\":\"shared\",\"memory\":\"4GiB\",\"disk\":\"20GiB\",\"disposable\":true}}")?
+        assert defaults.ttl is .Some(900)
+        assert defaults.cpu is .Some("shared")
+        assert defaults.memory is .Some("4GiB")
+        assert defaults.disk is .Some("20GiB")
+        assert defaults.disposable is .Some(true)
+        let normalized = parse_defaults("{\"defaults\":{\"ttl\":\"600\",\"cpu\":\"1.0\",\"disposable\":\"true\",\"location\":\"lab\"}}")?
+        assert normalized.ttl is .Some(600)
+        assert normalized.cpu is .Some("1")
+        assert normalized.disposable is .Some(true)
+        assert normalized.location is .Some("lab")
+        let fractional = parse_defaults("{\"defaults\":{\"cpu\":\"0.50\"}}")?
+        assert fractional.cpu is .Some("0.5")
+        let path = "/home/tester/.config/raft/config.json"
+        let cases: [(str, str); 9] = [
+            ("{not json", "${path}: invalid JSON"),
+            ("[]", "${path}: expected {\"defaults\": {\"KEY\": VALUE, ...}}"),
+            ("{\"lab\":{\"ssh\":\"x\"}}", "${path}: expected {\"defaults\": {\"KEY\": VALUE, ...}}"),
+            ("{\"defaults\":[]}", "${path}: expected {\"defaults\": {\"KEY\": VALUE, ...}}"),
+            ("{\"defaults\":{\"colour\":\"red\"}}", "${path}: unknown key defaults.colour; supported keys: location, ttl, cpu, memory, disk, disposable"),
+            ("{\"defaults\":{\"cpu\":0}}", "${path}: defaults.cpu=0 is invalid: CPU count must be a number from 0.1 with at most two decimals, e.g. 2 or 0.5, or shared"),
+            ("{\"defaults\":{\"cpu\":true}}", "${path}: defaults.cpu=True is invalid: CPU count must be a number from 0.1 with at most two decimals, e.g. 2 or 0.5, or shared"),
+            ("{\"defaults\":{\"disk\":20}}", "${path}: defaults.disk=20 is invalid: Use a whole number of GiB, e.g. 16GiB"),
+            ("{\"defaults\":{\"disposable\":1}}", "${path}: defaults.disposable=1 is invalid: Use true or false"),
+        ]
+        for i in 0..cases.len() {
+            let (text, expected) = cases[i]
+            let ok = try {
+                let _ = parse_defaults(text.clone())?
+                false
+            } catch {
+                raft.core.RaftError.Operation { message } => message == expected.clone(),
+                raft.core.RaftError.Usage { .. } => false,
+            }
+            assert ok
+        }
+    }
+}
+
+test "parse host policy" {
+    let policy = parse_host_policy("lab", "{\"user.raft.require\":\"purpose,owner\",\"user.raft.delete-stopped-after\":\"48\",\"user.raft.delete-stopped-after.since\":\"100\"}")?
+    assert policy.required.len() == 2
+    assert policy.delete_stopped_after_hours is .Some(48)
+    assert policy.delete_stopped_after_since is .Some(100)
+    let empty = parse_host_policy("lab", "{}")?
+    assert empty.required.len() == 0
+    assert empty.delete_stopped_after_hours is .None
+    let unknown = try {
+        let _ = parse_host_policy("lab", "{\"user.raft.require\":\"purpose,colour\"}")?
+        false
+    } catch {
+        raft.core.RaftError.Operation { message } => message == "lab: host policy user.raft.require='purpose,colour' names unknown note fields; fix it with raft policy lab --require FIELDS or --require none",
+        raft.core.RaftError.Usage { .. } => false,
+    }
+    assert unknown
+    let bad_hours = try {
+        let _ = parse_host_policy("lab", "{\"user.raft.delete-stopped-after\":\"48h\",\"user.raft.delete-stopped-after.since\":\"100\"}")?
+        false
+    } catch {
+        raft.core.RaftError.Operation { message } => message == "lab: host policy user.raft.delete-stopped-after='48h' (user.raft.delete-stopped-after.since='100') is not a whole number of hours; fix it with raft policy lab --delete-stopped-after HOURS or --delete-stopped-after never",
+        raft.core.RaftError.Usage { .. } => false,
+    }
+    assert bad_hours
+    let missing_since = try {
+        let _ = parse_host_policy("lab", "{\"user.raft.delete-stopped-after\":\"48\"}")?
+        false
+    } catch {
+        raft.core.RaftError.Operation { message } => message.contains("is not a whole number of hours"),
+        raft.core.RaftError.Usage { .. } => false,
+    }
+    assert missing_since
+    let ignored_since = parse_host_policy("lab", "{\"user.raft.delete-stopped-after.since\":\"100\"}")?
+    assert ignored_since.delete_stopped_after_hours is .None
+    let malformed = try {
+        let _ = parse_host_policy("lab", "[]")?
+        false
+    } catch {
+        raft.core.RaftError.Operation { message } => message == "lab: malformed project config reply",
+        raft.core.RaftError.Usage { .. } => false,
+    }
+    assert malformed
+}
+
+test "parse host policy rejects overflowing retention" {
+    let too_large = try {
+        let _ = parse_host_policy("lab", "{\"user.raft.delete-stopped-after\":\"18446744073709551616\",\"user.raft.delete-stopped-after.since\":\"0\"}")?
+        false
+    } catch {
+        raft.core.RaftError.Operation { message } => message.contains("is too large"),
+        raft.core.RaftError.Usage { .. } => false,
+    }
+    assert too_large
+    let since_too_large = try {
+        let _ = parse_host_policy("lab", "{\"user.raft.delete-stopped-after\":\"48\",\"user.raft.delete-stopped-after.since\":\"18446744073709551616\"}")?
+        false
+    } catch {
+        raft.core.RaftError.Operation { message } => message.contains("is too large"),
+        raft.core.RaftError.Usage { .. } => false,
+    }
+    assert since_too_large
+    let overflow = try {
+        let _ = parse_host_policy("lab", "{\"user.raft.delete-stopped-after\":\"18446744073709551615\",\"user.raft.delete-stopped-after.since\":\"1\"}")?
+        false
+    } catch {
+        raft.core.RaftError.Operation { message } => message.contains("retention deadline overflows"),
+        raft.core.RaftError.Usage { .. } => false,
+    }
+    assert overflow
+}
+
+test "remove config file propagates removal errors" {
+    provide { std.sys.Env.Test, std.sys.SystemFs } {
+        let t = std.test.TempDir.with_prefix("raft-config-remove")?
+        defer t.close_quiet()
+        let path = std.path.join(t.path(), "config.json")
+        remove_config_file(path)?
+        std.sys.Fs.create_dir_mode(path, 0o700)?
+        std.sys.Fs.write(std.path.join(path, "child"), std.bytes.of_str("x"))?
+        let failed = try {
+            remove_config_file(path)?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message == "Cannot remove $path",
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert failed
+    }
+}
+
+test "locations output" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Fs.make_dir_all("/home/tester/.config/raft")?
+        std.sys.Fs.write("/home/tester/.config/raft/incus.json", std.bytes.of_str("{\"lab\":{\"ssh\":\"lab-host\"},\"cloud\":{\"plugin\":[\"/bin/p\"],\"note\":\"fast\"}}"))?
+        let out = raft.output.Output { json: false }
+        assert locations(out)? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"location\": \"lab\", \"default\": true, \"note\": \"\"}\n{\"location\": \"cloud\", \"default\": false, \"note\": \"fast\"}\n"
+    }
+}
+
+test "locations json mode" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Fs.make_dir_all("/home/tester/.config/raft")?
+        std.sys.Fs.write("/home/tester/.config/raft/incus.json", std.bytes.of_str("{\"lab\":{\"ssh\":\"lab-host\"}}"))?
+        let out = raft.output.Output { json: true }
+        assert locations(out)? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"type\": \"data\", \"value\": {\"location\": \"lab\", \"default\": true, \"note\": \"\"}}\n"
+    }
+}
+
+test "set note preserves order and unknown fields" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Fs.make_dir_all("/home/tester/.config/raft")?
+        std.sys.Fs.write("/home/tester/.config/raft/incus.json", std.bytes.of_str("{\"lab\":{\"ssh\":\"lab-host\",\"custom\":{\"b\":2,\"a\":1}},\"spare\":{\"ssh\":\"spare-host\"}}"))?
+        let out = raft.output.Output { json: false }
+        let _ = note_command(out, raft.cli.NoteArgs { target: "lab", text: Option.Some("  guidance  ") })?
+        let text = std.sys.Fs.read_text("/home/tester/.config/raft/incus.json")?
+        assert text == "{\n  \"lab\": {\n    \"ssh\": \"lab-host\",\n    \"custom\": {\n      \"b\": 2,\n      \"a\": 1\n    },\n    \"note\": \"guidance\"\n  },\n  \"spare\": {\n    \"ssh\": \"spare-host\"\n  }\n}\n"
+        let _ = note_command(out, raft.cli.NoteArgs { target: "lab", clear: true })?
+        let cleared = std.sys.Fs.read_text("/home/tester/.config/raft/incus.json")?
+        assert !cleared.contains("\"note\"")
+        let unknown = try {
+            let _ = note_command(out, raft.cli.NoteArgs { target: "missing", text: Option.Some("x") })?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message == "Unknown location: missing",
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert unknown
+        let empty = try {
+            let _ = note_command(out, raft.cli.NoteArgs { target: "lab", text: Option.Some("   ") })?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message == "Use --clear to remove a note",
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert empty
+    }
+}
+
+test "set default writes and removes config" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Fs.make_dir_all("/home/tester/.config/raft")?
+        std.sys.Fs.write("/home/tester/.config/raft/incus.json", std.bytes.of_str("{\"lab\":{\"ssh\":\"lab-host\"},\"spare\":{\"ssh\":\"spare-host\"}}"))?
+        let out = raft.output.Output { json: false }
+        set_default_out(out, "cpu", Option.Some("2"))?
+        set_default_out(out, "memory", Option.Some("4GiB"))?
+        set_default_out(out, "ttl", Option.Some("3600"))?
+        set_default_out(out, "location", Option.Some("spare"))?
+        set_default_out(out, "disk", Option.Some("20GiB"))?
+        set_default_out(out, "disposable", Option.Some("true"))?
+        assert std.sys.Stdio.Capture.stdout_text()? == "defaults.cpu: built-in default -> 2\ndefaults.memory: built-in default -> 4GiB\ndefaults.ttl: built-in default -> 3600\ndefaults.location: built-in default -> spare\ndefaults.disk: built-in default -> 20GiB\ndefaults.disposable: built-in default -> true\n"
+        let saved = std.sys.Fs.read_text("/home/tester/.config/raft/config.json")?
+        assert saved == "{\n  \"defaults\": {\n    \"cpu\": 2,\n    \"memory\": \"4GiB\",\n    \"ttl\": 3600,\n    \"location\": \"spare\",\n    \"disk\": \"20GiB\",\n    \"disposable\": true\n  }\n}\n"
+        set_default_out(out, "cpu", Option.Some("1"))?
+        assert std.sys.Stdio.Capture.stdout_text()?.ends_with("defaults.cpu: 2 -> 1\n")
+        let configured = configured_defaults()?
+        assert configured.cpu is .Some("1")
+        let effective = effective_defaults(configuration()?)?
+        assert effective.contains("\"cpu\":{\"value\":1,\"source\":\"config\"}")
+        assert effective.contains("\"disposable\":{\"value\":true,\"source\":\"config\"}")
+        let keys = ["cpu", "memory", "ttl", "location", "disk", "disposable"]
+        for key in keys {
+            set_default_out(out, key, Option.None)?
+        }
+        assert !(std.sys.Fs.exists("/home/tester/.config/raft/config.json") ?? false)
+        let out_json = raft.output.Output { json: true }
+        set_default_out(out_json, "cpu", Option.Some("2"))?
+        let encoded = std.enc.base64_str(std.bytes.of_str("defaults.cpu: built-in default -> 2\n"), .Standard)
+        assert std.sys.Stdio.Capture.stdout_text()?.ends_with("{\"type\": \"stdout\", \"encoding\": \"base64\", \"data\": \"$encoded\"}\n")
+    }
+}
+
+test "set default rejects invalid values and repairs broken key" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Fs.make_dir_all("/home/tester/.config/raft")?
+        std.sys.Fs.write("/home/tester/.config/raft/incus.json", std.bytes.of_str("{\"lab\":{\"ssh\":\"lab-host\"}}"))?
+        let path = "/home/tester/.config/raft/config.json"
+        let out = raft.output.Output { json: false }
+        let cases: [(str, str, str); 7] = [
+            ("cpu", "0", "${path}: defaults.cpu='0' is invalid: CPU count must be a number from 0.1 with at most two decimals, e.g. 2 or 0.5, or shared"),
+            ("memory", "3GB", "${path}: defaults.memory='3GB' is invalid: Use whole GiB or at least 256 whole MiB, e.g. 16GiB or 512MiB"),
+            ("disk", "20", "${path}: defaults.disk='20' is invalid: Use a whole number of GiB, e.g. 16GiB"),
+            ("ttl", "59", "${path}: defaults.ttl='59' is invalid: TTL must be 60 seconds to 30 days"),
+            ("disposable", "yes", "${path}: defaults.disposable='yes' is invalid: Use true or false"),
+            ("disposable", "True", "${path}: defaults.disposable='True' is invalid: Use true or false"),
+            ("location", "bad name", "${path}: defaults.location='bad name' is invalid: Location names must use letters, digits, underscores or hyphens"),
+        ]
+        for i in 0..cases.len() {
+            let (key, value, expected) = cases[i]
+            let ok = try {
+                set_default_out(out, key.clone(), Option.Some(value.clone()))?
+                false
+            } catch {
+                raft.core.RaftError.Operation { message } => message == expected.clone(),
+                raft.core.RaftError.Usage { .. } => false,
+            }
+            assert ok
+        }
+        let missing = try {
+            set_default_out(out, "location", Option.Some("missing"))?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message == "Unknown location: missing",
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert missing
+        std.sys.Fs.write(path, std.bytes.of_str("{\"defaults\":{\"cpu\":0,\"ttl\":900}}"))?
+        set_default_out(out, "cpu", Option.None)?
+        assert std.sys.Fs.read_text(path)? == "{\n  \"defaults\": {\n    \"ttl\": 900\n  }\n}\n"
+        assert std.sys.Stdio.Capture.stdout_text()?.ends_with("defaults.cpu: 0 -> built-in default\n")
+    }
+}
+
+test "default location and effective defaults" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Fs.make_dir_all("/home/tester/.config/raft")?
+        std.sys.Fs.write("/home/tester/.config/raft/incus.json", std.bytes.of_str("{\"lab\":{\"ssh\":\"lab-host\"},\"spare\":{\"ssh\":\"spare-host\"}}"))?
+        let entries = configuration()?
+        let configured = configured_defaults()?
+        assert default_location(configured, entries)? == "lab"
+        let effective = effective_defaults(entries)?
+        assert effective == "{\"location\":{\"value\":\"lab\",\"source\":\"built-in\"},\"ttl\":{\"value\":600,\"source\":\"built-in\"},\"cpu\":{\"value\":1,\"source\":\"built-in\"},\"memory\":{\"value\":\"2GiB\",\"source\":\"built-in\"},\"disk\":{\"value\":\"shared\",\"source\":\"built-in\"},\"disposable\":{\"value\":false,\"source\":\"built-in\"}}"
+        std.sys.Fs.write("/home/tester/.config/raft/config.json", std.bytes.of_str("{\"defaults\":{\"location\":\"gone\"}}"))?
+        let bad = try {
+            let _ = default_location(configured_defaults()?, entries)?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message == "/home/tester/.config/raft/config.json: defaults.location names unknown location gone; run raft config set location NAME or raft config unset location",
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert bad
+    }
+}
+
+test "config report plugin" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Fs.make_dir_all("/home/tester/.config/raft")?
+        std.sys.Fs.write("/home/tester/.config/raft/incus.json", std.bytes.of_str("{\"cloud\":{\"plugin\":[\"/bin/p\"]}}"))?
+        let out = raft.output.Output { json: false }
+        assert config_report(out, Option.Some("cloud"))? == 0
+        let report = std.sys.Stdio.Capture.stdout_text()?
+        assert report.contains("\"policy\": {\n    \"cloud\": null\n  }")
+        assert !report.contains("\"errors\"")
+        let unknown = try {
+            let _ = config_report(out, Option.Some("missing"))?
+            false
+        } catch {
+            raft.core.RaftError.Operation { message } => message == "Unknown location: missing",
+            raft.core.RaftError.Usage { .. } => false,
+        }
+        assert unknown
+    }
+}
+
+test "config report host failure" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Stdio.Capture } {
+        let t = std.test.TempDir.with_prefix("raft-config-host")?
+        defer t.close_quiet()
+        let home = t.path()
+        std.sys.Env.Test.set("HOME", home)
+        let bin = std.path.join(home, "bin")
+        std.sys.Fs.make_dir_all(bin)?
+        let ssh_path = std.path.join(bin, "ssh")
+        {
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(ssh_path), .CreateNew, 0o755)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, std.bytes.of_str("#!/bin/sh\nexit 0\n"))?
+        }
+        std.sys.Env.Test.set("PATH", "${bin}:/usr/bin:/bin")
+        std.sys.Fs.make_dir_all("${home}/.config/raft")?
+        std.sys.Fs.write("${home}/.config/raft/incus.json", std.bytes.of_str("{\"lab\":{\"ssh\":\"lab-host\"}}"))?
+        let out_json = raft.output.Output { json: true }
+        assert config_report(out_json, Option.Some("lab"))? == 1
+        let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+        assert lines.len() == 2
+        assert lines[0].contains("\"type\": \"error\"") && lines[0].contains("lab: lab: host probe returned no output")
+        assert lines[1].contains("\"type\": \"data\"") && lines[1].contains("\"errors\": {\"lab\": \"lab: host probe returned no output\"}")
+    }
+}
+
+test "note command validation and location notes" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Stdio.Capture } {
+        let t = std.test.TempDir.with_prefix("raft-config-note")?
+        defer t.close_quiet()
+        let home = t.path()
+        std.sys.Env.Test.set("HOME", home)
+        let bin = std.path.join(home, "bin")
+        std.sys.Fs.make_dir_all(bin)?
+        let ssh_path = std.path.join(bin, "ssh")
+        {
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(ssh_path), .CreateNew, 0o755)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, std.bytes.of_str("#!/bin/sh\nprintf 'not json'\n"))?
+        }
+        std.sys.Env.Test.set("PATH", "${bin}:/usr/bin:/bin")
+        std.sys.Fs.make_dir_all("${home}/.config/raft")?
+        std.sys.Fs.write("${home}/.config/raft/incus.json", std.bytes.of_str("{\"lab\":{\"ssh\":\"lab-host\"}}"))?
+        let out = raft.output.Output { json: false }
+        assert note_command(out, raft.cli.NoteArgs { target: "lab", text: Option.Some("  guidance  ") })? == 0
+        assert std.sys.Fs.read_text("${home}/.config/raft/incus.json")?.contains("\"note\": \"guidance\"")
+        assert note_command(out, raft.cli.NoteArgs { target: "lab", clear: true })? == 0
+        assert !std.sys.Fs.read_text("${home}/.config/raft/incus.json")?.contains("\"note\"")
+        let cases: [(raft.cli.NoteArgs, str); 7] = [
+            (raft.cli.NoteArgs { target: "lab", text: Option.Some("x"), clear: true }, "Give the location note TEXT or --clear"),
+            (raft.cli.NoteArgs { target: "lab" }, "Give the location note TEXT or --clear"),
+            (raft.cli.NoteArgs { target: "lab", purpose: Option.Some("x") }, "--purpose, --owner and --next describe boxes; pass a box handle"),
+            (raft.cli.NoteArgs { target: "lab:rf-0123456789abcdef", text: Option.Some("x") }, "Describe boxes with --purpose, --owner and --next"),
+            (raft.cli.NoteArgs { target: "lab:rf-0123456789abcdef" }, "Give --purpose (with optional --owner and --next) or --clear"),
+            (raft.cli.NoteArgs { target: "lab:rf-0123456789abcdef", clear: true, purpose: Option.Some("x") }, "Give --purpose (with optional --owner and --next) or --clear"),
+            (raft.cli.NoteArgs { target: "lab:rf-0123456789abcdef", purpose: Option.Some("x"), owner: Option.Some("y") }, "Invalid Incus list reply"),
+        ]
+        for i in 0..cases.len() {
+            let (args, expected) = cases[i]
+            let ok = try {
+                let _ = note_command(out, args.clone())?
+                false
+            } catch {
+                raft.core.RaftError.Operation { message } => message == expected.clone(),
+                raft.core.RaftError.Usage { message } => message == expected.clone(),
+            }
+            assert ok
+        }
+    }
+}
+
+test "box note and require note policy" {
+    let note = box_note(raft.cli.NoteArgs { target: "lab:rf-0123456789abcdef", purpose: Option.Some("  tests "), owner: Option.Some(" ana "), next: Option.Some(" destroy ") })?
+    match note {
+        .Some(n) => assert n.purpose == "tests" && n.owner == "ana" && n.next == "destroy",
+        .None => assert false,
+    }
+    let policy = raft.core.HostPolicy { required: ["purpose", "owner"] }
+    let ok = try {
+        require_note_with_policy("lab", policy, note, "new", "")?
+        true
+    } catch {
+        raft.core.RaftError.Operation { .. } => false,
+        raft.core.RaftError.Usage { .. } => false,
+    }
+    assert ok
+    let missing = try {
+        require_note_with_policy("lab", policy, Option.Some(raft.core.BoxNote { purpose: "x" }), "new", "")?
+        false
+    } catch {
+        raft.core.RaftError.Operation { message } => message == "location lab requires --owner (host policy). Add it: raft new --purpose \"...\" --owner \"...\" [--next \"...\"]",
+        raft.core.RaftError.Usage { .. } => false,
+    }
+    assert missing
+}
+
+test "change policy validation and output" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Fs.make_dir_all("/home/tester/.config/raft")?
+        std.sys.Fs.write("/home/tester/.config/raft/incus.json", std.bytes.of_str("{\"lab\":{\"ssh\":\"lab-host\"}}"))?
+        let out = raft.output.Output { json: false }
+        let cases: [(raft.cli.PolicyArgs, str); 6] = [
+            (raft.cli.PolicyArgs { location: "lab" }, "Give --require FIELDS|none, --delete-stopped-after HOURS|never, or both"),
+            (raft.cli.PolicyArgs { location: "missing", require: Option.Some("none") }, "Unknown location: missing"),
+            (raft.cli.PolicyArgs { location: "lab", require: Option.Some("owner") }, "Box notes always need purpose; include it, e.g. --require purpose,owner"),
+            (raft.cli.PolicyArgs { location: "lab", require: Option.Some("purpose,colour") }, "Give note fields from purpose, owner, next, e.g. --require purpose,owner"),
+            (raft.cli.PolicyArgs { location: "lab", delete_stopped_after: Option.Some("0") }, "Give a positive whole number of hours, e.g. --delete-stopped-after 48, or never"),
+            (raft.cli.PolicyArgs { location: "lab", require: Option.Some("none"), delete_stopped_after: Option.Some("-1") }, "Give a positive whole number of hours, e.g. --delete-stopped-after 48, or never"),
+        ]
+        for i in 0..cases.len() {
+            let (args, expected) = cases[i]
+            let ok = try {
+                change_policy_out(out, args.clone())?
+                false
+            } catch {
+                raft.core.RaftError.Operation { message } => message == expected.clone(),
+                raft.core.RaftError.Usage { message } => message == expected.clone(),
+            }
+            assert ok
+        }
+    }
+}

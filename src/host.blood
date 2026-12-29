@@ -1,0 +1,745 @@
+/// Host effect bundle and child-process helpers shared by every Raft module.
+namespace raft.host
+
+/// The host capabilities Raft's modules need. Tests swap in std.sys test layers.
+pub bundle Host = {
+    std.sys.SystemFs,
+    std.sys.SystemProcess,
+    std.sys.SystemEnv,
+    std.sys.SystemStdio,
+    std.sys.Clock.Live,
+    std.sys.Signals.Live,
+}
+
+@derive(Copy, Eq)
+pub enum StdinMode {
+    Null
+    Inherit
+    Pipe
+}
+
+@derive(Copy, Eq)
+pub enum StreamMode {
+    Capture
+    Inherit
+    Null
+    MergeStdout
+}
+
+pub struct RunOptions {
+    pub stdin: StdinMode = .Null
+    pub input: Vec<u8> = []
+    pub stdout: StreamMode = .Capture
+    pub stderr: StreamMode = .Capture
+    pub tty: bool = false
+    pub timeout_ns: u64 = 0
+}
+
+pub fn RunOptions.capture() -> RunOptions {
+    RunOptions {}
+}
+
+pub fn RunOptions.inherit() -> RunOptions {
+    RunOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit }
+}
+
+priv fn RunOptions.with_input(input: Vec<u8>) -> RunOptions {
+    RunOptions { stdin: .Pipe, input: input.clone() }
+}
+
+priv fn stream_mode(mode: StreamMode) -> std.sys.Stream {
+    match mode {
+        .Capture => .Capture,
+        .Inherit => .Inherit,
+        .Null => .Null,
+        .MergeStdout => .MergeStdout,
+    }
+}
+
+/// Run one child process with captured, inherited or merged streams.
+pub fn run(argv: Vec<str>, opts: RunOptions) -> raft.core.RunResult needs { std.sys.Process } fails { std.sys.IoError } {
+    if argv.len() == 0 {
+        return raft.core.RunResult { code: 1 }
+    }
+    let cmd = std.sys.command(argv[0])
+    for i in 1..argv.len() {
+        std.sys.arg(mut cmd, argv[i])
+    }
+    if opts.timeout_ns > 0 {
+        std.sys.timeout(mut cmd, opts.timeout_ns)
+    }
+    let stdin_mode = match opts.stdin {
+        .Null => std.sys.StdinMode.Pipe,
+        .Inherit => std.sys.StdinMode.Inherit,
+        .Pipe => std.sys.StdinMode.Pipe,
+    }
+    let spawn_opts = std.sys.SpawnOptions {
+        stdin: stdin_mode,
+        stdout: stream_mode(opts.stdout),
+        stderr: stream_mode(opts.stderr),
+        own_group: false,
+        reset_sigpipe: false,
+    }
+    let child = std.sys.spawn_io(cmd, spawn_opts)?
+    defer child.abort()
+    if opts.stdin is .Pipe {
+        if opts.input.len() > 0 {
+            child.write_all(opts.input)?
+        }
+        child.close_stdin()
+    } else if opts.stdin is .Null {
+        child.close_stdin()
+    }
+    let exit = child.wait_within(std.u64.MAX)?
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    if opts.stdout is .Capture {
+        while child.read_stdout_some(mut out)? > 0 {}
+    }
+    if opts.stderr is .Capture {
+        while child.read_stderr_some(mut err)? > 0 {}
+    }
+    let code = match exit {
+        .Some(e) => raft.core.exit_code(e),
+        .None => 124,
+    }
+    raft.core.RunResult {
+        code,
+        stdout: out.into_vec(),
+        stderr: err.into_vec(),
+        timed_out: exit is .None,
+    }
+}
+
+/// Run one child process with inherited stdio and return its shell exit status.
+pub fn interactive(argv: Vec<str>) -> u8 needs { std.sys.Process } fails { std.sys.IoError } {
+    if argv.len() == 0 {
+        return 1
+    }
+    let cmd = std.sys.command(argv[0])
+    for i in 1..argv.len() {
+        std.sys.arg(mut cmd, argv[i])
+    }
+    let spawn_opts = std.sys.SpawnOptions {
+        stdin: .Inherit,
+        stdout: .Inherit,
+        stderr: .Inherit,
+        own_group: false,
+        reset_sigpipe: false,
+    }
+    let child = std.sys.spawn_io(cmd, spawn_opts)?
+    let exit = child.wait()?
+    raft.core.exit_code(exit)
+}
+
+/// Build the SSH argv Raft uses for every host connection.
+pub fn ssh_argv(target: str, remote_command: str, tty: bool) -> Vec<str> {
+    let argv: Vec<str> = ["ssh"]
+    if tty {
+        argv.push("-tt")
+    } else {
+        argv.push("-T")
+    }
+    argv.push("-o")
+    argv.push("BatchMode=yes")
+    argv.push("-o")
+    argv.push("ConnectTimeout=10")
+    argv.push(target.clone())
+    argv.push(remote_command.clone())
+    argv
+}
+
+pub fn run_ssh(target: str, remote_command: str, opts: RunOptions) -> raft.core.RunResult needs { std.sys.Process } fails { std.sys.IoError } {
+    let argv = ssh_argv(target, remote_command, opts.tty)
+    run(argv, opts)?
+}
+
+pub enum StepOutcome {
+    Done { code: u8, stdout: Vec<u8>, stderr: Vec<u8> }
+    TimedOut
+    Signalled { number: u8 }
+    Failed { message: str }
+}
+
+pub enum ExecOutcome {
+    Done { code: u8 }
+    TimedOut
+    Signalled { number: u8 }
+    Failed { message: str }
+}
+
+pub enum StdinSpec {
+    Null
+    Inherit
+    Bytes { data: Vec<u8> }
+    File { path: str }
+}
+
+pub enum SinkSpec {
+    Capture
+    Inherit
+    Null
+    Emit { out: raft.output.Output }
+    File { path: str }
+}
+
+pub fn env_list() -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = []
+    for pair in std.sys.Env.vars() {
+        env.push("${pair.0}=${pair.1}")
+    }
+    env
+}
+
+/// Run one child process while streaming stdin, stdout and stderr, enforcing a
+/// wall-clock deadline and a cancellation poll without buffering whole files.
+pub fn run_stream(argv: Vec<str>, stdin_spec: StdinSpec, stdout_spec: SinkSpec, stderr_spec: SinkSpec, deadline_ns: u64, poll: () -> Option<u8>, poll_ns: u64, own_group: bool) -> StepOutcome needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    if argv.len() == 0 {
+        return .Failed { message: "Empty command" }
+    }
+    if poll() is .Some(sig) {
+        return .Signalled { number: sig }
+    }
+    if deadline_ns != std.u64.MAX && std.sys.Clock.now() >= deadline_ns {
+        return .TimedOut
+    }
+    let stdin_kind: u8 = match stdin_spec {
+        .Null => 0
+        .Inherit => 3
+        .Bytes { .. } => 1
+        .File { .. } => 2
+    }
+    let stdin_bytes: Vec<u8> = match stdin_spec {
+        .Bytes { data } => data
+        _ => []
+    }
+    let stdin_path: str = match stdin_spec {
+        .File { path } => path
+        _ => ""
+    }
+    let stdout_mode: u8 = match stdout_spec {
+        .Capture => 0
+        .Inherit => 1
+        .Null => 2
+        .Emit { .. } => 0
+        .File { .. } => 3
+    }
+    let stdout_emit: bool = stdout_spec is .Emit { .. }
+    let stdout_out: raft.output.Output = match stdout_spec {
+        .Emit { out } => out
+        _ => raft.output.Output {}
+    }
+    let stdout_path: str = match stdout_spec {
+        .File { path } => path
+        _ => ""
+    }
+    let stderr_mode: u8 = match stderr_spec {
+        .Capture => 0
+        .Inherit => 1
+        .Null => 2
+        .Emit { .. } => 0
+        .File { .. } => 3
+    }
+    let stderr_emit: bool = stderr_spec is .Emit { .. }
+    let stderr_out: raft.output.Output = match stderr_spec {
+        .Emit { out } => out
+        _ => raft.output.Output {}
+    }
+    let stderr_path: str = match stderr_spec {
+        .File { path } => path
+        _ => ""
+    }
+    let null_path = if std.os.target() is .Windows { "NUL" } else { "/dev/null" }
+    let stdin_open_path = if stdin_kind == 2 { stdin_path } else { null_path }
+    let opened_stdin = try {
+        std.sys.Fs.open(stdin_open_path, .Read)?
+    } catch {
+        std.sys.IoError { .. } => return .Failed { message: if stdin_kind == 2 { "Cannot read $stdin_path" } else { "Cannot open stdin" } },
+    }
+    let stdin_fd = opened_stdin
+    defer std.sys.Fs.close_quiet(move stdin_fd)
+    let stdout_file_path = if stdout_mode == 3 { stdout_path } else { null_path }
+    let opened_stdout = try {
+        std.sys.Fs.open(stdout_file_path, if stdout_mode == 3 { .Truncate } else { .Read })?
+    } catch {
+        std.sys.IoError { .. } => return .Failed { message: if stdout_mode == 3 { "Cannot write $stdout_path" } else { "Cannot open stdout" } },
+    }
+    let stdout_file_fd = opened_stdout
+    defer std.sys.Fs.close_quiet(move stdout_file_fd)
+    let program = match which(argv[0]) {
+        .Some(path) => path,
+        .None => argv[0].clone(),
+    }
+    let cmd = std.sys.command(program)
+    for i in 1..argv.len() {
+        std.sys.arg(mut cmd, argv[i])
+    }
+    cmd.env = .Some(env_list())
+    let stdin_mode = if stdin_kind == 3 { std.sys.StdinMode.Inherit } else { std.sys.StdinMode.Pipe }
+    let stdout_stream = match stdout_mode {
+        0 => std.sys.Stream.Capture
+        1 => std.sys.Stream.Inherit
+        2 => std.sys.Stream.Null
+        _ => std.sys.Stream.Capture
+    }
+    let stderr_stream = match stderr_mode {
+        0 => std.sys.Stream.Capture
+        1 => std.sys.Stream.Inherit
+        2 => std.sys.Stream.Null
+        _ => std.sys.Stream.File { path: stderr_path.clone(), append: false }
+    }
+    let spawn_opts = std.sys.SpawnOptions {
+        stdin: stdin_mode,
+        stdout: stdout_stream,
+        stderr: stderr_stream,
+        own_group,
+        reset_sigpipe: false,
+    }
+    let spawned = try {
+        std.sys.spawn_io(cmd, spawn_opts)?
+    } catch {
+        std.sys.IoError { .. } => return .Failed { message: "Cannot run ${argv[0]}" },
+    }
+    let child = spawned
+    defer child.abort()
+    let stdin_done = stdin_kind == 3 || (stdin_kind == 1 && stdin_bytes.len() == 0)
+    let stdin_closed = stdin_kind == 3
+    let stdin_pending: Vec<u8> = if stdin_kind == 1 { stdin_bytes } else { [] }
+    let stdin_offset: u64 = 0
+    if stdin_kind == 0 || (stdin_kind == 1 && stdin_pending.len() == 0) {
+        child.close_stdin()
+        stdin_closed = true
+        stdin_done = true
+    }
+    let stdout_done = stdout_mode == 1 || stdout_mode == 2
+    let stderr_done = stderr_mode != 0
+    let out_bytes = std.bytes.Bytes.new()
+    let err_bytes = std.bytes.Bytes.new()
+    let exit: Option<std.sys.Exit> = .None
+    let timed_out = false
+    let signalled: Option<u8> = .None
+    let slice_ns = if poll_ns < 1_000_000 { poll_ns } else { 1_000_000 }
+    let wait_ns = if slice_ns < 1 { 1 } else { slice_ns }
+    while exit is .None && !timed_out && signalled is .None {
+        let progressed = false
+        if !stdin_done {
+            if stdin_kind == 2 && stdin_offset >= stdin_pending.len() {
+                let buf = std.bytes.Bytes.new()
+                let n: u64 = 0
+                let read_ok = true
+                let _: u64 = try {
+                    n = std.sys.Fs.read_some(stdin_fd, mut buf)?
+                    0
+                } catch {
+                    std.sys.IoError { .. } => { read_ok = false; 0 },
+                }
+                if !read_ok {
+                    return .Failed { message: "Cannot read $stdin_path" }
+                }
+                if n == 0 {
+                    child.close_stdin()
+                    stdin_closed = true
+                    stdin_done = true
+                } else {
+                    stdin_pending = buf.into_vec()
+                    stdin_offset = 0
+                }
+            }
+            if !stdin_done && stdin_offset < stdin_pending.len() {
+                let slice = stdin_pending.view_of()[stdin_offset..stdin_pending.len()]
+                let wrote: u64 = 0
+                let broken = false
+                let _: u64 = try {
+                    wrote = child.write_some(slice)?
+                    0
+                } catch {
+                    std.sys.IoError { kind: .WouldBlock, .. } => 0,
+                    std.sys.IoError { kind: .BrokenPipe, .. } => { broken = true; 0 },
+                    std.sys.IoError { .. } => { broken = true; 0 },
+                }
+                if broken {
+                    child.close_stdin()
+                    stdin_closed = true
+                    stdin_done = true
+                } else if wrote > 0 {
+                    stdin_offset += wrote
+                    progressed = true
+                    if stdin_offset >= stdin_pending.len() {
+                        if stdin_kind == 1 {
+                            child.close_stdin()
+                            stdin_closed = true
+                            stdin_done = true
+                        } else {
+                            stdin_pending = []
+                            stdin_offset = 0
+                        }
+                    }
+                }
+            }
+        }
+        if !stdout_done {
+            let wait = if (stdout_mode == 0 || stdout_mode == 3) && (stdin_done || stdin_kind == 3) { wait_ns } else { 0 }
+            let chunk = std.bytes.Bytes.new()
+            let n: u64 = 0
+            let eof = false
+            let _: u64 = try {
+                n = child.read_stdout_within(mut chunk, wait)?
+                if n == 0 { eof = true }
+                0
+            } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => 0,
+                std.sys.IoError { .. } => { eof = true; 0 },
+            }
+            if eof {
+                stdout_done = true
+            }
+            if n > 0 {
+                progressed = true
+                let data = chunk.into_vec()
+                if stdout_mode == 3 {
+                    let wrote = try {
+                        std.sys.Fs.write_all(stdout_file_fd, data.view_of())?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    if !wrote {
+                        return .Failed { message: "Cannot write $stdout_path" }
+                    }
+                } else if stdout_emit {
+                    let _: u64 = try {
+                        raft.output.stdout_bytes(stdout_out, data.view_of())?
+                        0
+                    } catch {
+                        std.sys.IoError { .. } => 0,
+                    }
+                } else {
+                    out_bytes.push_bytes(data.view_of())
+                }
+            }
+        }
+        if !stderr_done {
+            let wait = if stderr_mode == 0 && (stdin_done || stdin_kind == 3) && stdout_mode != 0 { wait_ns } else { 0 }
+            let chunk = std.bytes.Bytes.new()
+            let n: u64 = 0
+            let eof = false
+            let _: u64 = try {
+                n = child.read_stderr_within(mut chunk, wait)?
+                if n == 0 { eof = true }
+                0
+            } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => 0,
+                std.sys.IoError { .. } => { eof = true; 0 },
+            }
+            if eof {
+                stderr_done = true
+            }
+            if n > 0 {
+                progressed = true
+                let data = chunk.into_vec()
+                if stderr_emit {
+                    let _: u64 = try {
+                        raft.output.stderr_bytes(stderr_out, data.view_of())?
+                        0
+                    } catch {
+                        std.sys.IoError { .. } => 0,
+                    }
+                } else {
+                    err_bytes.push_bytes(data.view_of())
+                }
+            }
+        }
+        let polled: Option<std.sys.Exit> = .None
+        let _: u64 = try {
+            polled = child.try_wait()?
+            0
+        } catch {
+            std.sys.IoError { .. } => 0,
+        }
+        if polled is .Some(e) {
+            exit = .Some(e)
+            if e is .Signal { number } {
+                signalled = .Some(number)
+            }
+            break
+        }
+        if poll() is .Some(sig) {
+            signalled = .Some(sig)
+            break
+        }
+        if deadline_ns != std.u64.MAX && std.sys.Clock.now() >= deadline_ns {
+            timed_out = true
+            break
+        }
+        if !progressed {
+            std.sys.Clock.sleep(std.time.Duration { ns: wait_ns.to_i64() })
+        }
+    }
+    if timed_out {
+        return .TimedOut
+    }
+    if signalled is .Some(number) {
+        return .Signalled { number: number }
+    }
+    if exit is .None {
+        return .TimedOut
+    }
+    if !stdin_closed && stdin_kind != 3 {
+        child.close_stdin()
+        stdin_closed = true
+    }
+    if !stdout_done {
+        let drain_failed = false
+        while true {
+            if poll() is .Some(sig) {
+                return .Signalled { number: sig }
+            }
+            let wait = if deadline_ns != std.u64.MAX {
+                let now = std.sys.Clock.now()
+                if now >= deadline_ns { return .TimedOut }
+                let remaining = deadline_ns - now
+                if remaining < wait_ns { remaining } else { wait_ns }
+            } else {
+                wait_ns
+            }
+            let chunk = std.bytes.Bytes.new()
+            let n: u64 = 0
+            let read_ok = true
+            let read_timed_out = false
+            let _: u64 = try {
+                n = child.read_stdout_within(mut chunk, wait)?
+                0
+            } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => { read_timed_out = true; 0 },
+                std.sys.IoError { .. } => { read_ok = false; 0 },
+            }
+            if !read_ok { break }
+            if read_timed_out { continue }
+            if n == 0 { break }
+            let data = chunk.into_vec()
+            if stdout_mode == 3 {
+                let wrote = try {
+                    std.sys.Fs.write_all(stdout_file_fd, data.view_of())?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if !wrote {
+                    drain_failed = true
+                    break
+                }
+            } else if stdout_emit {
+                let _: u64 = try {
+                    raft.output.stdout_bytes(stdout_out, data.view_of())?
+                    0
+                } catch {
+                    std.sys.IoError { .. } => 0,
+                }
+            } else {
+                out_bytes.push_bytes(data.view_of())
+            }
+        }
+        if drain_failed {
+            return .Failed { message: "Cannot write $stdout_path" }
+        }
+    }
+    if !stderr_done {
+        while true {
+            if poll() is .Some(sig) {
+                return .Signalled { number: sig }
+            }
+            let wait = if deadline_ns != std.u64.MAX {
+                let now = std.sys.Clock.now()
+                if now >= deadline_ns { return .TimedOut }
+                let remaining = deadline_ns - now
+                if remaining < wait_ns { remaining } else { wait_ns }
+            } else {
+                wait_ns
+            }
+            let chunk = std.bytes.Bytes.new()
+            let n: u64 = 0
+            let read_ok = true
+            let read_timed_out = false
+            let _: u64 = try {
+                n = child.read_stderr_within(mut chunk, wait)?
+                0
+            } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => { read_timed_out = true; 0 },
+                std.sys.IoError { .. } => { read_ok = false; 0 },
+            }
+            if !read_ok { break }
+            if read_timed_out { continue }
+            if n == 0 { break }
+            let data = chunk.into_vec()
+            if stderr_emit {
+                let _: u64 = try {
+                    raft.output.stderr_bytes(stderr_out, data.view_of())?
+                    0
+                } catch {
+                    std.sys.IoError { .. } => 0,
+                }
+            } else {
+                err_bytes.push_bytes(data.view_of())
+            }
+        }
+    }
+    let code = match exit {
+        .Some(e) => raft.core.exit_code(e),
+        .None => 1,
+    }
+    .Done { code: code, stdout: out_bytes.into_vec(), stderr: err_bytes.into_vec() }
+}
+
+pub fn run_capture(argv: Vec<str>, deadline_ns: u64, poll: () -> Option<u8>, poll_ns: u64, own_group: bool) -> StepOutcome needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    run_stream(argv, StdinSpec.Null, SinkSpec.Capture, SinkSpec.Capture, deadline_ns, poll, poll_ns, own_group)
+}
+
+pub fn run_foreground(out: raft.output.Output, argv: Vec<str>, deadline_ns: u64, poll: () -> Option<u8>, poll_ns: u64, own_group: bool) -> ExecOutcome needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    let stdout_spec = if out.json { SinkSpec.Emit { out: out } } else { SinkSpec.Inherit }
+    let stderr_spec = if out.json { SinkSpec.Emit { out: out } } else { SinkSpec.Inherit }
+    match run_stream(argv, StdinSpec.Inherit, stdout_spec, stderr_spec, deadline_ns, poll, poll_ns, own_group) {
+        .Done { code, .. } => .Done { code: code }
+        .TimedOut => .TimedOut
+        .Signalled { number } => .Signalled { number: number }
+        .Failed { message } => .Failed { message: message }
+    }
+}
+
+pub fn run_stdin_file(argv: Vec<str>, path: str, deadline_ns: u64, poll: () -> Option<u8>, poll_ns: u64, own_group: bool) -> StepOutcome needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    run_stream(argv, StdinSpec.File { path: path.clone() }, SinkSpec.Capture, SinkSpec.Capture, deadline_ns, poll, poll_ns, own_group)
+}
+
+pub fn run_to_file(argv: Vec<str>, path: str, deadline_ns: u64, poll: () -> Option<u8>, poll_ns: u64, own_group: bool) -> StepOutcome needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    run_stream(argv, StdinSpec.Null, SinkSpec.File { path: path.clone() }, SinkSpec.Capture, deadline_ns, poll, poll_ns, own_group)
+}
+
+pub fn run_stdin_bytes_emit(out: raft.output.Output, argv: Vec<str>, data: Vec<u8>, deadline_ns: u64, poll: () -> Option<u8>, poll_ns: u64, own_group: bool) -> StepOutcome needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    run_stream(argv, StdinSpec.Bytes { data: data.clone() }, SinkSpec.Emit { out: out }, SinkSpec.Emit { out: out }, deadline_ns, poll, poll_ns, own_group)
+}
+
+pub fn which(program: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    std.sys.which(program, .BinaryOnly)
+}
+
+pub fn home_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("HOME") {
+        .Some(v) => v,
+        .None => std.sys.Env.var("USERPROFILE") ?? "",
+    }
+}
+
+pub fn config_path() -> str needs { std.sys.Env } {
+    std.path.join(home_dir(), ".config/raft/incus.json")
+}
+
+pub fn defaults_config_path() -> str needs { std.sys.Env } {
+    std.path.join(home_dir(), ".config/raft/config.json")
+}
+
+pub fn update_cache_path() -> str needs { std.sys.Env } {
+    let xdg = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
+    if !xdg.is_empty() {
+        std.path.join(xdg, "raft/update.json")
+    } else {
+        std.path.join(home_dir(), ".cache/raft/update.json")
+    }
+}
+
+pub fn read_text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(path)?
+}
+
+pub fn write_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+pub fn write_atomic(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(path, text)?
+}
+
+pub fn exists(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.exists(path)?
+}
+
+pub fn make_dir_all(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(path)?
+}
+
+pub fn list_dir(path: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.list(path)?
+}
+
+pub fn remove_file(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.remove(path)?
+}
+
+pub fn rename(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.rename(from, to)?
+}
+
+test "shell argv and paths" {
+    let argv = ssh_argv("lab", "true", false)
+    assert argv.len() == 8
+    assert argv[0] == "ssh" && argv[1] == "-T"
+    assert argv[6] == "lab" && argv[7] == "true"
+    let tty = ssh_argv("lab", "true", true)
+    assert tty[1] == "-tt"
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        assert config_path() == "/home/tester/.config/raft/incus.json"
+        assert defaults_config_path() == "/home/tester/.config/raft/config.json"
+        assert update_cache_path() == "/home/tester/.cache/raft/update.json"
+    }
+}
+
+test "run stream file sink and read failures" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        let t = std.test.TempDir.with_prefix("raft-host-stream")?
+        defer t.close_quiet()
+        let path = std.path.join(t.path(), "out")
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+        std.sys.Fs.close_quiet(move fd)
+        let ok = run_to_file(["sh", "-c", "printf payload"], path, std.u64.MAX, { => Option.None }, 20_000_000, false)
+        match ok {
+            .Done { code, .. } => assert code == 0,
+            _ => assert false,
+        }
+        assert std.sys.Fs.read_text(path)? == "payload"
+        let failed = run_to_file(["sh", "-c", "printf payload"], "/dev/full", std.u64.MAX, { => Option.None }, 20_000_000, false)
+        match failed {
+            .Failed { message } => assert message == "Cannot write /dev/full",
+            _ => assert false,
+        }
+        let read_failed = run_stdin_file(["cat"], t.path(), std.u64.MAX, { => Option.None }, 20_000_000, false)
+        match read_failed {
+            .Failed { message } => assert message.starts_with("Cannot read "),
+            _ => assert false,
+        }
+    }
+}
+
+test "run captures output and status" {
+    provide { std.sys.SystemProcess } {
+        let r = run(["sh", "-c", "printf out; printf err >&2; exit 7"], RunOptions.capture())?
+        assert r.code == 7
+        assert r.stdout_text() == "out"
+        assert r.stderr_text() == "err"
+        let piped = run(["cat"], RunOptions.with_input(std.bytes.of_str("hello")))?
+        assert piped.code == 0
+        assert piped.stdout_text() == "hello"
+        let merged = run(["sh", "-c", "printf a; printf b >&2"], RunOptions { stdout: .Capture, stderr: .MergeStdout })?
+        assert merged.stdout_text() == "ab"
+    }
+}
+
+test "run stream drain honors deadline" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+        let deadline = std.sys.Clock.now() + 100_000_000
+        let outcome = run_capture(["sh", "-c", "sleep 2 & exit 0"], deadline, { => Option.None }, 10_000_000, false)
+        match outcome {
+            .TimedOut => assert true,
+            _ => assert false,
+        }
+    }
+}

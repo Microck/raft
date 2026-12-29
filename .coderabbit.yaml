@@ -6,7 +6,7 @@ reviews:
     - "!docs/benchmarks/*.json"
     - "!website/tools/oxlint/anti-slop/**"
   path_instructions:
-    - path: "raft.py"
+    - path: "src/{transport,lifecycle,files,run,jobs,plugins,config,update,mcp,cli,main,core,host,output}.blood"
       instructions: |
         Trace changed arguments across the controller, SSH login shell, privileged
         host shell, and Incus guest. Guest payload execution is intentional;
@@ -16,7 +16,7 @@ reviews:
         that Git selection cannot follow replaced directory symlinks outside the
         source. Git filtering is not a secret scanner. Flag forwarding changes
         that expose a controller listener beyond 127.0.0.1.
-    - path: "raft_files.py"
+    - path: "src/files.blood"
       instructions: |
         Review the lifetime of pinned file descriptors across metadata reads,
         file reads, and directory descent. A pathname replacement must not make
@@ -25,7 +25,7 @@ reviews:
         stream, or destination race that defeats the data filter, exact byte
         count, or renameat2(RENAME_NOREPLACE) boundary. Do not suggest a
         check-then-rename replacement for atomic no-overwrite publication.
-    - path: "raft_run.py"
+    - path: "src/run.blood"
       instructions: |
         Review cleanup against both pending and acknowledged creation: a delayed
         SSH request must not allocate after cancellation, and deletion must prove
@@ -33,7 +33,7 @@ reviews:
         lock. Flag cancellation-state changes that follow attacker-controlled
         symlinks or use shared writable host directories. A transport failure is
         not evidence that a workspace was deleted.
-    - path: "raft_jobs.py"
+    - path: "src/jobs.blood"
       instructions: |
         Guest commands are intentionally arbitrary argv, not host shell code.
         Require an actual shell interpretation or argument-boundary failure

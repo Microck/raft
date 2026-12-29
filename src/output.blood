@@ -1,0 +1,248 @@
+/// JSONL event transport and text output for the Raft CLI.
+namespace raft.output
+
+@derive(Copy)
+pub struct Output {
+    pub json: bool = false
+}
+
+priv fn hex4(cp: u32) -> str {
+    let digits = "0123456789abcdef"
+    let out = "\\u"
+    let a = ((cp >> 12) & 15).to_u64()
+    let b = ((cp >> 8) & 15).to_u64()
+    let c = ((cp >> 4) & 15).to_u64()
+    let d = (cp & 15).to_u64()
+    out.push(digits[a..a + 1].clone())
+    out.push(digits[b..b + 1].clone())
+    out.push(digits[c..c + 1].clone())
+    out.push(digits[d..d + 1].clone())
+    out
+}
+
+priv fn push_escaped(cp: u32, mut out: str) {
+    if cp == 34 {
+        out.push("\\\"")
+    } else if cp == 92 {
+        out.push("\\\\")
+    } else if cp == 8 {
+        out.push("\\b")
+    } else if cp == 12 {
+        out.push("\\f")
+    } else if cp == 10 {
+        out.push("\\n")
+    } else if cp == 13 {
+        out.push("\\r")
+    } else if cp == 9 {
+        out.push("\\t")
+    } else if cp < 32 || cp >= 127 {
+        if cp <= 65535 {
+            out.push(hex4(cp))
+        } else {
+            let v = cp - 65536
+            let high = 55296 + (v >> 10)
+            let low = 56320 + (v & 1023)
+            out.push(hex4(high))
+            out.push(hex4(low))
+        }
+    } else {
+        std.text.push_char(mut out, std.text.Char(cp))
+    }
+}
+
+/// Quote a string exactly as Python's json.dumps does (ensure_ascii=True).
+pub fn json_quote(text: str) -> str {
+    let out = "\""
+    for c in text.chars() {
+        push_escaped(c, mut out)
+    }
+    out.push("\"")
+    out
+}
+
+priv fn py_json_into(v: std.json.Value, mut out: str) {
+    match v {
+        .Null => out.push("null")
+        .Bool { value } => out.push(if value { "true" } else { "false" })
+        .Number { value } => out.push(value.text)
+        .Str { value } => out.push(json_quote(value))
+        .List { items } => {
+            out.push("[")
+            for i in 0..std.buf.len(items) {
+                if i > 0 { out.push(", ") }
+                py_json_into(std.buf.get(items, i), mut out)
+            }
+            out.push("]")
+        }
+        .Object { keys, values } => {
+            out.push("{")
+            for i in 0..std.buf.len(keys) {
+                if i > 0 { out.push(", ") }
+                out.push(json_quote(std.buf.get(keys, i)))
+                out.push(": ")
+                py_json_into(std.buf.get(values, i), mut out)
+            }
+            out.push("}")
+        }
+    }
+}
+
+/// Encode a JSON value exactly as Python's json.dumps does by default (spaced, ensure_ascii).
+pub fn py_json(value: std.json.Value) -> str {
+    let out = ""
+    py_json_into(value, mut out)
+    out
+}
+
+/// Re-encode a JSON document string with Python's default spacing; invalid input is returned as-is.
+pub fn py_json_text(text: str) -> str {
+    let parsed = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return text.clone(),
+    }
+    py_json(parsed)
+}
+
+/// Emit one `data` event (JSON mode) or one JSON document line (text mode).
+pub fn data_json(out: Output, json_text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if out.json {
+        let line = "{\"type\": \"data\", \"value\": $json_text}\n"
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(line)?
+    } else {
+        let line = "$json_text\n"
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(line)?
+    }
+}
+
+pub fn data<T: std.Json>(out: Output, value: T) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let text = py_json_text(std.json.encode(value))
+    data_json(out, text)?
+}
+
+/// Emit one error event (JSON mode) or `raft: <message>` on stderr (text mode).
+pub fn error(out: Output, code: str, message: str) needs { std.sys.Stdio } {
+    if out.json {
+        let line = "{\"type\": \"error\", \"code\": ${json_quote(code)}, \"message\": ${json_quote(message)}}\n"
+        let _ = try {
+            std.sys.Stdio.write_out_or_broken_pipe(line)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    } else {
+        let line = "raft: $message\n"
+        let _ = try {
+            std.sys.Stdio.write_err_bytes(line)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+}
+
+pub fn stdout_bytes(out: Output, bytes: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if out.json {
+        let encoded = std.enc.base64_str(bytes, .Standard)
+        let line = "{\"type\": \"stdout\", \"encoding\": \"base64\", \"data\": \"$encoded\"}\n"
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(line)?
+    } else {
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(bytes)?
+    }
+}
+
+pub fn stderr_bytes(out: Output, bytes: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if out.json {
+        let encoded = std.enc.base64_str(bytes, .Standard)
+        let line = "{\"type\": \"stderr\", \"encoding\": \"base64\", \"data\": \"$encoded\"}\n"
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(line)?
+    } else {
+        std.sys.Stdio.write_err_bytes(bytes)?
+    }
+}
+
+pub fn stdout_text(out: Output, text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    stdout_bytes(out, text)?
+}
+
+pub fn stderr_text(out: Output, text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    stderr_bytes(out, text)?
+}
+
+pub fn print_line(out: Output, text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    stdout_text(out, "$text\n")?
+}
+
+pub fn eprintln(out: Output, text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    stderr_text(out, "$text\n")?
+}
+
+/// Emit the final `exit` event in JSON mode.
+pub fn finish(out: Output, code: u8) needs { std.sys.Stdio } {
+    if out.json {
+        let line = "{\"type\": \"exit\", \"code\": $code}\n"
+        let _ = try {
+            std.sys.Stdio.write_out_or_broken_pipe(line)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+}
+
+test "json events" {
+    provide { std.sys.Stdio.Capture } {
+        let out = Output { json: true }
+        data_json(out, "{\"a\":1}")?
+        error(out, "operation", "boom")
+        stdout_text(out, "hi")?
+        stderr_text(out, "err")?
+        finish(out, 1)
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"type\": \"data\", \"value\": {\"a\":1}}\n{\"type\": \"error\", \"code\": \"operation\", \"message\": \"boom\"}\n{\"type\": \"stdout\", \"encoding\": \"base64\", \"data\": \"aGk=\"}\n{\"type\": \"stderr\", \"encoding\": \"base64\", \"data\": \"ZXJy\"}\n{\"type\": \"exit\", \"code\": 1}\n"
+    }
+}
+
+test "text events" {
+    provide { std.sys.Stdio.Capture } {
+        let out = Output { json: false }
+        data_json(out, "{\"a\":1}")?
+        error(out, "operation", "boom")
+        print_line(out, "hi")?
+        finish(out, 0)
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"a\":1}\nhi\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == "raft: boom\n"
+    }
+}
+
+test "json events encode arbitrary bytes" {
+    provide { std.sys.Stdio.Capture } {
+        let out = Output { json: true }
+        let bytes: Vec<u8> = []
+        for i in 0..256 {
+            bytes.push(i.to_u8())
+        }
+        stdout_bytes(out, bytes)?
+        stderr_bytes(out, bytes)?
+        finish(out, 7)
+        let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+        assert lines.len() == 3
+        let first = std.json.Value.parse(lines[0])?
+        let first_value = first.get("data") ?? std.json.Value.Null
+        let first_data = first_value.as_str() ?? ""
+        let decoded = std.enc.base64_decode_vec(std.bytes.of_str(first_data), .Standard)?
+        assert decoded.len() == 256
+        for i in 0..256 {
+            assert decoded[i] == i.to_u8()
+        }
+        let second = std.json.Value.parse(lines[1])?
+        let second_value = second.get("data") ?? std.json.Value.Null
+        let second_data = second_value.as_str() ?? ""
+        let decoded_err = std.enc.base64_decode_vec(std.bytes.of_str(second_data), .Standard)?
+        assert decoded_err.len() == 256 && decoded_err[255] == 255
+        assert lines[2] == "{\"type\": \"exit\", \"code\": 7}"
+    }
+}
+
+test "python json quoting" {
+    assert json_quote("héllo\n\"x\"\u{7f}😀") == "\"h\\u00e9llo\\n\\\"x\\\"\\u007f\\ud83d\\ude00\""
+}

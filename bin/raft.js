@@ -2,40 +2,40 @@
 "use strict";
 
 const { spawnSync } = require("node:child_process");
+const fs = require("node:fs");
 const path = require("node:path");
 
-const script = path.resolve(__dirname, "..", "raft.py");
-const args = process.argv.slice(2);
-const candidates = process.platform === "win32"
-  ? [["py", ["-3"]], ["python", []], ["python3", []]]
-  : [["python3", []], ["python", []]];
-
-function findPython() {
-  for (const [command, prefix] of candidates) {
-    const probe = spawnSync(
-      command,
-      [...prefix, "-c", "import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)"],
-      { stdio: "ignore" },
-    );
-    if (!probe.error && probe.status === 0) return [command, prefix];
-  }
-  return null;
+const platform = { linux: "linux", darwin: "darwin" }[process.platform];
+const arch = { x64: "x64", arm64: "arm64" }[process.arch];
+const suffix = process.platform === "win32" ? ".exe" : "";
+const candidates = [];
+if (platform && arch) {
+  candidates.push(path.resolve(__dirname, `raft-${platform}-${arch}${suffix}`));
 }
+candidates.push(path.resolve(__dirname, "..", "dist", `raft${suffix}`));
 
-const found = findPython();
-if (!found) {
+const binary = candidates.find((candidate) => {
+  try {
+    fs.accessSync(candidate, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+});
+
+if (!binary) {
+  const target = platform && arch ? `${platform}-${arch}` : `${process.platform}-${process.arch}`;
   console.error(
-    "raft: Python 3.11+ is required on PATH (tried " +
-      candidates.map(([c, p]) => [c, ...p].join(" ")).join(", ") +
-      ").",
+    `raft: no native binary for ${target} (looked for ${candidates.join(", ")}). ` +
+      "Install a release that supports this platform, or build from a checkout with " +
+      "`blood build --release -o dist/raft`.",
   );
   process.exit(1);
 }
 
-const [command, prefix] = found;
-const result = spawnSync(command, [...prefix, script, ...args], { stdio: "inherit" });
+const result = spawnSync(binary, process.argv.slice(2), { stdio: "inherit" });
 if (result.error) {
-  console.error(`raft: failed to start ${command}: ${result.error.message}`);
+  console.error(`raft: failed to start ${binary}: ${result.error.message}`);
   process.exit(1);
 }
 if (result.signal) {

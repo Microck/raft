@@ -5,10 +5,12 @@ whose boxes are directories under a temporary HOME, so every call crosses the
 real CLI, the real plugin protocol and real child processes.
 """
 
+import base64
 import json
 import os
 from pathlib import Path
 import queue
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -17,13 +19,74 @@ import time
 import tomllib
 
 ROOT = Path(__file__).resolve().parent.parent
-RAFT = str(ROOT / "raft.py")
-sys.path.insert(0, str(ROOT))
-import raft  # noqa: E402
-import raft_mcp  # noqa: E402
 
-META = raft_mcp.META
-TASKS = {"extensions": {raft_mcp.TASKS: {}}}
+
+def resolve_cli():
+    if os.environ.get("RAFT_CLI"):
+        return str(Path(os.environ["RAFT_CLI"]).resolve())
+    built = ROOT / "dist/raft"
+    if built.exists():
+        return str(built)
+    found = shutil.which("raft")
+    if found:
+        return found
+    raise RuntimeError("Build the CLI with `blood build --release -o dist/raft` or set RAFT_CLI")
+
+
+RAFT = resolve_cli()
+RAFT_CMD = [RAFT]
+META = "io.modelcontextprotocol/"
+TASKS = {"extensions": {"io.modelcontextprotocol/tasks": {}}}
+PROTOCOL = "2026-07-28"
+TOOLS = [
+    "raft_locations",
+    "raft_config",
+    "raft_doctor",
+    "raft_list",
+    "raft_capacity",
+    "raft_info",
+    "raft_usage",
+    "raft_snapshots",
+    "raft_job_status",
+    "raft_job_logs",
+    "raft_new",
+    "raft_exec",
+    "raft_run",
+    "raft_stop",
+    "raft_resume",
+    "raft_extend",
+    "raft_destroy",
+    "raft_note",
+    "raft_upload",
+    "raft_download",
+    "raft_sync",
+    "raft_snapshot",
+    "raft_snapshot_delete",
+    "raft_restore",
+    "raft_fork",
+    "raft_job_cancel",
+]
+OUTPUT_LIMIT = 65536
+JOB_RETENTION_MS = 604800000
+HARNESSES = [
+    "claude-code",
+    "claude-desktop",
+    "codex",
+    "cursor",
+    "vscode",
+    "windsurf",
+    "gemini",
+    "antigravity",
+    "opencode",
+    "cline",
+    "droid",
+]
+VERSION = subprocess.check_output([*RAFT_CMD, "--version"], text=True).strip()
+
+
+def encode_task(box, job, created):
+    packed = json.dumps([box, job, created]).encode()
+    return base64.urlsafe_b64encode(packed).decode().rstrip("=")
 
 # A real provider: boxes are directories, detached jobs are real processes.
 PROVIDER = r"""
@@ -107,7 +170,7 @@ class Client:
 
     def __init__(self, env, *flags, command=None):
         self.process = subprocess.Popen(
-            command or [sys.executable, RAFT, "mcp", *flags],
+            command or [*RAFT_CMD, "mcp", *flags],
             env=env,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -132,7 +195,7 @@ class Client:
         params = dict(params or {})
         if not legacy:
             params["_meta"] = {
-                META + "protocolVersion": raft_mcp.PROTOCOL,
+                META + "protocolVersion": PROTOCOL,
                 META + "clientInfo": {"name": "verify-mcp", "version": "1"},
                 META + "clientCapabilities": capabilities or {},
                 **(meta or {}),
@@ -189,8 +252,7 @@ def controller(directory):
     for location in ("lab", "other"):
         subprocess.run(
             [
-                sys.executable,
-                RAFT,
+                *RAFT_CMD,
                 "plugin",
                 "add",
                 location,
@@ -217,9 +279,9 @@ def protocol(env):
         "resources": {},
         "prompts": {},
         "completions": {},
-        "extensions": {raft_mcp.TASKS: {}},
+        "extensions": {"io.modelcontextprotocol/tasks": {}},
     }
-    assert discovered["_meta"][META + "serverInfo"] == {"name": "raft", "version": raft.__version__}
+    assert discovered["_meta"][META + "serverInfo"] == {"name": "raft", "version": VERSION}
     assert discovered["ttlMs"] > 0 and discovered["cacheScope"] == "public"
     assert "raft_run" in discovered["instructions"]
 
@@ -259,7 +321,7 @@ def protocol(env):
     listed = client.request("tools/list")
     assert listed["ttlMs"] > 0 and listed["cacheScope"] == "public"
     names = [tool["name"] for tool in listed["tools"]]
-    assert names == list(raft_mcp.TOOLS) and len(set(names)) == len(names)
+    assert names == TOOLS and len(set(names)) == len(names)
     for tool in listed["tools"]:
         assert set(tool["annotations"]) == {
             "readOnlyHint",
@@ -319,14 +381,14 @@ def filters(env):
         ["--tools", "raft_list", "install", "claude-code", "--exclude-tools", "raft_run"],
     ):
         refused = subprocess.run(
-            [sys.executable, RAFT, "mcp", *flags],
+            [*RAFT_CMD, "mcp", *flags],
             env=env,
             stdin=subprocess.DEVNULL,
             capture_output=True,
         )
         assert refused.returncode in (1, 2) and not refused.stdout, flags
     refused = subprocess.run(
-        [sys.executable, RAFT, "--json", "mcp"],
+        [*RAFT_CMD, "--json", "mcp"],
         env=env,
         stdin=subprocess.DEVNULL,
         capture_output=True,
@@ -394,7 +456,7 @@ def workspace(env):
         {"box": box, "command": ["sh", "-c", "head -c 200000 /dev/zero | tr '\\0' a; echo END"]},
     )
     assert long["structuredContent"]["truncated"] is True
-    assert len(long["structuredContent"]["stdout"]) == raft_mcp.OUTPUT_LIMIT
+    assert len(long["structuredContent"]["stdout"]) == OUTPUT_LIMIT
     assert long["structuredContent"]["stdout"].endswith("aEND\n")
 
     # Output streams as progress to a caller that asked for it.
@@ -460,7 +522,7 @@ def tasks(env, box):
         assert (
             task["resultType"] == "task" and task["status"] == "working" and "content" not in task
         )
-        assert task["ttlMs"] == raft_mcp.JOB_RETENTION_MS and task["pollIntervalMs"] > 0
+        assert task["ttlMs"] == JOB_RETENTION_MS and task["pollIntervalMs"] > 0
         identifier = task["taskId"]
         polled = client.request("tasks/get", {"taskId": identifier})
         assert polled["status"] == "working" and polled["resultType"] == "complete"
@@ -487,10 +549,10 @@ def tasks(env, box):
     assert client.request("tasks/get", {"taskId": sleeper["taskId"]})["status"] == "cancelled"
 
     assert client.error("tasks/get", {"taskId": "not-a-task"})["code"] == -32602
-    absent = raft_mcp.encode_task(box, "job-99", 0)
+    absent = encode_task(box, "job-99", 0)
     assert client.error("tasks/get", {"taskId": absent})["code"] == -32602
     assert (
-        client.error("tasks/get", {"taskId": raft_mcp.encode_task("--help", "job-1", 0)})["code"]
+        client.error("tasks/get", {"taskId": encode_task("--help", "job-1", 0)})["code"]
         == -32602
     )
     client.close()
@@ -544,7 +606,7 @@ def context(env, box):
     # Part of a long inventory is not an inventory.
     note = Path(env["HOME"]).parent / "state" / "lab" / "box-1" / "note.json"
     short = note.read_text()
-    note.write_text(json.dumps({"purpose": "x" * raft_mcp.OUTPUT_LIMIT}))
+    note.write_text(json.dumps({"purpose": "x" * OUTPUT_LIMIT}))
     assert client.error("resources/read", {"uri": "raft://boxes"})["code"] == -32603
     reference = {"type": "ref/resource", "uri": "raft://box/{box}"}
     assert (
@@ -572,7 +634,7 @@ def scoped(env, box):
     assert client.call("raft_list", {"location": "lab"})["isError"]
     assert client.error("resources/read", {"uri": "raft://box/lab%3Abox-1"})["code"] == -32602
     assert (
-        client.error("tasks/get", {"taskId": raft_mcp.encode_task(box, "job-1", 0)})["code"]
+        client.error("tasks/get", {"taskId": encode_task(box, "job-1", 0)})["code"]
         == -32602
     )
     # Other locations are not described either, and tasks obey the tool limits.
@@ -589,7 +651,7 @@ def scoped(env, box):
     )
     assert suggested["completion"]["values"] == ["other"]
     reader = Client(env, "--read-only")
-    address = {"taskId": raft_mcp.encode_task(box, "job-1", 0)}
+    address = {"taskId": encode_task(box, "job-1", 0)}
     assert reader.request("tasks/get", address)["status"] == "completed"
     assert "disabled" in reader.error("tasks/cancel", address)["message"]
     reader.close()
@@ -659,7 +721,7 @@ def installation(env, directory):
 
     def install(*arguments, expect=0):
         done = subprocess.run(
-            [sys.executable, RAFT, "mcp", "install", *arguments],
+            [*RAFT_CMD, "mcp", "install", *arguments],
             env=env,
             capture_output=True,
             text=True,
@@ -667,7 +729,7 @@ def installation(env, directory):
         assert done.returncode == expect, done.stderr
         return [json.loads(line) for line in done.stdout.splitlines()]
 
-    harnesses = list(raft_mcp.HARNESSES)
+    harnesses = HARNESSES
     assert all(change["action"] == "added" for change in install(*harnesses, "--dry-run"))
     assert not (home / ".cursor").exists(), "a dry run writes nothing"
 
@@ -696,16 +758,17 @@ def installation(env, directory):
     assert all(change["action"] == "unchanged" for change in install(*harnesses)), (
         "a second run changes nothing"
     )
-    expected = [RAFT, "mcp"]
+    expected_command = RAFT
+    expected = ["mcp"]
     for harness, change in changes.items():
-        assert change["command"] == sys.executable and change["args"] == expected, change
+        assert change["command"] == expected_command and change["args"] == expected, change
         assert Path(change["path"]).is_file(), harness
 
     assert codex.is_symlink()
     written = managed.read_text()
     saved = tomllib.loads(written)
     assert saved["mcp_servers"]["raft"] == {
-        "command": sys.executable,
+        "command": expected_command,
         "args": expected,
         "startup_timeout_sec": 30,
         "env": {"A": "1"},
@@ -718,13 +781,13 @@ def installation(env, directory):
     assert json.loads(cursor.read_text()) == {
         "mcpServers": {
             "other": {"command": "x"},
-            "raft": {"command": sys.executable, "args": expected},
+            "raft": {"command": expected_command, "args": expected},
         },
         "theme": "dark",
     }
     assert json.loads(opencode.read_text()) == {
         "theme": "a // b",
-        "mcp": {"raft": {"type": "local", "command": [sys.executable, *expected], "enabled": True}},
+        "mcp": {"raft": {"type": "local", "command": [expected_command, *expected], "enabled": True}},
     }
 
     # Server options become part of the entry, wherever they are written.
@@ -740,21 +803,19 @@ def installation(env, directory):
     )[0]
     assert pinned["action"] == "added"
     assert pinned["args"] == [
-        RAFT,
-        "mcp",
+        *expected,
         "--location=lab",
         "--read-only",
         "--tools=raft_list,raft_info",
     ]
     before = subprocess.run(
-        [sys.executable, RAFT, "mcp", "--read-only", "--confirm-destructive", "install", "cursor"],
+        [*RAFT_CMD, "mcp", "--read-only", "--confirm-destructive", "install", "cursor"],
         env=env,
         capture_output=True,
         text=True,
     )
     assert json.loads(before.stdout)["args"] == [
-        RAFT,
-        "mcp",
+        *expected,
         "--read-only",
         "--confirm-destructive",
     ]

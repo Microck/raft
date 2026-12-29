@@ -171,6 +171,64 @@ try {
   await rejected('info', { box: handle }, /missing or not owned/);
   assert.deepEqual(await readdir(join(root, 'boxes')), []);
 
+  if (process.env.RAFT_CLI) {
+    const cli = process.env.RAFT_CLI;
+    const cliHome = await mkdtemp(join(tmpdir(), 'raft-sdk-cli-home-'));
+    const cliRoot = await mkdtemp(join(tmpdir(), 'raft-sdk-cli-root-'));
+    try {
+      await writeFile(join(cliRoot, '.raft-sdk-smoke'), 'disposable\n');
+      const env = { ...process.env, HOME: cliHome, RAFT_NO_UPDATE_CHECK: '1' };
+      const runRaft = (args, expected = 0) => new Promise((fulfill, reject) => {
+        const child = spawn(cli, args, { env, stdio: ['ignore', 'pipe', 'pipe'], timeout: 30000 });
+        const stdout = [];
+        const stderr = [];
+        child.stdout.on('data', (chunk) => stdout.push(chunk));
+        child.stderr.on('data', (chunk) => stderr.push(chunk));
+        child.on('error', reject);
+        child.on('close', (status) => {
+          const result = { status, stdout: Buffer.concat(stdout).toString(), stderr: Buffer.concat(stderr).toString() };
+          if (status !== expected) reject(new Error(`raft ${args.join(' ')} exited ${status}: ${result.stderr}`));
+          else fulfill(result);
+        });
+      });
+      await runRaft(['plugin', 'add', 'sdk', '--', process.execPath, join(here, 'adapter.mjs')]);
+      const configPath = join(cliHome, '.config/raft/incus.json');
+      const config = JSON.parse(await readFile(configPath, 'utf8'));
+      config.sdk.options = { factory: join(here, 'smoke-provider.mjs'), providerOptions: { root: cliRoot } };
+      await writeFile(configPath, JSON.stringify(config, null, 2));
+      const handshake = JSON.parse((await runRaft(['plugin', 'info', 'sdk'])).stdout);
+      assert.equal(handshake.protocol, 1);
+      assert.deepEqual(handshake.commands, ['new', 'list', 'info', 'exec', 'upload', 'download', 'destroy']);
+      const created = (await runRaft(['new', '--location', 'sdk', '--disposable'])).stdout.trim();
+      assert.match(created, /^sdk:[A-Za-z0-9_-]+$/);
+      const listed = (await runRaft(['list', '--location', 'sdk'])).stdout.trim().split('\n').map(JSON.parse);
+      assert.equal(listed.length, 1);
+      assert.equal(listed[0].box, created);
+      const info = JSON.parse((await runRaft(['info', created])).stdout);
+      assert.equal(info.labels['raft.location'], 'sdk');
+      const literal = await runRaft(['exec', created, '--', 'printf', '%s\n', 'literal $argument']);
+      assert.equal(literal.stdout, 'literal $argument\n');
+      const jsonExec = await runRaft(['--json', 'exec', created, '--', 'sh', '-c', 'printf out; printf err >&2; exit 7'], 7);
+      const events = jsonExec.stdout.trim().split('\n').map(JSON.parse);
+      assert.deepEqual(events.at(-1), { type: 'exit', code: 7 });
+      const decoded = (kind) => Buffer.concat(events.filter((event) => event.type === kind).map((event) => Buffer.from(event.data, 'base64'))).toString();
+      assert.equal(decoded('stdout'), 'out');
+      assert.equal(decoded('stderr'), 'err');
+      const uploadSource = join(cliRoot, 'upload-source');
+      const downloadTarget = join(cliRoot, 'download-target');
+      const payload = Buffer.from(Array.from({ length: 4096 }, (_, index) => index % 256));
+      await writeFile(uploadSource, payload);
+      await runRaft(['upload', created, uploadSource, '/workspace/file']);
+      await runRaft(['download', created, '/workspace/file', downloadTarget]);
+      assert.deepEqual(await readFile(downloadTarget), payload);
+      await runRaft(['destroy', created]);
+      assert.equal((await runRaft(['list', '--location', 'sdk'])).stdout, '');
+      await runRaft(['plugin', 'remove', 'sdk']);
+    } finally {
+      await rm(cliHome, { recursive: true, force: true });
+      await rm(cliRoot, { recursive: true, force: true });
+    }
+  }
   console.log('PASS: SDK memory API; cross-process lifecycle, ownership, literal/large/live exec, binary transfers, failure safety, refusals and isolated cancellation');
 } finally {
   await rm(root, { recursive: true, force: true });
