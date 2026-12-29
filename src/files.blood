@@ -1858,9 +1858,10 @@ priv fn sync_guest_path(value: str) -> str fails { raft.core.RaftError } {
 
 priv fn escape_rsync_filter(path: str) -> str {
     let out = std.bytes.Bytes.new()
+    let wildcard = path.contains("*") || path.contains("?") || path.contains("[")
     for i in 0..path.len() {
         let b = path.byte(i)
-        if b == '\\' || b == '*' || b == '?' || b == '[' {
+        if b == '*' || b == '?' || b == '[' || (wildcard && b == '\\') {
             out.push_byte('\\')
         }
         out.push_byte(b)
@@ -2495,7 +2496,7 @@ test "sync plan builds filters and argv" {
         assert text.contains("+ /a\\*b\0")
         assert text.contains("+ /a\\?b\0")
         assert text.contains("+ /a\\[b]\0")
-        assert text.contains("+ /back\\\\slash\0")
+        assert text.contains("+ /back\\slash\0")
         assert text.contains("+ /back\\\\\\*star\0")
         assert text.ends_with("- *\0")
         let (all_command, all_filters) = sync_plan(SyncPlan { location: "lab", name: "rf-0123456789abcdef", source: "/tmp/source", destination: "/workspace/sync target", selected: Option.None, dry_run: false })?
