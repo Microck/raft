@@ -258,6 +258,14 @@ pub fn run_stream(argv: Vec<str>, stdin_spec: StdinSpec, stdout_spec: SinkSpec, 
     }
     let stdin_fd = opened_stdin
     defer std.sys.Fs.close_quiet(move stdin_fd)
+    let stdout_file_path = if stdout_mode == 3 { stdout_path } else { null_path }
+    let opened_stdout = try {
+        std.sys.Fs.open(stdout_file_path, if stdout_mode == 3 { .Truncate } else { .Read })?
+    } catch {
+        std.sys.IoError { .. } => return .Failed { message: if stdout_mode == 3 { "Cannot write $stdout_path" } else { "Cannot open stdout" } },
+    }
+    let stdout_file_fd = opened_stdout
+    defer std.sys.Fs.close_quiet(move stdout_file_fd)
     let program = match which(argv[0]) {
         .Some(path) => path,
         .None => argv[0].clone(),
@@ -272,7 +280,7 @@ pub fn run_stream(argv: Vec<str>, stdin_spec: StdinSpec, stdout_spec: SinkSpec, 
         0 => std.sys.Stream.Capture
         1 => std.sys.Stream.Inherit
         2 => std.sys.Stream.Null
-        _ => std.sys.Stream.File { path: stdout_path.clone(), append: false }
+        _ => std.sys.Stream.Capture
     }
     let stderr_stream = match stderr_mode {
         0 => std.sys.Stream.Capture
@@ -303,7 +311,7 @@ pub fn run_stream(argv: Vec<str>, stdin_spec: StdinSpec, stdout_spec: SinkSpec, 
         stdin_closed = true
         stdin_done = true
     }
-    let stdout_done = stdout_mode != 0
+    let stdout_done = stdout_mode == 1 || stdout_mode == 2
     let stderr_done = stderr_mode != 0
     let out_bytes = std.bytes.Bytes.new()
     let err_bytes = std.bytes.Bytes.new()
@@ -325,7 +333,10 @@ pub fn run_stream(argv: Vec<str>, stdin_spec: StdinSpec, stdout_spec: SinkSpec, 
                 } catch {
                     std.sys.IoError { .. } => { read_ok = false; 0 },
                 }
-                if !read_ok || n == 0 {
+                if !read_ok {
+                    return .Failed { message: "Cannot read $stdin_path" }
+                }
+                if n == 0 {
                     child.close_stdin()
                     stdin_closed = true
                     stdin_done = true
@@ -367,7 +378,7 @@ pub fn run_stream(argv: Vec<str>, stdin_spec: StdinSpec, stdout_spec: SinkSpec, 
             }
         }
         if !stdout_done {
-            let wait = if stdout_mode == 0 && (stdin_done || stdin_kind == 3) { wait_ns } else { 0 }
+            let wait = if (stdout_mode == 0 || stdout_mode == 3) && (stdin_done || stdin_kind == 3) { wait_ns } else { 0 }
             let chunk = std.bytes.Bytes.new()
             let n: u64 = 0
             let eof = false
@@ -385,7 +396,17 @@ pub fn run_stream(argv: Vec<str>, stdin_spec: StdinSpec, stdout_spec: SinkSpec, 
             if n > 0 {
                 progressed = true
                 let data = chunk.into_vec()
-                if stdout_emit {
+                if stdout_mode == 3 {
+                    let wrote = try {
+                        std.sys.Fs.write_all(stdout_file_fd, data.view_of())?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    if !wrote {
+                        return .Failed { message: "Cannot write $stdout_path" }
+                    }
+                } else if stdout_emit {
                     let _: u64 = try {
                         raft.output.stdout_bytes(stdout_out, data.view_of())?
                         0
@@ -468,26 +489,43 @@ pub fn run_stream(argv: Vec<str>, stdin_spec: StdinSpec, stdout_spec: SinkSpec, 
         stdin_closed = true
     }
     if !stdout_done {
-        let _: u64 = try {
-            while true {
-                let chunk = std.bytes.Bytes.new()
-                let n = child.read_stdout_some(mut chunk)?
-                if n == 0 { break }
-                let data = chunk.into_vec()
-                if stdout_emit {
-                    let _: u64 = try {
-                        raft.output.stdout_bytes(stdout_out, data.view_of())?
-                        0
-                    } catch {
-                        std.sys.IoError { .. } => 0,
-                    }
-                } else {
-                    out_bytes.push_bytes(data.view_of())
-                }
+        let drain_failed = false
+        while true {
+            let chunk = std.bytes.Bytes.new()
+            let n: u64 = 0
+            let read_ok = true
+            let _: u64 = try {
+                n = child.read_stdout_some(mut chunk)?
+                0
+            } catch {
+                std.sys.IoError { .. } => { read_ok = false; 0 },
             }
-            0
-        } catch {
-            std.sys.IoError { .. } => 0,
+            if !read_ok || n == 0 { break }
+            let data = chunk.into_vec()
+            if stdout_mode == 3 {
+                let wrote = try {
+                    std.sys.Fs.write_all(stdout_file_fd, data.view_of())?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if !wrote {
+                    drain_failed = true
+                    break
+                }
+            } else if stdout_emit {
+                let _: u64 = try {
+                    raft.output.stdout_bytes(stdout_out, data.view_of())?
+                    0
+                } catch {
+                    std.sys.IoError { .. } => 0,
+                }
+            } else {
+                out_bytes.push_bytes(data.view_of())
+            }
+        }
+        if drain_failed {
+            return .Failed { message: "Cannot write $stdout_path" }
         }
     }
     if !stderr_done {
@@ -619,6 +657,32 @@ test "shell argv and paths" {
         assert config_path() == "/home/tester/.config/raft/incus.json"
         assert defaults_config_path() == "/home/tester/.config/raft/config.json"
         assert update_cache_path() == "/home/tester/.cache/raft/update.json"
+    }
+}
+
+test "run stream file sink and read failures" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        let t = std.test.TempDir.with_prefix("raft-host-stream")?
+        defer t.close_quiet()
+        let path = std.path.join(t.path(), "out")
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+        std.sys.Fs.close_quiet(move fd)
+        let ok = run_to_file(["sh", "-c", "printf payload"], path, std.u64.MAX, { => Option.None }, 20_000_000, false)
+        match ok {
+            .Done { code, .. } => assert code == 0,
+            _ => assert false,
+        }
+        assert std.sys.Fs.read_text(path)? == "payload"
+        let failed = run_to_file(["sh", "-c", "printf payload"], "/dev/full", std.u64.MAX, { => Option.None }, 20_000_000, false)
+        match failed {
+            .Failed { message } => assert message == "Cannot write /dev/full",
+            _ => assert false,
+        }
+        let read_failed = run_stdin_file(["cat"], t.path(), std.u64.MAX, { => Option.None }, 20_000_000, false)
+        match read_failed {
+            .Failed { message } => assert message.starts_with("Cannot read "),
+            _ => assert false,
+        }
     }
 }
 

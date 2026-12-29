@@ -690,10 +690,11 @@ priv fn write_member_fd(fd: std.os.Fd, path: str, member: TarMember, data: [u8])
 
 priv fn write_file_member_fd(fd: std.os.Fd, path: str, member: TarMember, source_fd: std.os.Fd, source_path: str) needs { std.sys.Fs } fails { raft.core.RaftError } {
     write_member_header_fd(fd, path, member)?
-    let chunk = std.bytes.Bytes.with_capacity(65_536)
     let total: u64 = 0
-    while true {
-        chunk.clear()
+    while total < member.size {
+        let remaining = member.size - total
+        let want = if remaining > 65_536 { 65_536 } else { remaining }
+        let chunk = std.bytes.Bytes.with_capacity(want)
         let n = try {
             std.sys.Fs.read_some(source_fd, mut chunk)?
         } catch {
@@ -704,6 +705,15 @@ priv fn write_file_member_fd(fd: std.os.Fd, path: str, member: TarMember, source
         total += n
     }
     if total != member.size {
+        fail .Operation { message: "File changed while packing: $source_path" }
+    }
+    let extra = std.bytes.Bytes.with_capacity(1)
+    let extra_n = try {
+        std.sys.Fs.read_some(source_fd, mut extra)?
+    } catch {
+        std.sys.IoError { .. } => fail .Operation { message: "Cannot read $source_path" },
+    }
+    if extra_n > 0 {
         fail .Operation { message: "File changed while packing: $source_path" }
     }
     write_padding_fd(fd, path, total)?
@@ -809,7 +819,7 @@ priv fn add_allowed_parents(mut allowed: Map<str, bool>, path: str) {
     }
 }
 
-priv fn pack_dir(fd: std.os.Fd, archive_path: str, source_root: str, move dir: std.os.DirFd, name: str, allowed: Option<Map<str, bool>>, mut inodes: Map<str, str>) needs { std.sys.Fs, std.os.Libc } fails { raft.core.RaftError } {
+priv fn pack_dir(fd: std.os.Fd, archive_path: str, source_root: str, move dir: std.os.DirFd, name: str, allowed: Option<Map<str, bool>>, exclude: Option<(u64, u64)>, mut inodes: Map<str, str>) needs { std.sys.Fs, std.os.Libc } fails { raft.core.RaftError } {
     defer std.os.DirFd.close_quiet(move dir)
     if allowed is .Some(map) {
         let normalized_name = normpath(name)
@@ -872,6 +882,9 @@ priv fn pack_dir(fd: std.os.Fd, archive_path: str, source_root: str, move dir: s
             std.os.Errno { .. } => fail .Operation { message: "Cannot inspect $child_name" },
         }
         let cst = std.sys.stat_meta(cstat)
+        if exclude is .Some(pair) {
+            if cst.dev == pair.0 && cst.inode == pair.1 { continue }
+        }
         match cst.kind {
             .Symlink => {
                 let buf = std.Vec.zeroed_u8(4096)
@@ -916,12 +929,12 @@ priv fn pack_dir(fd: std.os.Fd, archive_path: str, source_root: str, move dir: s
                     fail .Operation { message: "Directory transfer escaped source tree: $child_name" }
                 }
                 let child_dir = std.os.DirFd.from_raw(std.os.into_raw(move child_fd))
-                pack_dir(fd, archive_path, source_root, move child_dir, child_name, allowed, mut inodes)?
+                pack_dir(fd, archive_path, source_root, move child_dir, child_name, allowed, exclude, mut inodes)?
             }
             .File => {
                 let child_bytes = std.bytes.of_str(child)
                 let child_fd = try {
-                    dir.borrow_dir().open_at_bytes(child_bytes.view_of(), std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_CLOEXEC, 0)?
+                    dir.borrow_dir().open_at_bytes(child_bytes.view_of(), std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_CLOEXEC | std.os.O_NONBLOCK, 0)?
                 } catch {
                     std.os.Errno { .. } => fail .Operation { message: "Directory transfer escaped source tree: $child_name" }
                 }
@@ -1003,13 +1016,19 @@ pub fn pack_directory_file(source: str, include: Option<Vec<str>>, archive_path:
         std.sys.IoError { .. } => fail .Operation { message: "Cannot create $archive_path" },
     }
     defer std.sys.Fs.close_quiet(move fd)
+    let archive_st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        std.sys.IoError { .. } => fail .Operation { message: "Cannot inspect $archive_path" },
+    }
+    let exclude = Option.Some((archive_st.dev, archive_st.inode))
     let root_dir = try {
         std.os.DirFd.open_dir_nofollow(resolved)?
     } catch {
         std.os.Errno { .. } => fail .Operation { message: "Cannot open $resolved" },
     }
     let inodes: Map<str, str> = Map.new()
-    pack_dir(fd, archive_path, resolved, move root_dir, ".", allowed, mut inodes)?
+    pack_dir(fd, archive_path, resolved, move root_dir, ".", allowed, exclude, mut inodes)?
     let zero = std.Vec.zeroed_u8(1024)
     write_all_fd(fd, zero.view_of(), archive_path)?
 }
@@ -2207,6 +2226,25 @@ test "pack rejects missing source, special files and escaping links" {
             raft.core.RaftError.Usage { .. } => false,
         }
         assert special
+    }
+}
+
+test "pack excludes archive staged inside source" {
+    provide { PublishSys, std.mem.Arena, std.os.Libc, std.sys.SystemFs } {
+        let root = test_temp_dir("raft-files-self-")?
+        defer cleanup_tree(root)
+        let source = join_path(root, "source")
+        std.sys.Fs.create_dir_mode(source, 0o755)?
+        std.sys.Fs.write(join_path(source, "file.txt"), std.bytes.of_str("payload"))?
+        let archive_path = join_path(source, "archive.tar")
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(archive_path), .CreateNew, 0o600)?
+        std.sys.Fs.close_quiet(move fd)
+        pack_directory_file(source, Option.None, archive_path)?
+        let archive = fs_read(archive_path)?
+        let destination = join_path(root, "out")
+        unpack_directory(archive, destination, archive.len())?
+        assert std.sys.Fs.read_text(join_path(destination, "file.txt"))? == "payload"
+        assert !std.sys.Fs.exists(join_path(destination, "archive.tar"))?
     }
 }
 

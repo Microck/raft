@@ -632,7 +632,7 @@ pub fn exec(out: raft.output.Output, args: raft.cli.ExecArgs) -> u8 needs { std.
         command.push(arg.clone())
     }
     let ssh = raft.transport.remote_argv(box.location, command, raft.transport.RemoteOptions { tty: false, locked: false })?
-    match raft.host.run_foreground(out, ssh, std.u64.MAX, { => Option.None }, 20_000_000, true) {
+    match raft.host.run_foreground(out, ssh, std.u64.MAX, { => Option.None }, 20_000_000, false) {
         .Done { code } => code,
         .TimedOut => fail .Operation { message: "exec timed out" },
         .Signalled { number } => {
